@@ -1,0 +1,670 @@
+// Auto behavioral spec for PLAN-188 (`@deepseek-ai/dsh-terminal-bash` Slice 2/2, 4/4 closure).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_terminal.error.make_terminal_error
+use dsh_terminal_bash.config.config_schema
+use dsh_terminal_bash.config.resolve_config
+use dsh_terminal_bash.index.PLUGIN_NAME
+use dsh_terminal_bash.index.apply
+use dsh_terminal_bash.index.create_bash_terminal_backend
+use dsh_terminal_bash.index.inject_services
+use dsh_terminal_bash.index.pwsh_prompt_setup
+use dsh_terminal_bash.index.reset_sandbox_mode_fences
+use dsh_terminal_bash.session.create_local_pty_session
+use schemastery.index.SchemaOptions
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_from
+use schemastery.index.schema_resolve
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("op", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_str_gt(a Str, b Str) bool {
+    var an = a.len()
+    var bn = b.len()
+    var n = an
+    if bn < n {
+        n = bn
+    }
+    var i = 0
+    while i < n {
+        var ac = a.char_at(i).to_codepoint()
+        var bc = b.char_at(i).to_codepoint()
+        if ac != bc {
+            return ac > bc
+        }
+        i = i + 1
+    }
+    return an > bn
+}
+
+fn sp_sort_strs(arr List<Str>) JsVal {
+    var n = arr.len()
+    var i = 1
+    while i < n {
+        var cur = arr.get(i).clone()
+        var j = i - 1
+        while j >= 0 && sp_str_gt(arr.get(j).clone(), cur.clone()) {
+            var prev = arr.get(j).clone()
+            arr.set(j + 1, prev.move)
+            j = j - 1
+        }
+        arr.set(j + 1, cur.move)
+        i = i + 1
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        out.arr_push(JsVal.of_str(arr.get(k).clone()))
+        k = k + 1
+    }
+    return out
+}
+
+fn sp_err_fields(err JsVal) JsVal {
+    var out = JsVal.of_object()
+    var name = gp(err.share(), "name")
+    var code = gp(err.share(), "code")
+    var msg = gp(err.share(), "message")
+    if name.tag() == TAG_STR {
+        out.set_str("name", name)
+    } else {
+        out.set_str("name", JsVal.of_str("Error"))
+    }
+    if code.tag() == TAG_STR {
+        out.set_str("code", code)
+    } else {
+        out.set_str("code", JsVal.of_str(""))
+    }
+    if msg.tag() == TAG_STR {
+        out.set_str("message", msg)
+    } else {
+        out.set_str("message", JsVal.of_str(""))
+    }
+    return out
+}
+
+fn sp_capture_sync(fn_v JsVal) JsVal {
+    var threw = false
+    var err_msg = ""
+    try {
+        var _r = call_0(fn_v, JsVal.of_undefined())
+    } catch e {
+        threw = true
+        err_msg = e
+    }
+    if !threw {
+        var out = JsVal.of_object()
+        out.set_str("name", JsVal.of_str("NONE"))
+        out.set_str("code", JsVal.of_str("NONE"))
+        out.set_str("message", JsVal.of_str("NO_ERROR"))
+        return out
+    }
+    var tv = take_thrown_val(err_msg)
+    return sp_err_fields(tv)
+}
+
+fn sp_await(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn sp_capture_async(p JsVal) JsVal {
+    var box = sp_await(p)
+    var is_err = gp(box.share(), "err").as_bool()
+    if !is_err {
+        var out = JsVal.of_object()
+        out.set_str("name", JsVal.of_str("NONE"))
+        out.set_str("code", JsVal.of_str("NONE"))
+        out.set_str("message", JsVal.of_str("NO_ERROR"))
+        return out
+    }
+    return sp_err_fields(gp(box, "reason"))
+}
+
+fn sp_make_emitter() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("data", JsVal.of_array())
+    st.set_str("end", JsVal.of_array())
+    st.set_str("error", JsVal.of_array())
+    var em = JsVal.of_object()
+    em.set_str("on", mk_cb("em_on", st.share()))
+    em.set_str("once", mk_cb("em_once", st.share()))
+    em.set_str("off", mk_cb("em_off", st.share()))
+    em.set_str("emit", mk_cb("em_emit", st))
+    return em
+}
+
+fn sp_make_terminal(pid int) JsVal {
+    var pwr = promise_with_resolvers()
+    var signals = JsVal.of_array()
+    var st = JsVal.of_object()
+    st.set_str("pid", JsVal.of_int(pid))
+    st.set_str("pwr", pwr.share())
+    st.set_str("signals", signals.share())
+    st.set_str("failTerminate", JsVal.of_bool(false))
+    var term = JsVal.of_object()
+    term.set_str("pid", JsVal.of_int(pid))
+    term.set_str("output", sp_make_emitter())
+    term.set_str("done", gp(pwr, "promise"))
+    term.set_str("signals", signals)
+    term.set_str("write", mk_cb("term_write", st.share()))
+    term.set_str("inspectForeground", mk_cb("term_inspect", st.share()))
+    term.set_str("signalForeground", mk_cb("term_signal", st.share()))
+    term.set_str("terminate", mk_cb("term_terminate", st.share()))
+    term.set_str("_st", st)
+    return term
+}
+
+fn sp_make_owner(id Str) JsVal {
+    var listeners = JsVal.of_array()
+    var session = JsVal.of_object()
+    session.set_str("id", JsVal.of_str("sess-1"))
+    var owner_ctx = JsVal.of_object()
+    owner_ctx.set_str("on", mk_cb("owner_on", listeners.share()))
+    var owner = JsVal.of_object()
+    owner.set_str("id", JsVal.of_str(id))
+    owner.set_str("session", session)
+    owner.set_str("listeners", listeners)
+    owner.set_str("ctx", owner_ctx)
+    return owner
+}
+
+fn sp_make_ctx(policy_mode Str, has_activity bool, sandbox JsVal) JsVal {
+    var reg = JsVal.of_array()
+    var st = JsVal.of_object()
+    st.set_str("reg", reg.share())
+    st.set_str("policyMode", JsVal.of_str(policy_mode))
+    st.set_str("hasActivity", JsVal.of_bool(has_activity))
+    st.set_str("sandbox", sandbox)
+    var terminals = JsVal.of_object()
+    terminals.set_str("registerBackend", mk_cb("ctx_reg", st.share()))
+    terminals.set_str("hasOwnerActivity", mk_cb("ctx_act", st.share()))
+    var sp = JsVal.of_object()
+    sp.set_str("defaultMode", JsVal.of_str(policy_mode))
+    sp.set_str("overrideOf", mk_cb("ctx_ov", st.share()))
+    sp.set_str("resolve", mk_cb("ctx_res_pol", st.share()))
+    var wd = JsVal.of_object()
+    wd.set_str("ensure", mk_cb("ctx_wd", st.share()))
+    var sub = JsVal.of_object()
+    sub.set_str("spawnTerminal", mk_cb("ctx_spawn", st.share()))
+    var ctx = JsVal.of_object()
+    ctx.set_str("registered", reg)
+    ctx.set_str("terminals", terminals)
+    ctx.set_str("sandboxPolicy", sp)
+    ctx.set_str("workingDirectory", wd)
+    ctx.set_str("subprocess", sub)
+    ctx.set_str("get", mk_cb("ctx_get", st))
+    return ctx
+}
+
+fn sp_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "em_on" || op == "em_once" {
+        var ev = sp_arg(args, 0).as_str()
+        var arr = gp(st, ev)
+        if arr.tag() == 5 {
+            arr.arr_push(sp_arg(args, 1))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "em_off" {
+        return JsVal.of_undefined()
+    }
+    if op == "em_emit" {
+        var ev = sp_arg(args, 0).as_str()
+        var arr = gp(st, ev)
+        var i = 0
+        while i < arr.arr_len() {
+            var _c = call_1(arr.arr_get(i), JsVal.of_undefined(), sp_arg(args, 1))
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "term_write" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "term_inspect" {
+        var fg = JsVal.of_object()
+        fg.set_str("processGroupId", gp(st, "pid"))
+        fg.set_str("inputWaiting", JsVal.of_bool(true))
+        return promise_resolve(fg)
+    }
+    if op == "term_signal" {
+        var sigs = gp(st.share(), "signals")
+        sigs.arr_push(sp_arg(args, 0))
+        return promise_resolve(gp(st, "pid"))
+    }
+    if op == "term_terminate" {
+        var ft = gp(st.share(), "failTerminate").as_bool()
+        if ft {
+            var e = JsVal.of_object()
+            e.set_str("__is_error", JsVal.of_bool(true))
+            e.set_str("name", JsVal.of_str("Error"))
+            e.set_str("message", JsVal.of_str("kill failed"))
+            return cordis.index.promise_reject(e)
+        }
+        var pwr = gp(st, "pwr")
+        var o = JsVal.of_object()
+        o.set_str("exitCode", JsVal.of_int(0))
+        o.set_str("signal", JsVal.of_null())
+        var _r = call_1(gp(pwr.share(), "resolve"), pwr, o)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "owner_on" {
+        st.arr_push(sp_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_reg" {
+        gp(st, "reg").arr_push(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_act" {
+        return gp(st, "hasActivity")
+    }
+    if op == "ctx_ov" {
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_res_pol" {
+        var roots = JsVal.of_array()
+        roots.arr_push(JsVal.of_str("/ws"))
+        var p = JsVal.of_object()
+        p.set_str("mode", gp(st, "policyMode"))
+        p.set_str("workspaceRoot", JsVal.of_str("/ws"))
+        p.set_str("allowNetwork", JsVal.of_bool(false))
+        p.set_str("writableRoots", roots)
+        return p
+    }
+    if op == "ctx_wd" {
+        return promise_resolve(JsVal.of_str("/ws"))
+    }
+    if op == "ctx_spawn" {
+        return promise_resolve(sp_make_terminal(4242))
+    }
+    if op == "ctx_get" {
+        if sp_arg(args, 0).as_str() == "sandbox" {
+            return gp(st, "sandbox")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sb_confine_empty" {
+        var r = JsVal.of_object()
+        r.set_str("argv", JsVal.of_array())
+        return promise_resolve(r)
+    }
+    if op == "call_spawn" {
+        return call_1(gp(st.share(), "b").share(), JsVal.of_undefined(), gp(st, "spec"))
+    }
+    if op == "read_bad_off" {
+        var req = JsVal.of_object()
+        req.set_str("offset", JsVal.of_int(-1))
+        req.set_str("count", JsVal.of_int(1))
+        return call_1(gp(st.share(), "read"), st, req)
+    }
+    if op == "read_bad_cnt" {
+        var req = JsVal.of_object()
+        req.set_str("offset", JsVal.of_int(0))
+        req.set_str("count", JsVal.of_int(0))
+        return call_1(gp(st.share(), "read"), st, req)
+    }
+    if op == "spawn_cap_env" {
+        var sp = sp_arg(args, 0)
+        st.set_str("env", gp(sp, "env"))
+        return promise_resolve(sp_make_terminal(7001))
+    }
+    if op == "fake_sess_factory" {
+        var fs = JsVal.of_object()
+        fs.set_str("motd", JsVal.of_str("ready"))
+        fs.set_str("pid", JsVal.of_int(1))
+        fs.set_str("initialize", mk_cb("fs_init", st.share()))
+        fs.set_str("startSend", mk_cb("fs_send", st.share()))
+        fs.set_str("close", mk_cb("fs_close", st))
+        return fs
+    }
+    if op == "fs_init" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "fs_send" {
+        var res = JsVal.of_object()
+        res.set_str("viewport", JsVal.of_str("ok"))
+        res.set_str("waitReason", JsVal.of_str("stdin_read"))
+        var ss = JsVal.of_object()
+        ss.set_str("kind", JsVal.of_str("running"))
+        res.set_str("sessionStatus", ss)
+        res.set_str("truncated", JsVal.of_bool(false))
+        var op_o = JsVal.of_object()
+        op_o.set_str("done", promise_resolve(res))
+        return op_o
+    }
+    if op == "fs_close" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "fire_fence" {
+        var owner = gp(st.share(), "owner")
+        var ls = gp(owner.share(), "listeners")
+        var ev_data = JsVal.of_object()
+        ev_data.set_str("mode", gp(st, "mode"))
+        var ev = JsVal.of_object()
+        ev.set_str("type", JsVal.of_str("sandbox/mode"))
+        ev.set_str("data", ev_data)
+        var pair = JsVal.of_array()
+        pair.arr_push(gp(owner, "session"))
+        pair.arr_push(ev)
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str("emit"))
+        a.push(JsVal.of_str("session/event"))
+        a.push(pair.move)
+        return proxy_apply(ls.arr_get(0), JsVal.of_undefined(), a)
+    }
+    if op == "spawn_fixed_term" {
+        return promise_resolve(st)
+    }
+    if op == "fail_sess_factory" {
+        var fs = JsVal.of_object()
+        fs.set_str("initialize", mk_cb("fs_init_fail", st.share()))
+        fs.set_str("close", mk_cb("fs_close_real", st))
+        return fs
+    }
+    if op == "fs_init_fail" {
+        return cordis.index.promise_reject(make_terminal_error("PTY shell exited during startup", "STARTUP_EXITED", JsVal.of_undefined()))
+    }
+    if op == "fs_close_real" {
+        return call_1(gp(st.share(), "close"), st, sp_arg(args, 0))
+    }
+    if op == "call_start_send_closed" {
+        var req = JsVal.of_object()
+        req.set_str("text", JsVal.of_str("ls"))
+        req.set_str("submit", JsVal.of_bool(true))
+        return call_1(gp(st.share(), "startSend"), st, req)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn sp_read(sess JsVal, offset int, count int) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("offset", JsVal.of_int(offset))
+    req.set_str("count", JsVal.of_int(count))
+    return call_1(gp(sess.share(), "read"), sess, req)
+}
+
+fn sp_emit_data(term JsVal, data Str) void {
+    var out = gp(term, "output")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str("data"))
+    a.push(JsVal.of_str(data))
+    var _r = proxy_apply(gp(out.share(), "emit"), out, a)
+}
+
+fn sp_emit_end(term JsVal) void {
+    var out = gp(term, "output")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str("end"))
+    var _r = proxy_apply(gp(out.share(), "emit"), out, a)
+}
+
+fn sp_spawn_spec(owner JsVal, sid Str, sig JsVal) JsVal {
+    var sp = JsVal.of_object()
+    sp.set_str("owner", owner)
+    sp.set_str("sessionId", JsVal.of_str(sid))
+    if !is_nullable(sig.share()) {
+        sp.set_str("signal", sig)
+    }
+    return sp
+}
+
+fn case1() void {
+    var cid = "case_1_plugin_meta_and_backend_errors"
+    var defaults = schema_resolve(JsVal.of_object(), schema_from(config_schema()), SchemaOptions.empty()).value
+    var ctx = sp_make_ctx("danger-full-access", false, JsVal.of_undefined())
+    apply(ctx.share(), defaults.share())
+    var reg = gp(ctx, "registered")
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    f1.set_str("inject", inject_services())
+    f1.set_str("pwshPromptSetup", JsVal.of_str(pwsh_prompt_setup()))
+    f1.set_str("backendType", gp(defaults.share(), "backendType"))
+    f1.set_str("shellDialect", gp(defaults.share(), "shellDialect"))
+    f1.set_str("rows", gp(defaults.share(), "rows"))
+    f1.set_str("cols", gp(defaults.share(), "cols"))
+    f1.set_str("timeoutMs", gp(defaults.share(), "timeoutMs"))
+    f1.set_str("registeredCount", JsVal.of_int(reg.arr_len()))
+    f1.set_str("registeredType", gp(reg.arr_get(0), "type"))
+    emit_trace(cid.clone(), 1, f1)
+
+    var cfg = resolve_config(defaults)
+    var owner = sp_make_owner("a1")
+    var no_sb = create_bash_terminal_backend(sp_make_ctx("workspace-write", false, JsVal.of_undefined()), cfg.share(), JsVal.of_undefined(), JsVal.of_undefined())
+    var e_nosb = sp_capture_async(call_1(gp(no_sb.share(), "spawn"), no_sb.share(), sp_spawn_spec(owner.share(), "s1", JsVal.of_undefined())))
+
+    var sb = JsVal.of_object()
+    sb.set_str("confine", mk_cb("sb_confine_empty", JsVal.of_undefined()))
+    var empty_b = create_bash_terminal_backend(sp_make_ctx("read-only", false, sb), cfg, JsVal.of_undefined(), JsVal.of_undefined())
+    var e_empty = sp_capture_async(call_1(gp(empty_b.share(), "spawn"), empty_b, sp_spawn_spec(owner.share(), "s2", JsVal.of_undefined())))
+
+    var ab_reason = JsVal.of_object()
+    ab_reason.set_str("__is_error", JsVal.of_bool(true))
+    ab_reason.set_str("name", JsVal.of_str("Error"))
+    ab_reason.set_str("message", JsVal.of_str("caller stopped"))
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(true))
+    sig.set_str("reason", ab_reason)
+    var e_abort = sp_capture_async(call_1(gp(no_sb.share(), "spawn"), no_sb, sp_spawn_spec(owner, "s3", sig)))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("errNoSbCode", gp(e_nosb.share(), "code"))
+    f2.set_str("errNoSbMsg", gp(e_nosb, "message"))
+    f2.set_str("errEmptyCode", gp(e_empty.share(), "code"))
+    f2.set_str("errEmptyMsg", gp(e_empty, "message"))
+    f2.set_str("errAbortMsg", gp(e_abort, "message"))
+    emit_trace(cid.clone(), 2, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case2() void {
+    var cid = "case_2_session_read_and_truncation"
+    var defaults = schema_resolve(JsVal.of_object(), schema_from(config_schema()), SchemaOptions.empty()).value
+    var cfg = resolve_config(defaults)
+    var term = sp_make_terminal(4242)
+    var sess = create_local_pty_session(term.share(), cfg)
+    sp_emit_data(term, "l1\nl2\nl3\na你b")
+    var r0 = sp_read(sess.share(), 0, 2)
+    var r1 = sp_read(sess.share(), 1, 2)
+    var r_oob = sp_read(sess.share(), 99, 5)
+    var err_off = sp_capture_sync(mk_cb("read_bad_off", sess.share()))
+    var err_cnt = sp_capture_sync(mk_cb("read_bad_cnt", sess.share()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pid", gp(sess.share(), "pid"))
+    f1.set_str("statusKind", gp(call_0(gp(sess.share(), "status"), sess.share()), "kind"))
+    f1.set_str("r0", r0)
+    f1.set_str("r1", r1)
+    f1.set_str("rOob", r_oob)
+    f1.set_str("errOffMsg", gp(err_off, "message"))
+    f1.set_str("errCntMsg", gp(err_cnt, "message"))
+    emit_trace(cid.clone(), 1, f1)
+
+    var o2 = JsVal.of_object()
+    o2.set_str("scrollbackLines", JsVal.of_int(2))
+    o2.set_str("maxReadBytes", JsVal.of_int(4))
+    var cfg2 = resolve_config(schema_resolve(o2, schema_from(config_schema()), SchemaOptions.empty()).value)
+    var term2 = sp_make_terminal(5151)
+    var sess2 = create_local_pty_session(term2.share(), cfg2)
+    sp_emit_data(term2.share(), "x1\nx2\nx3\n")
+    var r_lines = sp_read(sess2.share(), 0, 10)
+    sp_emit_data(term2.share(), "a😀b")
+    var r_bytes = sp_read(sess2.share(), 0, 10)
+    var sig_box = sp_await(call_1(gp(sess2.share(), "signal"), sess2.share(), JsVal.of_str("SIGINT")))
+    sp_emit_end(term.share())
+    sp_emit_end(term2.share())
+    var _c1 = sp_await(call_1(gp(sess.share(), "close"), sess, JsVal.of_str("done")))
+    var _c2 = sp_await(call_1(gp(sess2.share(), "close"), sess2, JsVal.of_str("done")))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("rLines", r_lines)
+    f2.set_str("rBytes", r_bytes)
+    f2.set_str("sigRes", gp(sig_box, "val"))
+    f2.set_str("term2Signals", gp(term2, "signals"))
+    emit_trace(cid.clone(), 2, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case3() void {
+    var cid = "case_3_spawn_handshake_and_fence"
+    reset_sandbox_mode_fences()
+    var owner = sp_make_owner("owner-3")
+    var ctx = sp_make_ctx("danger-full-access", true, JsVal.of_undefined())
+
+    var b_cap = JsVal.of_object()
+    var b_o = JsVal.of_object()
+    b_o.set_str("shellDialect", JsVal.of_str("bash"))
+    var b_cfg = resolve_config(schema_resolve(b_o, schema_from(config_schema()), SchemaOptions.empty()).value)
+    var bash_b = create_bash_terminal_backend(ctx.share(), b_cfg, mk_cb("spawn_cap_env", b_cap.share()), mk_cb("fake_sess_factory", JsVal.of_undefined()))
+    var _b1 = sp_await(call_1(gp(bash_b.share(), "spawn"), bash_b, sp_spawn_spec(owner.share(), "pty-b", JsVal.of_undefined())))
+
+    var p_cap = JsVal.of_object()
+    var p_o = JsVal.of_object()
+    p_o.set_str("shellDialect", JsVal.of_str("pwsh"))
+    p_o.set_str("shellPath", JsVal.of_str("/usr/bin/pwsh"))
+    p_o.set_str("shellArgs", JsVal.of_array())
+    var p_cfg = resolve_config(schema_resolve(p_o, schema_from(config_schema()), SchemaOptions.empty()).value)
+    var pwsh_b = create_bash_terminal_backend(ctx, p_cfg, mk_cb("spawn_cap_env", p_cap.share()), mk_cb("fake_sess_factory", JsVal.of_undefined()))
+    var _p1 = sp_await(call_1(gp(pwsh_b.share(), "spawn"), pwsh_b, sp_spawn_spec(owner.share(), "pty-p", JsVal.of_undefined())))
+
+    var fc1 = JsVal.of_object()
+    fc1.set_str("owner", owner.share())
+    fc1.set_str("mode", JsVal.of_str("read-only"))
+    var fence_err = sp_capture_sync(mk_cb("fire_fence", fc1))
+
+    var fc2 = JsVal.of_object()
+    fc2.set_str("owner", owner.share())
+    fc2.set_str("mode", JsVal.of_str("danger-full-access"))
+    var same_err = sp_capture_sync(mk_cb("fire_fence", fc2))
+
+    var b_env = gp(b_cap, "env")
+    var p_env = gp(p_cap, "env")
+    var f1 = JsVal.of_object()
+    f1.set_str("bashEnvKeys", sp_sort_strs(b_env.own_enumerable_string_keys()))
+    f1.set_str("bashPs1", gp(b_env, "PS1"))
+    f1.set_str("pwshEnvKeys", sp_sort_strs(p_env.own_enumerable_string_keys()))
+    f1.set_str("pwshNoColor", gp(p_env, "NO_COLOR"))
+    f1.set_str("fenceMsg", gp(fence_err, "message"))
+    f1.set_str("sameModeMsg", gp(same_err, "message"))
+    f1.set_str("listenerCount", JsVal.of_int(gp(owner, "listeners").arr_len()))
+    emit_trace(cid.clone(), 1, f1)
+
+    var fail_term = sp_make_terminal(6161)
+    gp(fail_term.share(), "_st").set_str("failTerminate", JsVal.of_bool(true))
+    var c_cfg = resolve_config(schema_resolve(JsVal.of_object(), schema_from(config_schema()), SchemaOptions.empty()).value)
+    var fail_sess = create_local_pty_session(fail_term.share(), c_cfg.share())
+    var cl_b = create_bash_terminal_backend(
+        sp_make_ctx("danger-full-access", false, JsVal.of_undefined()),
+        c_cfg,
+        mk_cb("spawn_fixed_term", fail_term),
+        mk_cb("fail_sess_factory", fail_sess.share()),
+    )
+    var cl_err = sp_capture_async(call_1(gp(cl_b.share(), "spawn"), cl_b, sp_spawn_spec(sp_make_owner("owner-c"), "pty-c", JsVal.of_undefined())))
+    var send_cl = sp_capture_sync(mk_cb("call_start_send_closed", fail_sess.share()))
+    var sig_cl = sp_capture_async(call_1(gp(fail_sess.share(), "signal"), fail_sess, JsVal.of_str("SIGINT")))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("cleanupCode", gp(cl_err.share(), "code"))
+    f2.set_str("cleanupMsg", gp(cl_err, "message"))
+    f2.set_str("sendClosedCode", gp(send_cl.share(), "code"))
+    f2.set_str("sendClosedMsg", gp(send_cl, "message"))
+    f2.set_str("sigClosedCode", gp(sig_cl.share(), "code"))
+    f2.set_str("sigClosedMsg", gp(sig_cl, "message"))
+    emit_trace(cid.clone(), 2, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case1()
+    case2()
+    case3()
+    print("ALL_SPEC_PASS|3")
+}

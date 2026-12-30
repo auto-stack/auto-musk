@@ -1,0 +1,1369 @@
+// Pure Auto `@deepseek-ai/dsh-terminal-bash` session mirrored from
+// `packages/terminal/terminal-bash/src/session.ts`
+// (blob a78c6e4f7cfcdb7c733d92ce39f9fc8aaf4ccc21) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use config.get_tb_host
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_terminal.error.make_terminal_error
+use sanitize.CONTROLLED_PROMPT
+use sanitize.create_terminal_sanitizer
+use sanitize.utf8_byte_length
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+const MAX_SAFE_INT f64 = 9007199254740991.0d
+
+fn ss_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ss_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn ss_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ss_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn ss_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ss_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ss_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ss_is_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < (0.0d - MAX_SAFE_INT) || f > MAX_SAFE_INT {
+            return false
+        }
+        return f == (f.to(i64)).to(f64)
+    }
+    return false
+}
+
+fn ss_err_obj(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("__is_error", JsVal.of_bool(true))
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn ss_abort_err(msg Str) JsVal {
+    var e = ss_err_obj(msg)
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn ss_cleanup_err(reason Str, cause JsVal) JsVal {
+    var e = ss_err_obj("PTY cleanup failed (" + reason + ")")
+    e.set_str("cause", cause)
+    return e
+}
+
+fn ss_to_err(err JsVal) JsVal {
+    if err.tag() == TAG_OBJECT {
+        var is_e = ss_gp(err.share(), "__is_error")
+        if is_e.tag() == TAG_BOOL && is_e.as_bool() {
+            return err
+        }
+        var msg = ss_gp(err.share(), "message")
+        if msg.tag() == TAG_STR {
+            return err
+        }
+    }
+    if err.tag() == TAG_STR {
+        return ss_err_obj(err.as_str())
+    }
+    return ss_err_obj("Error")
+}
+
+fn ss_num_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    if v.tag() == TAG_FLOAT {
+        return v.as_f64().to(int)
+    }
+    return fallback
+}
+
+fn ss_now_ms() int {
+    var h = get_tb_host()
+    var now_fn = ss_gp(h.share(), "now")
+    if now_fn.tag() == TAG_FUNC {
+        return ss_num_or(ss_call_0(now_fn, h), 0)
+    }
+    return 0
+}
+
+fn ss_set_timeout(cb JsVal, delay_ms int) JsVal {
+    var h = get_tb_host()
+    var st_fn = ss_gp(h.share(), "setTimeout")
+    if st_fn.tag() == TAG_FUNC {
+        return ss_call_2(st_fn, h, cb, JsVal.of_int(delay_ms))
+    }
+    return JsVal.of_undefined()
+}
+
+fn ss_clear_timeout(handle JsVal) void {
+    if is_nullable(handle.share()) {
+        return
+    }
+    var h = get_tb_host()
+    var ct_fn = ss_gp(h.share(), "clearTimeout")
+    if ct_fn.tag() == TAG_FUNC {
+        var _r = ss_call_1(ct_fn, h, handle)
+    }
+}
+
+fn ss_count_newlines(s Str) int {
+    var c = 0
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == 10 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+fn ss_split_lines(s Str) List<Str> {
+    var out = List<Str>.new()
+    var start = 0
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == 10 {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+fn ss_join_lines(lines List<Str>, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        if i > start {
+            out = out + "\n"
+        }
+        out = out + lines.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+/// UTF-8 codepoint-boundary tail truncation (`utf8Tail`).
+pub fn utf8_tail(text Str, max_bytes int) JsVal {
+    var out = JsVal.of_object()
+    if utf8_byte_length(text.clone()) <= max_bytes {
+        out.set_str("text", JsVal.of_str(text))
+        out.set_str("truncated", JsVal.of_bool(false))
+        return out
+    }
+    var starts = List<int>.new()
+    var ends = List<int>.new()
+    var lens = List<int>.new()
+    var i = 0
+    var n = text.len()
+    while i < n {
+        var cp = text.char_at(i).to_codepoint()
+        var cu = 1
+        var b = 3
+        if cp <= 0x7f {
+            b = 1
+        } else if cp <= 0x7ff {
+            b = 2
+        } else if cp >= 0xd800 && cp <= 0xdbff && i + 1 < n {
+            var lo = text.char_at(i + 1).to_codepoint()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                cu = 2
+                b = 4
+            }
+        } else if cp > 0xffff {
+            b = 4
+        }
+        starts.push(i)
+        ends.push(i + cu)
+        lens.push(b)
+        i = i + cu
+    }
+    var bytes = 0
+    var keep = starts.len()
+    while keep > 0 {
+        var nb = lens.get(keep - 1)
+        if bytes + nb > max_bytes {
+            break
+        }
+        bytes = bytes + nb
+        keep = keep - 1
+    }
+    var kept = ""
+    if keep < starts.len() {
+        kept = text.slice(starts.get(keep), n).to(Str)
+    }
+    out.set_str("text", JsVal.of_str(kept))
+    out.set_str("truncated", JsVal.of_bool(true))
+    return out
+}
+
+fn ss_buf_sync(obj JsVal, st JsVal) void {
+    var dropped = ss_gp(st.share(), "dropped").as_bool()
+    var text = ss_gp(st, "text").as_str()
+    obj.set_str("truncated", JsVal.of_bool(dropped))
+    obj.set_str("isEmpty", JsVal.of_bool(text.len() == 0))
+}
+
+fn ss_buf_append(obj JsVal, st JsVal, chunk Str) void {
+    if chunk.len() == 0 {
+        return
+    }
+    var text = ss_gp(st.share(), "text").as_str()
+    var bytes = ss_gp(st.share(), "bytes").as_int()
+    var newlines = ss_gp(st.share(), "newlines").as_int()
+    var last_cu = ss_gp(st.share(), "lastCodeUnit").as_int()
+    var dropped = ss_gp(st.share(), "dropped").as_bool()
+    var max_bytes = ss_gp(st.share(), "maxBytes").as_int()
+    var max_lines_v = ss_gp(st.share(), "maxLines")
+    var has_max_lines = max_lines_v.is_number()
+    var max_lines = ss_num_or(max_lines_v, 0)
+
+    var chunk_bytes = utf8_byte_length(chunk.clone())
+    bytes = bytes + chunk_bytes
+    if text.len() > 0 {
+        var first_c = chunk.char_at(0).to_codepoint()
+        if last_cu >= 0xd800 && last_cu <= 0xdbff && first_c >= 0xdc00 && first_c <= 0xdfff {
+            bytes = bytes - 2
+        }
+    }
+    newlines = newlines + ss_count_newlines(chunk.clone())
+    last_cu = chunk.char_at(chunk.len() - 1).to_codepoint()
+    text = text + chunk
+
+    var start = 0
+    var tlen = text.len()
+    while start < tlen && (bytes > max_bytes || (has_max_lines && newlines >= max_lines)) {
+        var f = text.char_at(start).to_codepoint()
+        var paired = false
+        if f >= 0xd800 && f <= 0xdbff && start + 1 < tlen {
+            var s = text.char_at(start + 1).to_codepoint()
+            if s >= 0xdc00 && s <= 0xdfff {
+                paired = true
+            }
+        }
+        if paired {
+            bytes = bytes - 4
+            start = start + 2
+        } else {
+            if f < 0x80 {
+                bytes = bytes - 1
+            } else if f < 0x800 {
+                bytes = bytes - 2
+            } else if f <= 0xffff {
+                bytes = bytes - 3
+            } else {
+                bytes = bytes - 4
+            }
+            if f == 10 {
+                newlines = newlines - 1
+            }
+            start = start + 1
+        }
+        dropped = true
+    }
+    if start > 0 {
+        if start >= tlen {
+            text = ""
+            bytes = 0
+            newlines = 0
+            last_cu = 0
+        } else {
+            text = text.slice(start, tlen).to(Str)
+        }
+    }
+
+    st.set_str("text", JsVal.of_str(text))
+    st.set_str("bytes", JsVal.of_int(bytes))
+    st.set_str("newlines", JsVal.of_int(newlines))
+    st.set_str("lastCodeUnit", JsVal.of_int(last_cu))
+    st.set_str("dropped", JsVal.of_bool(dropped))
+    ss_buf_sync(obj, st)
+}
+
+fn ss_buf_snapshot(st JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(ss_gp(st.share(), "text").as_str()))
+    out.set_str("truncated", JsVal.of_bool(ss_gp(st, "dropped").as_bool()))
+    return out
+}
+
+fn ss_buf_consume(obj JsVal, st JsVal) JsVal {
+    var snap = ss_buf_snapshot(st.share())
+    var out = JsVal.of_object()
+    out.set_str("delta", ss_gp(snap.share(), "text"))
+    out.set_str("truncated", ss_gp(snap, "truncated"))
+    st.set_str("text", JsVal.of_str(""))
+    st.set_str("bytes", JsVal.of_int(0))
+    st.set_str("newlines", JsVal.of_int(0))
+    st.set_str("lastCodeUnit", JsVal.of_int(0))
+    st.set_str("dropped", JsVal.of_bool(false))
+    ss_buf_sync(obj, st)
+    return out
+}
+
+fn ss_buf_dispatch(op Str, st JsVal, obj JsVal, args List<JsVal>) JsVal {
+    if op == "append" {
+        ss_buf_append(obj, st, ss_arg(args, 0).as_str())
+        return JsVal.of_undefined()
+    }
+    if op == "snapshot" {
+        return ss_buf_snapshot(st)
+    }
+    if op == "consume" {
+        return ss_buf_consume(obj, st)
+    }
+    return JsVal.of_undefined()
+}
+
+type SsBufCb as JsCallable {
+    pub op Str
+    pub st JsVal
+    pub obj JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_buf_dispatch(.op.clone(), .st.share(), .obj.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsBufCb { op: .op.clone(), st: .st.share(), obj: .obj.share() }
+        return c
+    }
+}
+
+fn ss_mk_buf_cb(op Str, st JsVal, obj JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SsBufCb { op: op, st: st, obj: obj })
+}
+
+/// Construct a `BoundedTextBuffer` (`new BoundedTextBuffer(maxBytes, maxLines)`).
+pub fn create_bounded_text_buffer(max_bytes int, max_lines JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    st.set_str("maxLines", max_lines)
+    st.set_str("text", JsVal.of_str(""))
+    st.set_str("bytes", JsVal.of_int(0))
+    st.set_str("newlines", JsVal.of_int(0))
+    st.set_str("lastCodeUnit", JsVal.of_int(0))
+    st.set_str("dropped", JsVal.of_bool(false))
+
+    var obj = JsVal.of_object()
+    obj.set_str("truncated", JsVal.of_bool(false))
+    obj.set_str("isEmpty", JsVal.of_bool(true))
+    obj.set_str("append", ss_mk_buf_cb("append", st.share(), obj.share()))
+    obj.set_str("snapshot", ss_mk_buf_cb("snapshot", st.share(), obj.share()))
+    obj.set_str("consume", ss_mk_buf_cb("consume", st, obj.share()))
+    return obj
+}
+
+fn ss_op_dispatch(op Str, st JsVal, obj JsVal, args List<JsVal>) JsVal {
+    var output = ss_gp(st.share(), "output")
+    var pwr = ss_gp(st.share(), "pwr")
+    if op == "append" {
+        var fin = ss_gp(st.share(), "finished").as_bool()
+        if !fin {
+            var _a = ss_call_1(ss_gp(output.share(), "append"), output, ss_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "settle" {
+        var fin2 = ss_gp(st.share(), "finished").as_bool()
+        if fin2 {
+            return JsVal.of_undefined()
+        }
+        st.set_str("finished", JsVal.of_bool(true))
+        obj.set_str("settled", JsVal.of_bool(true))
+        var snap = ss_call_0(ss_gp(output.share(), "snapshot"), output)
+        var res = JsVal.of_object()
+        res.set_str("viewport", ss_gp(snap.share(), "text"))
+        res.set_str("waitReason", ss_arg(args, 0))
+        res.set_str("sessionStatus", ss_arg(args, 1))
+        var inherited = ss_is_true(ss_arg(args, 2))
+        var s_trunc = ss_gp(snap, "truncated").as_bool()
+        res.set_str("truncated", JsVal.of_bool(s_trunc || inherited))
+        var _r = ss_call_1(ss_gp(pwr.share(), "resolve"), pwr, res)
+        return JsVal.of_undefined()
+    }
+    if op == "fail" {
+        var fin3 = ss_gp(st.share(), "finished").as_bool()
+        if fin3 {
+            return JsVal.of_undefined()
+        }
+        st.set_str("finished", JsVal.of_bool(true))
+        obj.set_str("settled", JsVal.of_bool(true))
+        var _rj = ss_call_1(ss_gp(pwr.share(), "reject"), pwr, ss_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "readOutput" {
+        return ss_call_0(ss_gp(output.share(), "consume"), output)
+    }
+    if op == "setInitialForeground" {
+        var fg = ss_arg(args, 0)
+        var pgid = ss_gp(fg.share(), "processGroupId")
+        var iw = ss_gp(fg, "inputWaiting")
+        var iw_true = iw.tag() == TAG_BOOL && iw.as_bool()
+        st.set_str("initialForegroundPgid", pgid)
+        st.set_str("initialForegroundLeftWait", JsVal.of_bool(!iw_true))
+        return JsVal.of_undefined()
+    }
+    if op == "acceptsStdinWait" {
+        var pgid2 = ss_arg(args, 0)
+        var waiting = ss_arg(args, 1).as_bool()
+        var init_pgid = ss_gp(st.share(), "initialForegroundPgid")
+        if pgid2.tag() != init_pgid.tag() || (pgid2.is_number() && ss_num_or(pgid2, -1) != ss_num_or(init_pgid, -2)) {
+            return JsVal.of_bool(waiting)
+        }
+        if !waiting {
+            st.set_str("initialForegroundLeftWait", JsVal.of_bool(true))
+        }
+        var left = ss_gp(st, "initialForegroundLeftWait").as_bool()
+        return JsVal.of_bool(waiting && left)
+    }
+    if op == "cancel" {
+        var on_cancel_holder = ss_gp(st.share(), "onCancel")
+        var on_cancel_fn = ss_gp(on_cancel_holder, "fn")
+        var fin4 = ss_gp(st.share(), "finished").as_bool()
+        if fin4 {
+            return JsVal.of_bool(false)
+        }
+        st.set_str("cancelRequested", JsVal.of_bool(true))
+        obj.set_str("cancelRequested", JsVal.of_bool(true))
+        if on_cancel_fn.tag() == TAG_FUNC {
+            var _c = ss_call_0(on_cancel_fn, JsVal.of_undefined())
+        }
+        return JsVal.of_bool(true)
+    }
+    return JsVal.of_undefined()
+}
+
+type SsOpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+    pub obj JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_op_dispatch(.op.clone(), .st.share(), .obj.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsOpCb { op: .op.clone(), st: .st.share(), obj: .obj.share() }
+        return c
+    }
+}
+
+fn ss_mk_op_cb(op Str, st JsVal, obj JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SsOpCb { op: op, st: st, obj: obj })
+}
+
+/// Construct a `LocalSendOperation`.
+pub fn create_local_send_operation(max_bytes int, started_at int, on_cancel JsVal) JsVal {
+    var pwr = promise_with_resolvers()
+    var output = create_bounded_text_buffer(max_bytes, JsVal.of_undefined())
+    var st = JsVal.of_object()
+    st.set_str("output", output)
+    st.set_str("pwr", pwr.share())
+    var holder = JsVal.of_object()
+    holder.set_str("fn", on_cancel)
+    st.set_str("onCancel", holder.share())
+    st.set_str("finished", JsVal.of_bool(false))
+    st.set_str("cancelRequested", JsVal.of_bool(false))
+    st.set_str("initialForegroundPgid", JsVal.of_undefined())
+    st.set_str("initialForegroundLeftWait", JsVal.of_bool(true))
+
+    var obj = JsVal.of_object()
+    obj.set_str("_onCancelHolder", holder)
+    obj.set_str("done", ss_gp(pwr, "promise"))
+    obj.set_str("startedAt", JsVal.of_int(started_at))
+    obj.set_str("settled", JsVal.of_bool(false))
+    obj.set_str("cancelRequested", JsVal.of_bool(false))
+    obj.set_str("append", ss_mk_op_cb("append", st.share(), obj.share()))
+    obj.set_str("settle", ss_mk_op_cb("settle", st.share(), obj.share()))
+    obj.set_str("fail", ss_mk_op_cb("fail", st.share(), obj.share()))
+    obj.set_str("readOutput", ss_mk_op_cb("readOutput", st.share(), obj.share()))
+    obj.set_str("setInitialForeground", ss_mk_op_cb("setInitialForeground", st.share(), obj.share()))
+    obj.set_str("acceptsStdinWait", ss_mk_op_cb("acceptsStdinWait", st.share(), obj.share()))
+    obj.set_str("cancel", ss_mk_op_cb("cancel", st, obj.share()))
+    return obj
+}
+
+fn ss_noop_cb(op Str, _st JsVal, _args List<JsVal>) JsVal {
+    if op == "onData" {
+        var d = JsVal.of_object()
+        d.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), SsNoopCb { op: "dispose" }))
+        return d
+    }
+    if op == "write" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SsNoopCb as JsCallable {
+    pub op Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "write" && args.len() >= 2 && args.get(1).tag() == TAG_FUNC {
+            var _c = ss_call_0(args.get(1).share(), JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        return ss_noop_cb(.op.clone(), JsVal.of_undefined(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsNoopCb { op: .op.clone() }
+        return c
+    }
+}
+
+fn ss_create_emulator(config JsVal) JsVal {
+    var h = get_tb_host()
+    var factory = ss_gp(h.share(), "createHeadlessTerminal")
+    if factory.tag() == TAG_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("cols", ss_gp(config.share(), "cols"))
+        opts.set_str("rows", ss_gp(config, "rows"))
+        opts.set_str("scrollback", JsVal.of_int(0))
+        return ss_call_1(factory, h, opts)
+    }
+    var emu = JsVal.of_object()
+    emu.set_str("onData", register_js_function("onData", FN_REGULAR, false, JsVal.of_undefined(), SsNoopCb { op: "onData" }))
+    emu.set_str("write", register_js_function("write", FN_REGULAR, false, JsVal.of_undefined(), SsNoopCb { op: "write" }))
+    emu.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), SsNoopCb { op: "dispose" }))
+    return emu
+}
+
+fn ss_sess_reset_evidence(st JsVal) void {
+    st.set_str("lastOutputAt", JsVal.of_int(ss_now_ms()))
+    st.set_str("promptSeen", JsVal.of_bool(false))
+    st.set_str("promptTextSeen", JsVal.of_bool(false))
+    st.set_str("promptTail", JsVal.of_str(""))
+}
+
+fn ss_sess_append_output(st JsVal, text Str) void {
+    if text.len() == 0 {
+        return
+    }
+    st.set_str("lastOutputAt", JsVal.of_int(ss_now_ms()))
+    var sb = ss_gp(st.share(), "scrollback")
+    var _a = ss_call_1(ss_gp(sb.share(), "append"), sb, JsVal.of_str(text.clone()))
+    var act = ss_gp(st, "active")
+    if !is_nullable(act.share()) {
+        var _a2 = ss_call_1(ss_gp(act.share(), "append"), act, JsVal.of_str(text))
+    }
+}
+
+fn ss_sess_on_data(st JsVal, data Str) void {
+    var san = ss_gp(st.share(), "sanitizer")
+    var sanitized = ss_call_1(ss_gp(san.share(), "push"), san, JsVal.of_str(data))
+    ss_sess_append_output(st.share(), ss_gp(sanitized.share(), "text").as_str())
+    var prompt = ss_gp(sanitized.share(), "prompt").as_bool()
+    if prompt {
+        st.set_str("promptSeen", JsVal.of_bool(true))
+        st.set_str("promptTail", JsVal.of_str(""))
+        st.set_str("lastOutputAt", JsVal.of_int(ss_now_ms()))
+    }
+    var pseen = ss_gp(st.share(), "promptSeen").as_bool()
+    var ptail_in = ss_gp(sanitized, "promptTail")
+    if pseen && ptail_in.tag() == TAG_STR {
+        var ptail = ss_gp(st.share(), "promptTail").as_str()
+        var rem = CONTROLLED_PROMPT.len() + 1 - ptail.len()
+        if rem < 0 {
+            rem = 0
+        }
+        var incoming = ptail_in.as_str()
+        var take = incoming.len()
+        if take > rem {
+            take = rem
+        }
+        ptail = ptail + incoming.slice(0, take).to(Str)
+        if incoming.len() > rem {
+            ptail = CONTROLLED_PROMPT + "\u{0000}"
+        }
+        st.set_str("promptTail", JsVal.of_str(ptail.clone()))
+        st.set_str("promptTextSeen", JsVal.of_bool(ptail == CONTROLLED_PROMPT))
+    }
+}
+
+fn ss_sess_clear_timers(st JsVal) void {
+    ss_clear_timeout(ss_gp(st.share(), "activeTimer"))
+    st.set_str("activeTimer", JsVal.of_undefined())
+    ss_clear_timeout(ss_gp(st.share(), "activeDeadlineTimer"))
+    st.set_str("activeDeadlineTimer", JsVal.of_undefined())
+    st.set_str("pollingReady", JsVal.of_undefined())
+}
+
+fn ss_sess_clear_active(st JsVal) void {
+    var op = ss_gp(st.share(), "active")
+    ss_sess_clear_timers(st.share())
+    var ab = ss_gp(st.share(), "activeAbort")
+    if ab.tag() == TAG_FUNC {
+        var _r = ss_call_0(ab, JsVal.of_undefined())
+    }
+    st.set_str("activeAbort", JsVal.of_undefined())
+    var intr = ss_gp(st.share(), "interrupting")
+    if !is_nullable(op.share()) && intr.same_ref(op) {
+        st.set_str("interrupting", JsVal.of_undefined())
+    }
+    st.set_str("pollingReady", JsVal.of_undefined())
+    st.set_str("active", JsVal.of_undefined())
+}
+
+fn ss_sess_settle_active(st JsVal, wait_reason Str, retain bool) void {
+    var op = ss_gp(st.share(), "active")
+    if is_nullable(op.share()) {
+        return
+    }
+    var sb = ss_gp(st.share(), "scrollback")
+    var sb_trunc = ss_gp(sb, "truncated").as_bool()
+    if retain {
+        ss_sess_clear_timers(st.share())
+        var ab = ss_gp(st.share(), "activeAbort")
+        if ab.tag() == TAG_FUNC {
+            var _r = ss_call_0(ab, JsVal.of_undefined())
+        }
+        st.set_str("activeAbort", JsVal.of_undefined())
+    } else {
+        ss_sess_clear_active(st.share())
+    }
+    var status = ss_gp(st, "statusValue")
+    var _s = ss_call_3(ss_gp(op.share(), "settle"), op, JsVal.of_str(wait_reason), status, JsVal.of_bool(sb_trunc))
+}
+
+fn ss_sess_fail_active(st JsVal, err JsVal) void {
+    var op = ss_gp(st.share(), "active")
+    if is_nullable(op.share()) {
+        return
+    }
+    ss_sess_clear_active(st)
+    var _f = ss_call_1(ss_gp(op.share(), "fail"), op, err)
+}
+
+fn ss_sess_close_emulator(st JsVal) void {
+    if ss_gp(st.share(), "emulatorClosed").as_bool() {
+        return
+    }
+    st.set_str("emulatorClosed", JsVal.of_bool(true))
+    var ed = ss_gp(st.share(), "emulatorData")
+    if !is_nullable(ed.share()) {
+        var dfn = ss_gp(ed.share(), "dispose")
+        if dfn.tag() == TAG_FUNC {
+            var _r = ss_call_0(dfn, ed)
+        }
+    }
+    var emu = ss_gp(st, "emulator")
+    if !is_nullable(emu.share()) {
+        var dfn2 = ss_gp(emu.share(), "dispose")
+        if dfn2.tag() == TAG_FUNC {
+            var _r2 = ss_call_0(dfn2, emu)
+        }
+    }
+}
+
+fn ss_sess_on_transport_failure(st JsVal, err JsVal) void {
+    var failure = ss_to_err(err)
+    if is_nullable(ss_gp(st.share(), "transportFailure")) {
+        st.set_str("transportFailure", failure.share())
+    }
+    var ex = JsVal.of_object()
+    ex.set_str("kind", JsVal.of_str("exited"))
+    ex.set_str("exitCode", JsVal.of_null())
+    ex.set_str("signal", JsVal.of_null())
+    st.set_str("statusValue", ex)
+    ss_sess_close_emulator(st.share())
+    ss_sess_fail_active(st.share(), failure)
+    var term = ss_gp(st, "terminal")
+    var term_fn = ss_gp(term.share(), "terminate")
+    if term_fn.tag() == TAG_FUNC {
+        var _p = ss_call_0(term_fn, term)
+    }
+}
+
+fn ss_sess_starts_with(s Str, pfx Str) bool {
+    if pfx.len() > s.len() {
+        return false
+    }
+    return s.slice(0, pfx.len()).to(Str) == pfx
+}
+
+fn ss_sess_try_poll_settle(st JsVal, op JsVal, fg JsVal) bool {
+    var act = ss_gp(st.share(), "active")
+    var same_act = act.same_ref(op.share())
+    if !same_act {
+        return true
+    }
+    var st_v = ss_gp(st.share(), "statusValue")
+    if ss_gp(st_v, "kind").as_str() == "exited" {
+        ss_sess_settle_active(st, "session_exit", false)
+        return true
+    }
+    if ss_gp(st.share(), "closing").as_bool() {
+        return true
+    }
+    var cfg = ss_gp(st.share(), "config")
+    var now = ss_now_ms()
+    var last_out = ss_gp(st.share(), "lastOutputAt").as_int()
+    var idle_for = now - last_out
+    var pseen = ss_gp(st.share(), "promptSeen").as_bool()
+    var ptseen = ss_gp(st.share(), "promptTextSeen").as_bool()
+    var fg_valid = !is_nullable(fg.share())
+    var fg_pgid = ss_gp(fg.share(), "processGroupId")
+    if pseen && fg_valid && is_nullable(ss_gp(st.share(), "shellPgid")) {
+        st.set_str("shellPgid", fg_pgid.share())
+    }
+    var shell_pgid = ss_gp(st.share(), "shellPgid")
+    var poll_ms = ss_num_or(ss_gp(cfg.share(), "pollIntervalMs"), 50)
+    if pseen && ptseen && idle_for >= poll_ms && fg_valid && ss_num_or(fg_pgid.share(), -1) == ss_num_or(shell_pgid, -2) {
+        ss_sess_settle_active(st, "stdin_read", false)
+        return true
+    }
+    var elapsed = now - ss_gp(op.share(), "startedAt").as_int()
+    var initializing = ss_gp(st.share(), "initializing").as_bool()
+    var sb = ss_gp(st.share(), "scrollback")
+    var sb_empty = ss_gp(sb, "isEmpty").as_bool()
+    var startup_has_out = !initializing || !sb_empty
+    var exact_after = ss_num_or(ss_gp(cfg.share(), "exactProbeAfterMs"), 150)
+    if startup_has_out && fg_valid {
+        var iw = ss_is_true(ss_gp(fg, "inputWaiting"))
+        var acc = ss_call_2(ss_gp(op.share(), "acceptsStdinWait"), op, fg_pgid, JsVal.of_bool(iw)).as_bool()
+        if elapsed >= exact_after && acc {
+            ss_sess_settle_active(st, "stdin_read", false)
+            return true
+        }
+    }
+    var handoff = 0
+    if pseen {
+        handoff = ss_num_or(ss_gp(cfg.share(), "handoffGraceMs"), 500)
+    }
+    var ptail = ss_gp(st.share(), "promptTail").as_str()
+    var tail_pending = pseen && !ptseen && ss_sess_starts_with(CONTROLLED_PROMPT, ptail)
+    var tail_grace = 0
+    if tail_pending {
+        tail_grace = ss_num_or(ss_gp(cfg.share(), "promptTailGraceMs"), 0)
+    }
+    var idle_ms = ss_num_or(ss_gp(cfg, "idleSilenceMs"), 3000)
+    if startup_has_out && idle_for >= idle_ms + handoff + tail_grace {
+        ss_sess_settle_active(st, "inferred_idle", false)
+        return true
+    }
+    return false
+}
+
+fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal>) JsVal {
+    if op == "on_term_data" {
+        var chunk = ss_arg(args, 0)
+        var text = ""
+        if chunk.tag() == TAG_STR {
+            text = chunk.as_str()
+        } else {
+            var ts_fn = ss_gp(chunk.share(), "toString")
+            if ts_fn.tag() == TAG_FUNC {
+                text = ss_call_1(ts_fn, chunk, JsVal.of_str("utf8")).as_str()
+            }
+        }
+        var emu = ss_gp(st.share(), "emulator")
+        var eclosed = ss_gp(st.share(), "emulatorClosed").as_bool()
+        if !eclosed && !is_nullable(emu.share()) {
+            var wfn = ss_gp(emu.share(), "write")
+            if wfn.tag() == TAG_FUNC {
+                var _w = ss_call_2(wfn, emu, JsVal.of_str(text.clone()), JsVal.of_undefined())
+            }
+        }
+        ss_sess_on_data(st, text)
+        return JsVal.of_undefined()
+    }
+    if op == "on_term_end" {
+        var san = ss_gp(st.share(), "sanitizer")
+        var flushed = ss_call_0(ss_gp(san.share(), "flush"), san).as_str()
+        ss_sess_append_output(st.share(), flushed)
+        ss_sess_close_emulator(st.share())
+        var pwr = ss_gp(st, "outputEnded")
+        var _r = ss_call_0(ss_gp(pwr.share(), "resolve"), pwr)
+        return JsVal.of_undefined()
+    }
+    if op == "on_term_err" {
+        ss_sess_close_emulator(st.share())
+        ss_sess_on_transport_failure(st.share(), ss_arg(args, 0))
+        var pwr = ss_gp(st, "outputEnded")
+        var _r = ss_call_0(ss_gp(pwr.share(), "resolve"), pwr)
+        return JsVal.of_undefined()
+    }
+    if op == "on_exit_wait" {
+        var outcome = ss_arg(args, 0)
+        st.set_str("pendingOutcome", outcome)
+        var ended = ss_gp(st.share(), "outputEnded")
+        var ep = ss_gp(ended, "promise")
+        return promise_then(ep, ss_mk_sess_cb("on_exit_done", st, obj, extra), JsVal.of_undefined())
+    }
+    if op == "on_exit_done" {
+        if !is_nullable(ss_gp(st.share(), "transportFailure")) {
+            return JsVal.of_undefined()
+        }
+        var outcome = ss_gp(st.share(), "pendingOutcome")
+        var ex = JsVal.of_object()
+        ex.set_str("kind", JsVal.of_str("exited"))
+        ex.set_str("exitCode", ss_gp(outcome.share(), "exitCode"))
+        ex.set_str("signal", ss_gp(outcome, "signal"))
+        st.set_str("statusValue", ex)
+        ss_sess_settle_active(st, "session_exit", false)
+        return JsVal.of_undefined()
+    }
+    if op == "on_transport_fail" {
+        ss_sess_on_transport_failure(st, ss_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_emu_data" {
+        var d = ss_arg(args, 0)
+        var term = ss_gp(st.share(), "terminal")
+        var wfn = ss_gp(term.share(), "write")
+        var eclosed = ss_gp(st.share(), "emulatorClosed").as_bool()
+        if wfn.tag() == TAG_FUNC && !eclosed {
+            var _p = ss_call_1(wfn, term, d)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_cancel_op" {
+        var act = ss_gp(st.share(), "active")
+        var is_act = act.same_ref(extra.share())
+        if !is_act {
+            return JsVal.of_undefined()
+        }
+        st.set_str("interrupting", extra.share())
+        ss_clear_timeout(ss_gp(st.share(), "activeTimer"))
+        st.set_str("activeTimer", JsVal.of_undefined())
+        var term = ss_gp(st.share(), "terminal")
+        var sfn = ss_gp(term.share(), "signalForeground")
+        if sfn.tag() == TAG_FUNC {
+            var p = ss_call_1(sfn, term, JsVal.of_str("SIGINT"))
+            var _p2 = promise_then(p, ss_mk_sess_cb("on_interrupt_done", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_interrupt_err", st, obj, extra))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_interrupt_done" {
+        if ss_gp(st.share(), "interrupting").same_ref(extra.share()) {
+            st.set_str("interrupting", JsVal.of_undefined())
+        }
+        if ss_gp(st.share(), "active").same_ref(extra.share()) && ss_gp(extra.share(), "settled").as_bool() {
+            ss_sess_clear_active(st)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_interrupt_err" {
+        if ss_gp(st.share(), "interrupting").same_ref(extra.share()) {
+            st.set_str("interrupting", JsVal.of_undefined())
+        }
+        var is_act_ie = ss_gp(st.share(), "active").same_ref(extra.share())
+        var is_cls_ie = ss_gp(st.share(), "closing").as_bool()
+        if is_act_ie && !is_cls_ie {
+            ss_sess_on_transport_failure(st, ss_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_deadline" {
+        if ss_gp(st.share(), "active").same_ref(extra.share()) {
+            var retain = !is_nullable(ss_gp(st.share(), "activeWrite")) || ss_gp(st.share(), "interrupting").same_ref(extra)
+            ss_sess_settle_active(st, "timeout", retain)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_fg_ready" {
+        var fg = ss_arg(args, 0)
+        var is_act_fg = ss_gp(st.share(), "active").same_ref(extra.share())
+        var is_cls_fg = ss_gp(st.share(), "closing").as_bool()
+        if !is_act_fg || is_cls_fg {
+            return JsVal.of_undefined()
+        }
+        var _si = ss_call_1(ss_gp(extra.share(), "setInitialForeground"), extra.share(), fg)
+        var req = ss_gp(st.share(), "pendingRequest")
+        var text = ss_gp(req.share(), "text").as_str()
+        var submit = ss_gp(req.share(), "submit").as_bool()
+        var input = text
+        if submit {
+            input = input + "\r"
+        }
+        var cancel_req = ss_gp(extra.share(), "cancelRequested").as_bool()
+        if input.len() > 0 && !cancel_req {
+            ss_sess_reset_evidence(st.share())
+            var term = ss_gp(st.share(), "terminal")
+            var wp = ss_call_1(ss_gp(term.share(), "write"), term, JsVal.of_str(input))
+            st.set_str("activeWrite", wp.share())
+            var _w = promise_then(wp, ss_mk_sess_cb("on_write_done", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_write_err", st, obj, extra))
+            return JsVal.of_undefined()
+        }
+        if !cancel_req {
+            return ss_sess_cb_dispatch("on_write_done", st, obj, extra, List<JsVal>.new())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_write_done" {
+        st.set_str("activeWrite", JsVal.of_undefined())
+        if ss_gp(extra.share(), "cancelRequested").as_bool() {
+            return JsVal.of_undefined()
+        }
+        if ss_gp(st.share(), "active").same_ref(extra.share()) && ss_gp(extra.share(), "settled").as_bool() {
+            ss_sess_clear_active(st)
+            return JsVal.of_undefined()
+        }
+        var is_act_wd = ss_gp(st.share(), "active").same_ref(extra.share())
+        var is_cls_wd = ss_gp(st.share(), "closing").as_bool()
+        if is_act_wd && !is_cls_wd {
+            var term = ss_gp(st.share(), "terminal")
+            var p = ss_call_0(ss_gp(term.share(), "inspectForeground"), term)
+            var _p2 = promise_then(p, ss_mk_sess_cb("on_poll_fg", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_fg_err", st, obj, extra))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_poll_fg" {
+        var settled = ss_sess_try_poll_settle(st.share(), extra.share(), ss_arg(args, 0))
+        if !settled {
+            var cfg = ss_gp(st.share(), "config")
+            var delay = ss_num_or(ss_gp(cfg, "pollIntervalMs"), 50)
+            var t = ss_set_timeout(ss_mk_sess_cb("on_poll_tick", st.share(), obj, extra), delay)
+            st.set_str("activeTimer", t)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_poll_tick" {
+        st.set_str("activeTimer", JsVal.of_undefined())
+        var is_act_pt = ss_gp(st.share(), "active").same_ref(extra.share())
+        var is_cls_pt = ss_gp(st.share(), "closing").as_bool()
+        if is_act_pt && !is_cls_pt {
+            var term = ss_gp(st.share(), "terminal")
+            var p = ss_call_0(ss_gp(term.share(), "inspectForeground"), term)
+            var _p2 = promise_then(p, ss_mk_sess_cb("on_poll_fg", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_fg_err", st, obj, extra))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_fg_err" || op == "on_write_err" {
+        st.set_str("activeWrite", JsVal.of_undefined())
+        var is_act_fe = ss_gp(st.share(), "active").same_ref(extra.share())
+        var is_cls_fe = ss_gp(st.share(), "closing").as_bool()
+        if is_act_fe && !is_cls_fe {
+            if ss_gp(extra.share(), "settled").as_bool() {
+                ss_sess_clear_active(st)
+            } else {
+                ss_sess_fail_active(st, ss_arg(args, 0))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_init_res" {
+        var res = ss_arg(args, 0)
+        st.set_str("initializing", JsVal.of_bool(false))
+        var wr = ss_gp(res.share(), "waitReason").as_str()
+        if wr == "session_exit" {
+            return promise_reject(make_terminal_error("PTY shell exited during startup", "STARTUP_EXITED", JsVal.of_undefined()))
+        }
+        if wr == "timeout" {
+            return promise_reject(make_terminal_error("PTY shell did not reach readiness before startup timeout", "STARTUP_TIMEOUT", JsVal.of_undefined()))
+        }
+        obj.set_str("motd", ss_gp(res, "viewport"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_init_err" {
+        st.set_str("initializing", JsVal.of_bool(false))
+        return promise_reject(ss_arg(args, 0))
+    }
+    if op == "on_signal_ok" {
+        var out = JsVal.of_object()
+        out.set_str("delivered", JsVal.of_bool(true))
+        out.set_str("targetPgid", ss_arg(args, 0))
+        return out
+    }
+    if op == "on_close_term_ok" {
+        ss_sess_settle_active(st.share(), "session_exit", false)
+        var comp = ss_gp(st.share(), "completion")
+        return promise_then(comp, ss_mk_sess_cb("on_close_done", st, obj, extra), JsVal.of_undefined())
+    }
+    if op == "on_close_term_err" {
+        var reason_s = extra.as_str()
+        var ce = ss_cleanup_err(reason_s, ss_arg(args, 0))
+        st.set_str("closePromise", JsVal.of_undefined())
+        ss_sess_fail_active(st, ce.share())
+        return promise_reject(ce)
+    }
+    if op == "on_close_done" {
+        var term = ss_gp(st.share(), "terminal")
+        var output = ss_gp(term, "output")
+        var off_fn = ss_gp(output.share(), "off")
+        if off_fn.tag() == TAG_FUNC {
+            var _o1 = ss_call_2(off_fn.share(), output.share(), JsVal.of_str("data"), ss_gp(st.share(), "onTermData"))
+            var _o2 = ss_call_2(off_fn.share(), output.share(), JsVal.of_str("end"), ss_gp(st.share(), "onTermEnd"))
+            var _o3 = ss_call_2(off_fn, output, JsVal.of_str("error"), ss_gp(st.share(), "onTermErr"))
+        }
+        var tf = ss_gp(st, "transportFailure")
+        if !is_nullable(tf.share()) {
+            return promise_reject(tf)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_abort" {
+        var _c = ss_call_0(ss_gp(extra.share(), "cancel"), extra)
+        return JsVal.of_undefined()
+    }
+    if op == "on_remove_abort" {
+        var sig = ss_gp(extra.share(), "signal")
+        var listener = ss_gp(extra, "listener")
+        var rfn = ss_gp(sig.share(), "removeEventListener")
+        if rfn.tag() == TAG_FUNC {
+            var _r = ss_call_2(rfn, sig, JsVal.of_str("abort"), listener)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SsSessCb as JsCallable {
+    pub op Str
+    pub st JsVal
+    pub obj JsVal
+    pub extra JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_sess_cb_dispatch(.op.clone(), .st.share(), .obj.share(), .extra.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsSessCb { op: .op.clone(), st: .st.share(), obj: .obj.share(), extra: .extra.share() }
+        return c
+    }
+}
+
+fn ss_mk_sess_cb(op Str, st JsVal, obj JsVal, extra JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SsSessCb { op: op, st: st, obj: obj, extra: extra })
+}
+
+fn ss_sess_method(op Str, st JsVal, obj JsVal, args List<JsVal>) JsVal {
+    if op == "status" {
+        return ss_gp(st, "statusValue")
+    }
+    if op == "read" {
+        var req = ss_arg(args, 0)
+        var sb = ss_gp(st.share(), "scrollback")
+        var snap = ss_call_0(ss_gp(sb.share(), "snapshot"), sb)
+        var snap_text = ss_gp(snap.share(), "text").as_str()
+        var snap_trunc = ss_gp(snap, "truncated").as_bool()
+        var lines = ss_split_lines(snap_text.clone())
+        var total_lines = 0
+        if snap_text.len() > 0 {
+            total_lines = lines.len()
+        }
+        var offset_v = ss_gp(req.share(), "offset")
+        if is_nullable(offset_v.share()) {
+            offset_v = JsVal.of_int(0)
+        }
+        var count_v = ss_gp(req, "count")
+        if is_nullable(count_v.share()) {
+            count_v = JsVal.of_int(500)
+        }
+        if !ss_is_safe_int(offset_v.share()) || ss_num_or(offset_v.share(), -1) < 0 {
+            throw_plain_error("Error", "PTY read offset must be a non-negative safe integer")
+            return JsVal.of_undefined()
+        }
+        if !ss_is_safe_int(count_v.share()) || ss_num_or(count_v.share(), 0) <= 0 {
+            throw_plain_error("Error", "PTY read count must be a positive safe integer")
+            return JsVal.of_undefined()
+        }
+        var offset = ss_num_or(offset_v, 0)
+        var count = ss_num_or(count_v, 500)
+        var res = JsVal.of_object()
+        if offset >= total_lines {
+            res.set_str("text", JsVal.of_str(""))
+            res.set_str("totalLines", JsVal.of_int(total_lines))
+            res.set_str("lineBegin", JsVal.of_int(offset))
+            res.set_str("lineEnd", JsVal.of_int(offset))
+            res.set_str("truncated", JsVal.of_bool(snap_trunc))
+            return res
+        }
+        var end = total_lines - offset
+        var start = end - count
+        if start < 0 {
+            start = 0
+        }
+        var requested = ss_join_lines(lines, start, end)
+        var cfg = ss_gp(st, "config")
+        var max_rb = ss_num_or(ss_gp(cfg, "maxReadBytes"), 262144)
+        var bounded = utf8_tail(requested, max_rb)
+        var btext = ss_gp(bounded.share(), "text").as_str()
+        var btrunc = ss_gp(bounded, "truncated").as_bool()
+        var ret_lines = 0
+        if btext.len() > 0 {
+            ret_lines = ss_split_lines(btext.clone()).len()
+        }
+        res.set_str("text", JsVal.of_str(btext))
+        res.set_str("totalLines", JsVal.of_int(total_lines))
+        res.set_str("lineBegin", JsVal.of_int(offset))
+        res.set_str("lineEnd", JsVal.of_int(offset + ret_lines))
+        res.set_str("truncated", JsVal.of_bool(snap_trunc || btrunc))
+        return res
+    }
+    if op == "signal" {
+        if ss_gp(st.share(), "closing").as_bool() {
+            return promise_reject(make_terminal_error("PTY session is closing", "SESSION_CLOSING", JsVal.of_undefined()))
+        }
+        var term = ss_gp(st.share(), "terminal")
+        var p = ss_call_1(ss_gp(term.share(), "signalForeground"), term, ss_arg(args, 0))
+        return promise_then(p, ss_mk_sess_cb("on_signal_ok", st, obj, JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "close" {
+        var reason = ss_arg(args, 0).as_str()
+        st.set_str("closing", JsVal.of_bool(true))
+        var existing = ss_gp(st.share(), "closePromise")
+        if !is_nullable(existing.share()) {
+            return existing
+        }
+        ss_sess_clear_timers(st.share())
+        ss_sess_close_emulator(st.share())
+        var term = ss_gp(st.share(), "terminal")
+        var tp = ss_call_0(ss_gp(term.share(), "terminate"), term)
+        var cp = promise_then(
+            tp,
+            ss_mk_sess_cb("on_close_term_ok", st.share(), obj.share(), JsVal.of_str(reason.clone())),
+            ss_mk_sess_cb("on_close_term_err", st.share(), obj, JsVal.of_str(reason)),
+        )
+        st.set_str("closePromise", cp.share())
+        return cp
+    }
+    if op == "initialize" {
+        st.set_str("initializing", JsVal.of_bool(true))
+        var req = JsVal.of_object()
+        req.set_str("text", JsVal.of_str(""))
+        req.set_str("submit", JsVal.of_bool(false))
+        var sig = ss_arg(args, 0)
+        if !is_nullable(sig.share()) {
+            req.set_str("signal", sig)
+        }
+        var req_args = List<JsVal>.new()
+        req_args.push(req)
+        var send_op = ss_sess_method("startSend", st.share(), obj.share(), req_args)
+        var done_p = ss_gp(send_op, "done")
+        return promise_then(
+            done_p,
+            ss_mk_sess_cb("on_init_res", st.share(), obj.share(), JsVal.of_undefined()),
+            ss_mk_sess_cb("on_init_err", st, obj, JsVal.of_undefined()),
+        )
+    }
+    if op == "startSend" {
+        if ss_gp(st.share(), "closing").as_bool() {
+            throw_js_val(make_terminal_error("PTY session is closing", "SESSION_CLOSING", JsVal.of_undefined()))
+            return JsVal.of_undefined()
+        }
+        if ss_gp(ss_gp(st.share(), "statusValue"), "kind").as_str() == "exited" {
+            throw_js_val(make_terminal_error("PTY session has exited", "SESSION_EXITED", JsVal.of_undefined()))
+            return JsVal.of_undefined()
+        }
+        if !is_nullable(ss_gp(st.share(), "active")) {
+            var draining = ""
+            if !is_nullable(ss_gp(st.share(), "activeWrite")) {
+                draining = " or draining provider write"
+            } else if !is_nullable(ss_gp(st.share(), "interrupting")) {
+                draining = " or draining foreground interrupt"
+            }
+            throw_js_val(make_terminal_error("PTY session already has an active send" + draining, "SEND_ACTIVE", JsVal.of_undefined()))
+            return JsVal.of_undefined()
+        }
+        var req = ss_arg(args, 0)
+        var sig = ss_gp(req.share(), "signal")
+        if ss_is_true(ss_gp(sig.share(), "aborted")) {
+            throw_js_val(ss_abort_err("PTY send aborted before write"))
+            return JsVal.of_undefined()
+        }
+        var cfg = ss_gp(st.share(), "config")
+        var max_rb = ss_num_or(ss_gp(cfg.share(), "maxReadBytes"), 262144)
+        var timeout_ms = ss_num_or(ss_gp(cfg, "timeoutMs"), 30000)
+        var send_op = create_local_send_operation(max_rb, ss_now_ms(), JsVal.of_undefined())
+        var on_cancel = ss_mk_sess_cb("on_cancel_op", st.share(), obj.share(), send_op.share())
+        var holder = ss_gp(send_op.share(), "_onCancelHolder")
+        holder.set_str("fn", on_cancel)
+        st.set_str("active", send_op.share())
+        st.set_str("pendingRequest", req)
+        ss_sess_reset_evidence(st.share())
+        if !is_nullable(sig.share()) {
+            var add_fn = ss_gp(sig.share(), "addEventListener")
+            if add_fn.tag() == TAG_FUNC {
+                var listener = ss_mk_sess_cb("on_abort", st.share(), obj.share(), send_op.share())
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var _ad = ss_call_3(add_fn, sig.share(), JsVal.of_str("abort"), listener.share(), opts)
+                var rem_ctx = JsVal.of_object()
+                rem_ctx.set_str("signal", sig)
+                rem_ctx.set_str("listener", listener)
+                st.set_str("activeAbort", ss_mk_sess_cb("on_remove_abort", st.share(), obj.share(), rem_ctx))
+            }
+        }
+        var dtimer = ss_set_timeout(ss_mk_sess_cb("on_deadline", st.share(), obj.share(), send_op.share()), timeout_ms)
+        st.set_str("activeDeadlineTimer", dtimer)
+        var term = ss_gp(st.share(), "terminal")
+        var fgp = ss_call_0(ss_gp(term.share(), "inspectForeground"), term)
+        var _fg = promise_then(
+            fgp,
+            ss_mk_sess_cb("on_fg_ready", st.share(), obj.share(), send_op.share()),
+            ss_mk_sess_cb("on_fg_err", st, obj, send_op.share()),
+        )
+        return send_op
+    }
+    return JsVal.of_undefined()
+}
+
+type SsSessMethod as JsCallable {
+    pub op Str
+    pub st JsVal
+    pub obj JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_sess_method(.op.clone(), .st.share(), .obj.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsSessMethod { op: .op.clone(), st: .st.share(), obj: .obj.share() }
+        return c
+    }
+}
+
+fn ss_mk_sess_method(op Str, st JsVal, obj JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SsSessMethod { op: op, st: st, obj: obj })
+}
+
+/// Construct a `LocalPtySession` (`new LocalPtySession(terminal, config)`).
+pub fn create_local_pty_session(terminal JsVal, config JsVal) JsVal {
+    var obj = JsVal.of_object()
+    obj.set_str("motd", JsVal.of_str(""))
+    obj.set_str("pid", ss_gp(terminal.share(), "pid"))
+
+    var emu = ss_create_emulator(config.share())
+    var max_rb = ss_num_or(ss_gp(config.share(), "maxReadBytes"), 262144)
+    var sb_max = ss_num_or(ss_gp(config.share(), "scrollbackMaxBytes"), 4194304)
+    var sb_lines = ss_gp(config.share(), "scrollbackLines")
+    var status_v = JsVal.of_object()
+    status_v.set_str("kind", JsVal.of_str("running"))
+
+    var st = JsVal.of_object()
+    st.set_str("terminal", terminal.share())
+    st.set_str("config", config)
+    st.set_str("emulator", emu.share())
+    st.set_str("emulatorData", JsVal.of_undefined())
+    st.set_str("emulatorClosed", JsVal.of_bool(false))
+    st.set_str("sanitizer", create_terminal_sanitizer(max_rb))
+    st.set_str("scrollback", create_bounded_text_buffer(sb_max, sb_lines))
+    st.set_str("outputEnded", promise_with_resolvers())
+    st.set_str("statusValue", status_v)
+    st.set_str("active", JsVal.of_undefined())
+    st.set_str("activeTimer", JsVal.of_undefined())
+    st.set_str("activeDeadlineTimer", JsVal.of_undefined())
+    st.set_str("activeAbort", JsVal.of_undefined())
+    st.set_str("interrupting", JsVal.of_undefined())
+    st.set_str("activeWrite", JsVal.of_undefined())
+    st.set_str("pollingReady", JsVal.of_undefined())
+    st.set_str("promptSeen", JsVal.of_bool(false))
+    st.set_str("promptTextSeen", JsVal.of_bool(false))
+    st.set_str("promptTail", JsVal.of_str(""))
+    st.set_str("shellPgid", JsVal.of_undefined())
+    st.set_str("initializing", JsVal.of_bool(false))
+    st.set_str("lastOutputAt", JsVal.of_int(ss_now_ms()))
+    st.set_str("closing", JsVal.of_bool(false))
+    st.set_str("closePromise", JsVal.of_undefined())
+    st.set_str("transportFailure", JsVal.of_undefined())
+    st.set_str("pendingRequest", JsVal.of_undefined())
+    st.set_str("pendingOutcome", JsVal.of_undefined())
+
+    var on_emu_data = ss_mk_sess_cb("on_emu_data", st.share(), obj.share(), JsVal.of_undefined())
+    var emu_data_fn = ss_gp(emu.share(), "onData")
+    if emu_data_fn.tag() == TAG_FUNC {
+        st.set_str("emulatorData", ss_call_1(emu_data_fn, emu, on_emu_data))
+    }
+
+    var on_term_data = ss_mk_sess_cb("on_term_data", st.share(), obj.share(), JsVal.of_undefined())
+    var on_term_end = ss_mk_sess_cb("on_term_end", st.share(), obj.share(), JsVal.of_undefined())
+    var on_term_err = ss_mk_sess_cb("on_term_err", st.share(), obj.share(), JsVal.of_undefined())
+    st.set_str("onTermData", on_term_data.share())
+    st.set_str("onTermEnd", on_term_end.share())
+    st.set_str("onTermErr", on_term_err.share())
+
+    var output = ss_gp(terminal.share(), "output")
+    var on_fn = ss_gp(output.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _o1 = ss_call_2(on_fn, output.share(), JsVal.of_str("data"), on_term_data)
+    }
+    var once_fn = ss_gp(output.share(), "once")
+    if once_fn.tag() == TAG_FUNC {
+        var _o2 = ss_call_2(once_fn.share(), output.share(), JsVal.of_str("end"), on_term_end)
+        var _o3 = ss_call_2(once_fn, output, JsVal.of_str("error"), on_term_err)
+    }
+
+    var done_p = ss_gp(terminal, "done")
+    var comp = promise_then(
+        done_p,
+        ss_mk_sess_cb("on_exit_wait", st.share(), obj.share(), JsVal.of_undefined()),
+        ss_mk_sess_cb("on_transport_fail", st.share(), obj.share(), JsVal.of_undefined()),
+    )
+    st.set_str("completion", comp)
+
+    obj.set_str("initialize", ss_mk_sess_method("initialize", st.share(), obj.share()))
+    obj.set_str("startSend", ss_mk_sess_method("startSend", st.share(), obj.share()))
+    obj.set_str("read", ss_mk_sess_method("read", st.share(), obj.share()))
+    obj.set_str("signal", ss_mk_sess_method("signal", st.share(), obj.share()))
+    obj.set_str("status", ss_mk_sess_method("status", st.share(), obj.share()))
+    obj.set_str("close", ss_mk_sess_method("close", st, obj.share()))
+    return obj
+}

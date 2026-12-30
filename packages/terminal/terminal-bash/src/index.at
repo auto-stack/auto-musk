@@ -1,0 +1,493 @@
+// Pure Auto `@deepseek-ai/dsh-terminal-bash` entry mirrored from
+// `packages/terminal/terminal-bash/src/index.ts`
+// (blob bdb60aa1772e81955f2be53a711d6ecaee503782) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+pub use config.config_schema
+use config.resolve_config
+use config.validate_config
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_pwsh_local.index.ENCODING_PREAMBLE
+use dsh_subprocess.error.make_subprocess_error_js
+use dsh_terminal.error.make_terminal_backend_cleanup_error
+use dsh_terminal.error.make_terminal_error
+use sanitize.CONTROLLED_PROMPT
+use session.create_local_pty_session
+
+pub const PLUGIN_NAME Str = "terminal-bash"
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _tb_fences_box List<JsVal> = List<JsVal>.new()
+
+/// Required Cordis services (`inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("terminals"))
+    out.arr_push(JsVal.of_str("sandboxPolicy"))
+    out.arr_push(JsVal.of_str("subprocess"))
+    out.arr_push(JsVal.of_str("workingDirectory"))
+    return out
+}
+
+/// Pwsh prompt bootstrap function (`PWSH_PROMPT_SETUP`).
+pub fn pwsh_prompt_setup() Str {
+    return "function prompt { [Console]::Write([char]27 + ']133;D;' + [int]$LASTEXITCODE + [char]7); '" + CONTROLLED_PROMPT + "' }"
+}
+
+fn tb_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tb_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn tb_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tb_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn tb_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tb_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tb_copy_own(dst JsVal, src JsVal) void {
+    if is_nullable(src.share()) || src.tag() != TAG_OBJECT {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), tb_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn tb_fences() JsVal {
+    if _tb_fences_box.len() == 0 {
+        _tb_fences_box.push(JsVal.of_array())
+    }
+    return _tb_fences_box.get(0).share()
+}
+
+fn tb_fence_find(owner JsVal) int {
+    var arr = tb_fences()
+    var i = 0
+    while i < arr.arr_len() {
+        if tb_gp(arr.arr_get(i), "owner").same_ref(owner.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Reset module-local sandbox mode fence state (for isolated test cases).
+pub fn reset_sandbox_mode_fences() void {
+    _tb_fences_box = List<JsVal>.new()
+}
+
+fn tb_fence_dispatch(state JsVal, owner JsVal, args List<JsVal>) JsVal {
+    var event_name = tb_arg(args, 1).as_str()
+    if event_name != "session/event" {
+        return JsVal.of_undefined()
+    }
+    var ev_args = tb_arg(args, 2)
+    if ev_args.tag() != TAG_ARRAY || ev_args.arr_len() < 2 {
+        return JsVal.of_undefined()
+    }
+    var session = ev_args.arr_get(0)
+    var ev = ev_args.arr_get(1)
+    var is_owner_sess = session.same_ref(tb_gp(owner.share(), "session"))
+    if !is_owner_sess {
+        return JsVal.of_undefined()
+    }
+    if tb_gp(ev.share(), "type").as_str() != "sandbox/mode" {
+        return JsVal.of_undefined()
+    }
+    var sp = tb_gp(state.share(), "sandboxPolicy")
+    var folded = tb_call_1(tb_gp(sp.share(), "overrideOf"), sp.share(), session)
+    var current_mode = ""
+    if is_nullable(folded.share()) {
+        current_mode = tb_gp(sp, "defaultMode").as_str()
+    } else {
+        current_mode = folded.as_str()
+    }
+    var next_mode = tb_gp(tb_gp(ev, "data"), "mode").as_str()
+    if next_mode == current_mode {
+        return JsVal.of_undefined()
+    }
+    var pty = tb_gp(state, "pty")
+    var has_act = tb_is_true(tb_call_1(tb_gp(pty.share(), "hasOwnerActivity"), pty, owner))
+    if !has_act {
+        return JsVal.of_undefined()
+    }
+    throw_plain_error(
+        "Error",
+        "cannot change sandbox mode from \"" + current_mode + "\" to \"" + next_mode + "\" while persistent terminal sessions are open or being created; wait for creation to settle and close them first",
+    )
+    return JsVal.of_undefined()
+}
+
+type TbCb as JsCallable {
+    pub op Str
+    pub a JsVal
+    pub b JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tb_cb_dispatch(.op.clone(), .a.share(), .b.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TbCb { op: .op.clone(), a: .a.share(), b: .b.share() }
+        return c
+    }
+}
+
+fn tb_mk_cb(op Str, a JsVal, b JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TbCb { op: op, a: a, b: b })
+}
+
+/// Install or refresh the per-agent sandbox-mode change fence (`ensureSandboxModeFence`).
+pub fn ensure_sandbox_mode_fence(ctx JsVal, owner JsVal) void {
+    var idx = tb_fence_find(owner.share())
+    if idx >= 0 {
+        var entry = tb_fences().arr_get(idx)
+        var existing = tb_gp(entry, "state")
+        existing.set_str("pty", tb_gp(ctx.share(), "terminals"))
+        existing.set_str("sandboxPolicy", tb_gp(ctx, "sandboxPolicy"))
+        return
+    }
+    var state = JsVal.of_object()
+    state.set_str("pty", tb_gp(ctx.share(), "terminals"))
+    state.set_str("sandboxPolicy", tb_gp(ctx, "sandboxPolicy"))
+    var rec = JsVal.of_object()
+    rec.set_str("owner", owner.share())
+    rec.set_str("state", state.share())
+    tb_fences().arr_push(rec)
+
+    var owner_ctx = tb_gp(owner.share(), "ctx")
+    var on_fn = tb_gp(owner_ctx.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("global", JsVal.of_bool(true))
+        var listener = tb_mk_cb("fence", state, owner)
+        var _r = tb_call_3(on_fn, owner_ctx, JsVal.of_str("internal/dispatch"), listener, opts)
+    }
+}
+
+/// Build terminal-specific environment overrides (`childEnvironment`).
+pub fn child_environment(sp_in JsVal, dialect Str) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("TERM", JsVal.of_str("dumb"))
+    out.set_str("PAGER", JsVal.of_str("cat"))
+    out.set_str("GIT_PAGER", JsVal.of_str("cat"))
+    out.set_str("DSH_SHELL", JsVal.of_str("1"))
+    out.set_str("DSH_SESSION_ID", tb_gp(tb_gp(sp_in.share(), "owner"), "id"))
+    out.set_str("DSH_PTY_SESSION_ID", tb_gp(sp_in, "sessionId"))
+    if dialect == "pwsh" {
+        out.set_str("NO_COLOR", JsVal.of_str("1"))
+        return out
+    }
+    out.set_str("PS1", JsVal.of_str(CONTROLLED_PROMPT))
+    out.set_str("PROMPT_COMMAND", JsVal.of_str("printf \"\\033]133;D;%s\\007\" \"$?\"; PS1='" + CONTROLLED_PROMPT + "'"))
+    out.set_str("BASH_SILENCE_DEPRECATION_WARNING", JsVal.of_str("1"))
+    return out
+}
+
+/// Shared startup deadline error (`startupTimeout`).
+pub fn startup_timeout_error() JsVal {
+    return make_terminal_error("PTY shell did not reach readiness before startup timeout", "STARTUP_TIMEOUT", JsVal.of_undefined())
+}
+
+/// Resolve spawn argv with optional sandbox confinement (`spawnArgv`).
+pub fn spawn_argv(ctx JsVal, config JsVal, policy JsVal, signal JsVal) JsVal {
+    var argv = JsVal.of_array()
+    argv.arr_push(tb_gp(config.share(), "shellPath"))
+    var sargs = tb_gp(config, "shellArgs")
+    if sargs.tag() == TAG_ARRAY {
+        var i = 0
+        while i < sargs.arr_len() {
+            argv.arr_push(sargs.arr_get(i))
+            i = i + 1
+        }
+    }
+    var mode = tb_gp(policy.share(), "mode").as_str()
+    if mode == "danger-full-access" {
+        return promise_resolve(argv)
+    }
+    var sandbox = tb_call_1(tb_gp(ctx.share(), "get"), ctx, JsVal.of_str("sandbox"))
+    if is_nullable(sandbox.share()) {
+        return promise_reject(make_terminal_error(
+            "terminal-bash: sandbox mode \"" + mode + "\" requires a ctx.sandbox provider in the execution world",
+            "NO_SANDBOX",
+            JsVal.of_undefined(),
+        ))
+    }
+    var pcopy = JsVal.of_object()
+    tb_copy_own(pcopy.share(), policy)
+    pcopy.set_str("mode", JsVal.of_str(mode))
+    var confined_p = tb_call_3(tb_gp(sandbox.share(), "confine"), sandbox, argv, pcopy, signal)
+    return promise_then(confined_p, tb_mk_cb("unwrap_argv", JsVal.of_undefined(), JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+/// Run the dialect-specific startup handshake (`startupSession`).
+pub fn startup_session(session JsVal, dialect Str, _timeout_ms int, signal JsVal) JsVal {
+    if tb_is_true(tb_gp(signal.share(), "aborted")) {
+        return promise_reject(tb_gp(signal, "reason"))
+    }
+    if dialect == "bash" {
+        return tb_call_1(tb_gp(session.share(), "initialize"), session, signal)
+    }
+    var state = JsVal.of_object()
+    state.set_str("session", session)
+    state.set_str("signal", signal)
+    state.set_str("viewport", JsVal.of_str(""))
+    return tb_pwsh_startup_step(state)
+}
+
+fn tb_pwsh_startup_step(state JsVal) JsVal {
+    var session = tb_gp(state.share(), "session")
+    var signal = tb_gp(state.share(), "signal")
+    var viewport = tb_gp(state.share(), "viewport").as_str()
+    var first = viewport.len() == 0
+    var req = JsVal.of_object()
+    if first {
+        req.set_str("text", JsVal.of_str(ENCODING_PREAMBLE + pwsh_prompt_setup()))
+        req.set_str("submit", JsVal.of_bool(true))
+    } else {
+        req.set_str("text", JsVal.of_str(""))
+        req.set_str("submit", JsVal.of_bool(false))
+    }
+    if !is_nullable(signal.share()) {
+        req.set_str("signal", signal)
+    }
+    var send_op = tb_call_1(tb_gp(session.share(), "startSend"), session, req)
+    var done_p = tb_gp(send_op, "done")
+    return promise_then(done_p, tb_mk_cb("pwsh_step_res", state, JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+/// Reject a failed startup only after its cleanup settles (`rejectAfterStartupCleanup`).
+pub fn reject_after_startup_cleanup(err JsVal, cleanup JsVal) JsVal {
+    var cp = tb_call_0(cleanup, JsVal.of_undefined())
+    return promise_then(
+        cp,
+        tb_mk_cb("rethrow_err", err.share(), JsVal.of_undefined()),
+        tb_mk_cb("wrap_cleanup_err", err, JsVal.of_undefined()),
+    )
+}
+
+fn tb_spawn_after_argv(state JsVal, argv JsVal) JsVal {
+    var sp_in = tb_gp(state.share(), "spec")
+    var sig = tb_gp(sp_in.share(), "signal")
+    if tb_is_true(tb_gp(sig.share(), "aborted")) {
+        return promise_reject(tb_gp(sig, "reason"))
+    }
+    if argv.tag() != TAG_ARRAY {
+        return promise_reject(make_subprocess_error_js("terminal-bash: sandbox returned empty argv", "SUBPROCESS_INVALID_ARGV", JsVal.of_undefined()))
+    }
+    if argv.arr_len() == 0 {
+        return promise_reject(make_subprocess_error_js("terminal-bash: sandbox returned empty argv", "SUBPROCESS_INVALID_ARGV", JsVal.of_undefined()))
+    }
+    if is_nullable(argv.arr_get(0)) {
+        return promise_reject(make_subprocess_error_js("terminal-bash: sandbox returned empty argv", "SUBPROCESS_INVALID_ARGV", JsVal.of_undefined()))
+    }
+    state.set_str("argv", argv)
+    var cwd_v = tb_gp(sp_in.share(), "cwd")
+    if !is_nullable(cwd_v.share()) {
+        return tb_spawn_with_cwd(state, cwd_v)
+    }
+    var ctx = tb_gp(state.share(), "ctx")
+    var wd = tb_gp(ctx, "workingDirectory")
+    var wd_p = tb_call_1(tb_gp(wd.share(), "ensure"), wd, tb_gp(sp_in, "owner"))
+    return promise_then(wd_p, tb_mk_cb("spawn_with_cwd", state, JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn tb_spawn_with_cwd(state JsVal, cwd JsVal) JsVal {
+    var sp_in = tb_gp(state.share(), "spec")
+    var cfg = tb_gp(state.share(), "config")
+    var dialect = tb_gp(cfg.share(), "shellDialect").as_str()
+    var spawn_spec = JsVal.of_object()
+    spawn_spec.set_str("argv", tb_gp(state.share(), "argv"))
+    spawn_spec.set_str("cwd", cwd)
+    spawn_spec.set_str("env", child_environment(sp_in.share(), dialect))
+    spawn_spec.set_str("rows", tb_gp(cfg.share(), "rows"))
+    spawn_spec.set_str("cols", tb_gp(cfg.share(), "cols"))
+    spawn_spec.set_str("terminalType", JsVal.of_str("dumb"))
+    spawn_spec.set_str("graceMs", tb_gp(cfg, "disposeGraceMs"))
+    spawn_spec.set_str("signal", tb_gp(sp_in, "signal"))
+
+    var spawn_fn = tb_gp(state.share(), "spawnTerminal")
+    var tp = tb_call_1(spawn_fn, JsVal.of_undefined(), spawn_spec)
+    return promise_then(tp, tb_mk_cb("spawn_after_term", state, JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn tb_spawn_after_term(state JsVal, terminal JsVal) JsVal {
+    var cfg = tb_gp(state.share(), "config")
+    var create_fn = tb_gp(state.share(), "createSession")
+    var session = JsVal.of_undefined()
+    if create_fn.tag() == TAG_FUNC {
+        var args = List<JsVal>.new()
+        args.push(terminal.share())
+        args.push(cfg.share())
+        session = proxy_apply(create_fn, JsVal.of_undefined(), args)
+    } else {
+        session = create_local_pty_session(terminal.share(), cfg.share())
+    }
+    var sp_in = tb_gp(state.share(), "spec")
+    var dialect = tb_gp(cfg.share(), "shellDialect").as_str()
+    var timeout_ms = tb_gp(cfg, "timeoutMs").as_int()
+    var sp = startup_session(session.share(), dialect, timeout_ms, tb_gp(sp_in, "signal"))
+    var pair = JsVal.of_object()
+    pair.set_str("session", session)
+    pair.set_str("terminal", terminal)
+    return promise_then(
+        sp,
+        tb_mk_cb("return_session", pair.share(), JsVal.of_undefined()),
+        tb_mk_cb("startup_failed", pair, JsVal.of_undefined()),
+    )
+}
+
+fn tb_cb_dispatch(op Str, a JsVal, b JsVal, args List<JsVal>) JsVal {
+    if op == "fence" {
+        return tb_fence_dispatch(a, b, args)
+    }
+    if op == "unwrap_argv" {
+        return tb_gp(tb_arg(args, 0), "argv")
+    }
+    if op == "pwsh_step_res" {
+        var res = tb_arg(args, 0)
+        var wr = tb_gp(res.share(), "waitReason").as_str()
+        if wr == "session_exit" {
+            return promise_reject(make_terminal_error("PTY shell exited during startup", "STARTUP_EXITED", JsVal.of_undefined()))
+        }
+        if wr == "timeout" {
+            return promise_reject(startup_timeout_error())
+        }
+        var vp = tb_gp(res, "viewport")
+        a.set_str("viewport", vp.share())
+        if wr == "stdin_read" {
+            var sess = tb_gp(a, "session")
+            sess.set_str("motd", vp)
+            return JsVal.of_undefined()
+        }
+        return tb_pwsh_startup_step(a)
+    }
+    if op == "rethrow_err" {
+        return promise_reject(a)
+    }
+    if op == "wrap_cleanup_err" {
+        return promise_reject(make_terminal_backend_cleanup_error(a, tb_arg(args, 0)))
+    }
+    if op == "spawn_default" {
+        var sub = tb_gp(a, "subprocess")
+        return tb_call_1(tb_gp(sub.share(), "spawnTerminal"), sub, tb_arg(args, 0))
+    }
+    if op == "spawn_after_argv" {
+        return tb_spawn_after_argv(a, tb_arg(args, 0))
+    }
+    if op == "spawn_with_cwd" {
+        return tb_spawn_with_cwd(a, tb_arg(args, 0))
+    }
+    if op == "spawn_after_term" {
+        return tb_spawn_after_term(a, tb_arg(args, 0))
+    }
+    if op == "return_session" {
+        return tb_gp(a, "session")
+    }
+    if op == "startup_failed" {
+        var sess = tb_gp(a, "session")
+        var cleanup = tb_mk_cb("close_sess", sess, JsVal.of_undefined())
+        return reject_after_startup_cleanup(tb_arg(args, 0), cleanup)
+    }
+    if op == "close_sess" {
+        return tb_call_1(tb_gp(a.share(), "close"), a, JsVal.of_str("PTY startup failed"))
+    }
+    if op == "backend_spawn" {
+        var sp_in = tb_arg(args, 0)
+        var sig = tb_gp(sp_in.share(), "signal")
+        if tb_is_true(tb_gp(sig.share(), "aborted")) {
+            return promise_reject(tb_gp(sig, "reason"))
+        }
+        var ctx = tb_gp(a.share(), "ctx")
+        var cfg = tb_gp(a.share(), "config")
+        ensure_sandbox_mode_fence(ctx.share(), tb_gp(sp_in.share(), "owner"))
+        var sp_svc = tb_gp(ctx.share(), "sandboxPolicy")
+        var policy_arg = JsVal.of_object()
+        policy_arg.set_str("session", tb_gp(tb_gp(sp_in.share(), "owner"), "session"))
+        var policy = tb_call_1(tb_gp(sp_svc.share(), "resolve"), sp_svc, policy_arg)
+        var state = JsVal.of_object()
+        state.set_str("ctx", ctx.share())
+        state.set_str("config", cfg.share())
+        state.set_str("spec", sp_in)
+        state.set_str("spawnTerminal", tb_gp(a.share(), "spawnTerminal"))
+        state.set_str("createSession", tb_gp(a, "createSession"))
+        var ap = spawn_argv(ctx, cfg, policy, sig)
+        return promise_then(ap, tb_mk_cb("spawn_after_argv", state, JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+/// Construct `BashTerminalBackend` (`new BashTerminalBackend(ctx, config, spawnTerminal?, createSession?)`).
+pub fn create_bash_terminal_backend(ctx JsVal, config JsVal, spawn_terminal JsVal, create_session JsVal) JsVal {
+    var st_fn = spawn_terminal
+    if st_fn.tag() != TAG_FUNC {
+        st_fn = tb_mk_cb("spawn_default", ctx.share(), JsVal.of_undefined())
+    }
+    var state = JsVal.of_object()
+    state.set_str("ctx", ctx)
+    state.set_str("config", config.share())
+    state.set_str("spawnTerminal", st_fn)
+    state.set_str("createSession", create_session)
+
+    var backend = JsVal.of_object()
+    backend.set_str("type", tb_gp(config, "backendType"))
+    backend.set_str("spawn", tb_mk_cb("backend_spawn", state, JsVal.of_undefined()))
+    return backend
+}
+
+/// Register the local PTY backend (`apply`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    var resolved = resolve_config(config)
+    validate_config(resolved.share())
+    var backend = create_bash_terminal_backend(ctx.share(), resolved, JsVal.of_undefined(), JsVal.of_undefined())
+    var terminals = tb_gp(ctx, "terminals")
+    var _r = tb_call_1(tb_gp(terminals.share(), "registerBackend"), terminals, backend)
+}
