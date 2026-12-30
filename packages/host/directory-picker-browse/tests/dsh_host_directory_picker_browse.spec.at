@@ -1,0 +1,405 @@
+// Behavioral trace spec for PLAN-177 (`@deepseek-ai/dsh-host-directory-picker-browse`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_host_directory_picker.index.js_directory_picker_ctor
+use dsh_host_directory_picker_browse.index.BrowseDirectoryPicker
+use dsh_host_directory_picker_browse.index.bounded_insert
+use dsh_host_directory_picker_browse.index.fully_qualified
+use dsh_host_directory_picker_browse.index.race_abort
+use dsh_host_directory_picker_browse.index.set_browse_fs_ops
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const P_FULFILLED int = 1
+const P_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(fn_v JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_1(fn_v JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_2(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn settle_val(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn settle_err_obj(p JsVal) JsVal {
+    drain_microtasks()
+    var out = JsVal.of_object()
+    if promise_state(p.share()) == P_FULFILLED {
+        out.set_str("ok", JsVal.of_bool(true))
+        return out
+    }
+    var r = promise_reason(p)
+    out.set_str("ok", JsVal.of_bool(false))
+    var nm = gp(r.share(), "name")
+    if nm.tag() == TAG_STR { out.set_str("name", nm) }
+    var cd = gp(r.share(), "code")
+    if cd.tag() == TAG_STR { out.set_str("code", cd) }
+    var mg = gp(r, "message")
+    if mg.tag() == TAG_STR { out.set_str("message", mg) }
+    return out
+}
+
+fn mk_cand(name Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("name", JsVal.of_str(name))
+    o.set_str("isDirectory", JsVal.of_bool(true))
+    o.set_str("isSymbolicLink", JsVal.of_bool(false))
+    return o
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecFsCb { op: op.clone(), st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn spec_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn mk_dirent(name Str, is_dir bool, is_sym bool) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("isDir", JsVal.of_bool(is_dir))
+    st.set_str("isSym", JsVal.of_bool(is_sym))
+    var d = JsVal.of_object()
+    d.set_str("name", JsVal.of_str(name))
+    d.set_str("isDirectory", mk_cb("de_is_dir", st.share()))
+    d.set_str("isSymbolicLink", mk_cb("de_is_sym", st))
+    return d
+}
+
+fn mk_dir_handle(items JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("items", items)
+    st.set_str("idx", JsVal.of_int(0))
+    var h = JsVal.of_object()
+    h.set_str("read", mk_cb("dh_read", st.share()))
+    h.set_str("close", mk_cb("dh_close", st))
+    return h
+}
+
+fn mk_stat_obj(is_dir bool) JsVal {
+    var st = JsVal.of_object(); st.set_str("isDir", JsVal.of_bool(is_dir))
+    var o = JsVal.of_object(); o.set_str("isDirectory", mk_cb("de_is_dir", st))
+    return o
+}
+
+fn mk_err_code(code Str, msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), "Error: " + msg)
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+fn spec_fs_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "de_is_dir" { return gp(st, "isDir") }
+    if op == "de_is_sym" { return gp(st, "isSym") }
+    if op == "dh_read" {
+        var idx = gp(st.share(), "idx").as_int()
+        var items = gp(st.share(), "items")
+        if idx >= items.arr_len() { return promise_resolve(JsVal.of_null()) }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        return promise_resolve(items.arr_get(idx))
+    }
+    if op == "dh_close" { return promise_resolve(JsVal.of_undefined()) }
+    if op == "homedir" { return JsVal.of_str("C:\\home") }
+    if op == "opendir" {
+        var target = spec_arg(args, 0).as_str()
+        if target == "C:\\root" {
+            var arr = JsVal.of_array()
+            arr.arr_push(mk_dirent("projects", true, false))
+            arr.arr_push(mk_dirent(".hidden-dir", true, false))
+            arr.arr_push(mk_dirent("notes.txt", false, false))
+            arr.arr_push(mk_dirent("linked", false, true))
+            arr.arr_push(mk_dirent("broken", false, true))
+            if gp(st, "hasFresh").as_bool() {
+                arr.arr_push(mk_dirent("fresh", true, false))
+            }
+            return promise_resolve(mk_dir_handle(arr))
+        }
+        if target == "C:\\root\\projects" {
+            var arr2 = JsVal.of_array()
+            arr2.arr_push(mk_dirent("harness", true, false))
+            return promise_resolve(mk_dir_handle(arr2))
+        }
+        return promise_reject(mk_err_code("ENOENT", "no such directory"))
+    }
+    if op == "stat" {
+        var target = spec_arg(args, 0).as_str()
+        if target == "C:\\root\\linked" {
+            return promise_resolve(mk_stat_obj(true))
+        }
+        return promise_reject(mk_err_code("ENOENT", "broken symlink"))
+    }
+    if op == "mkdir" {
+        var target = spec_arg(args, 0).as_str()
+        if target == "C:\\root\\projects" {
+            return promise_reject(mk_err_code("EEXIST", "exists"))
+        }
+        if target == "C:\\root\\no-such-dir\\child" {
+            return promise_reject(mk_err_code("ENOENT", "missing parent"))
+        }
+        if target == "C:\\root\\fresh" {
+            st.set_str("hasFresh", JsVal.of_bool(true))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "sig_add" {
+        st.set_str("listener", spec_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sig_rem" {
+        return JsVal.of_undefined()
+    }
+    if op == "abort_fire" {
+        st.set_str("aborted", JsVal.of_bool(true))
+        st.set_str("reason", spec_arg(args, 0))
+        var ls = gp(st, "listener")
+        if !is_nullable(ls.share()) {
+            var _r = call_0(ls, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecFsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_fs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecFsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_signal(aborted bool, reason JsVal) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("aborted", JsVal.of_bool(aborted))
+    s.set_str("reason", reason)
+    s.set_str("listener", JsVal.of_undefined())
+    s.set_str("addEventListener", mk_cb("sig_add", s.share()))
+    s.set_str("removeEventListener", mk_cb("sig_rem", s.share()))
+    s.set_str("fireAbort", mk_cb("abort_fire", s.share()))
+    return s
+}
+
+fn arr_names(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(gp(arr.arr_get(i), "name"))
+        i = i + 1
+    }
+    return out
+}
+
+fn arr_hidden(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(gp(arr.arr_get(i), "hidden"))
+        i = i + 1
+    }
+    return out
+}
+
+fn has_name(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var nm = gp(arr.arr_get(i), "name")
+        if nm.tag() == TAG_STR && nm.as_str() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn main() int {
+    // Install mock host-FS ops
+    var fs_st = JsVal.of_object()
+    fs_st.set_str("hasFresh", JsVal.of_bool(false))
+    var ops = JsVal.of_object()
+    ops.set_str("platform", JsVal.of_str("win32"))
+    ops.set_str("homedir", mk_cb("homedir", fs_st.share()))
+    ops.set_str("opendir", mk_cb("opendir", fs_st.share()))
+    ops.set_str("stat", mk_cb("stat", fs_st.share()))
+    ops.set_str("mkdir", mk_cb("mkdir", fs_st))
+    set_browse_fs_ops(ops)
+
+    // Case 1
+    var c1 = "case_1_pure_helpers"
+    var fq = JsVal.of_object()
+    fq.set_str("linuxAbs", JsVal.of_bool(fully_qualified("/home/x", "linux")))
+    fq.set_str("darwinRel", JsVal.of_bool(fully_qualified("x/y", "darwin")))
+    fq.set_str("winDriveBack", JsVal.of_bool(fully_qualified("C:\\projects", "win32")))
+    fq.set_str("winDriveFwd", JsVal.of_bool(fully_qualified("C:/projects", "win32")))
+    fq.set_str("winUncBack", JsVal.of_bool(fully_qualified("\\\\server\\share", "win32")))
+    fq.set_str("winUncFwd", JsVal.of_bool(fully_qualified("//server/share/deep", "win32")))
+    fq.set_str("winDrivelessBack", JsVal.of_bool(fully_qualified("\\foo", "win32")))
+    fq.set_str("winDrivelessFwd", JsVal.of_bool(fully_qualified("/foo", "win32")))
+    fq.set_str("winDriveRel", JsVal.of_bool(fully_qualified("C:relative", "win32")))
+    fq.set_str("winUncEmpty", JsVal.of_bool(fully_qualified("\\\\", "win32")))
+    fq.set_str("winUncSrvOnly", JsVal.of_bool(fully_qualified("\\\\server", "win32")))
+    fq.set_str("winUncNoShare", JsVal.of_bool(fully_qualified("\\\\server\\", "win32")))
+
+    var win = JsVal.of_array()
+    var evs = JsVal.of_array()
+    evs.arr_push(JsVal.of_bool(bounded_insert(win.share(), mk_cand("m"), 2)))
+    evs.arr_push(JsVal.of_bool(bounded_insert(win.share(), mk_cand("z"), 2)))
+    evs.arr_push(JsVal.of_bool(bounded_insert(win.share(), mk_cand("a"), 2)))
+    evs.arr_push(JsVal.of_bool(bounded_insert(win.share(), mk_cand("t"), 2)))
+    evs.arr_push(JsVal.of_bool(bounded_insert(win.share(), mk_cand("m"), 2)))
+    var f1a = JsVal.of_object()
+    f1a.set_str("fq", fq)
+    f1a.set_str("evictions", evs)
+    f1a.set_str("names", arr_names(win))
+    emit_trace(c1, 1, "fully_qualified_and_bounded_insert", f1a)
+
+    var ok_no_sig = settle_val(race_abort(promise_resolve(JsVal.of_str("ok")), JsVal.of_undefined()))
+    var live_sig = mk_signal(false, JsVal.of_undefined())
+    var ok_live = settle_val(race_abort(promise_resolve(JsVal.of_str("live-ok")), live_sig.share()))
+    var err_live = settle_err_obj(race_abort(promise_reject(new_error_with_stack("raw failure", "Error: raw failure")), live_sig))
+    var pending_pwr = promise_with_resolvers()
+    var ctrl_sig = mk_signal(false, JsVal.of_undefined())
+    var raced = race_abort(gp(pending_pwr.share(), "promise"), ctrl_sig.share())
+    var _ab = call_1(gp(ctrl_sig.share(), "fireAbort"), ctrl_sig, JsVal.of_str("caller left"))
+    var err_late = settle_err_obj(raced)
+    var _rj = call_1(gp(pending_pwr, "reject"), JsVal.of_undefined(), new_error_with_stack("late ignored", "Error: late ignored"))
+    var f1b = JsVal.of_object()
+    f1b.set_str("okNoSig", ok_no_sig)
+    f1b.set_str("okLive", ok_live)
+    f1b.set_str("errLiveMsg", gp(err_live, "message"))
+    f1b.set_str("errLateMsg", gp(err_late, "message"))
+    emit_trace(c1, 2, "race_abort", f1b)
+    print("CASE_PASS|" + c1)
+
+    // Case 2
+    var c2 = "case_2_list_and_truncation"
+    var cfg = JsVal.of_object(); cfg.set_str("maxEntries", JsVal.of_int(1000))
+    var svc = BrowseDirectoryPicker.create(Context.new(), cfg)
+    var cap = call_0(gp(svc.js_val.share(), "capability"), svc.js_val.share())
+    var cap2 = call_0(gp(svc.js_val.share(), "capability"), svc.js_val.share())
+    var inherits = svc.js_val.share().get_proto().get_proto().same_ref(gp(js_directory_picker_ctor(), "prototype"))
+    var list_fn = gp(cap.share(), "list")
+    var listing = settle_val(call_1(list_fn.share(), cap.share(), JsVal.of_str("C:\\root")))
+    var missing = settle_err_obj(call_1(list_fn.share(), cap.share(), JsVal.of_str("C:\\root\\no-such-dir")))
+    var rel_list = settle_err_obj(call_1(list_fn.share(), cap.share(), JsVal.of_str("projects")))
+    var gone_sig = mk_signal(true, new_error_with_stack("caller left", "Error: caller left"))
+    var aborted_list = settle_err_obj(call_2(list_fn.share(), cap.share(), JsVal.of_str("C:\\root"), gone_sig))
+    var crumbs = gp(listing.share(), "crumbs")
+    var tail_c = crumbs.arr_get(crumbs.arr_len() - 1)
+    var root_c = crumbs.arr_get(0)
+    var entries = gp(listing.share(), "entries")
+    var f2a = JsVal.of_object()
+    f2a.set_str("inheritsDirectoryPicker", JsVal.of_bool(inherits))
+    f2a.set_str("capKind", gp(cap.share(), "kind"))
+    f2a.set_str("sameCapRef", JsVal.of_bool(cap2.same_ref(cap.share())))
+    f2a.set_str("entryNames", arr_names(entries.share()))
+    f2a.set_str("entryHidden", arr_hidden(entries))
+    f2a.set_str("truncated", gp(listing, "truncated"))
+    f2a.set_str("crumbTailMatchesBase", JsVal.of_bool(gp(tail_c.share(), "name").as_str() == "root" && gp(tail_c, "path").as_str() == "C:\\root"))
+    f2a.set_str("crumbRootMatchesPath", JsVal.of_bool(gp(root_c.share(), "name").as_str() == gp(root_c, "path").as_str()))
+    f2a.set_str("missingCode", gp(missing.share(), "code"))
+    f2a.set_str("missingIsErr", JsVal.of_bool(gp(missing, "name").as_str() == "DirectoryPickerError"))
+    f2a.set_str("relCode", gp(rel_list, "code"))
+    f2a.set_str("abortedMsg", gp(aborted_list, "message"))
+    emit_trace(c2, 1, "list_basic_and_errors", f2a)
+
+    var cfg_cut = JsVal.of_object(); cfg_cut.set_str("maxEntries", JsVal.of_int(1))
+    var svc_cut = BrowseDirectoryPicker.create(Context.new(), cfg_cut)
+    var cap_cut = call_0(gp(svc_cut.js_val.share(), "capability"), svc_cut.js_val)
+    var list_cut_fn = gp(cap_cut.share(), "list")
+    var cut = settle_val(call_1(list_cut_fn.share(), cap_cut.share(), JsVal.of_str("C:\\root")))
+    var exact = settle_val(call_1(list_cut_fn, cap_cut, JsVal.of_str("C:\\root\\projects")))
+    var f2b = JsVal.of_object()
+    f2b.set_str("cutNames", arr_names(gp(cut.share(), "entries")))
+    f2b.set_str("cutTruncated", gp(cut, "truncated"))
+    f2b.set_str("exactNames", arr_names(gp(exact.share(), "entries")))
+    f2b.set_str("exactTruncated", gp(exact, "truncated"))
+    emit_trace(c2, 2, "list_max_entries_cut", f2b)
+    print("CASE_PASS|" + c2)
+
+    // Case 3
+    var c3 = "case_3_create_directory"
+    var cd_fn = gp(cap.share(), "createDirectory")
+    var created = settle_val(call_2(cd_fn.share(), cap.share(), JsVal.of_str("C:\\root"), JsVal.of_str("fresh")))
+    var after_list = settle_val(call_1(list_fn, cap.share(), JsVal.of_str("C:\\root")))
+    var exists_err = settle_err_obj(call_2(cd_fn.share(), cap.share(), JsVal.of_str("C:\\root"), JsVal.of_str("projects")))
+    var f3a = JsVal.of_object()
+    f3a.set_str("createdMatchesJoin", JsVal.of_bool(created.as_str() == "C:\\root\\fresh"))
+    f3a.set_str("containsFresh", JsVal.of_bool(has_name(gp(after_list, "entries"), "fresh")))
+    f3a.set_str("existsCode", gp(exists_err, "code"))
+    emit_trace(c3, 1, "create_and_exists", f3a)
+
+    var seg_errs = JsVal.of_array()
+    var bad_list = JsVal.of_array()
+    bad_list.arr_push(JsVal.of_str(""))
+    bad_list.arr_push(JsVal.of_str("  "))
+    bad_list.arr_push(JsVal.of_str("."))
+    bad_list.arr_push(JsVal.of_str(".."))
+    bad_list.arr_push(JsVal.of_str("a/b"))
+    bad_list.arr_push(JsVal.of_str("a\\b"))
+    var bi = 0
+    while bi < bad_list.arr_len() {
+        var e = settle_err_obj(call_2(cd_fn.share(), cap.share(), JsVal.of_str("C:\\root"), bad_list.arr_get(bi)))
+        seg_errs.arr_push(gp(e, "code"))
+        bi = bi + 1
+    }
+    var rel_create = settle_err_obj(call_2(cd_fn.share(), cap.share(), JsVal.of_str("projects"), JsVal.of_str("child")))
+    var missing_parent = settle_err_obj(call_2(cd_fn, cap, JsVal.of_str("C:\\root\\no-such-dir"), JsVal.of_str("child")))
+    var f3b = JsVal.of_object()
+    f3b.set_str("segErrors", seg_errs)
+    f3b.set_str("relCreateCode", gp(rel_create, "code"))
+    f3b.set_str("missingParentCode", gp(missing_parent, "code"))
+    emit_trace(c3, 2, "create_validation", f3b)
+    print("CASE_PASS|" + c3)
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
