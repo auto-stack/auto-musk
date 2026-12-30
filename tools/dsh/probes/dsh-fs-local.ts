@@ -56,12 +56,14 @@ async function case1ServiceConfigAndPaths(): Promise<void> {
 
     const missingStat = await fs.stat(tA)
     const emptyLstatCode = await asyncErrCode(() => fs.lstat(''))
+    const wsLstatCode = await asyncErrCode(() => fs.lstat('   '))
     emitTrace(cid, 2, {
       containsSelf: fs.contains(tDir, tDir),
       containsChild: fs.contains(tDir, tChild),
       containsSibling: fs.contains(tDir, tSibling),
       missingStatUndef: missingStat === undefined,
       emptyLstatCode,
+      wsLstatCode,
     })
   } finally {
     rmSync(root, { recursive: true, force: true })
