@@ -1,0 +1,118 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/read-target` mirrored from
+// `packages/fs/tool-fs/src/read-target.ts`
+// (blob 6fc61e7f5a968ab1d948807af8bf34b0e64fc657) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.types.fs_error_create
+use session_cwd.session_resolve_options
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn rt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rt_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn rt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rt_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    var ctx = rt_gp(st.share(), "ctx")
+    var exec = rt_gp(st.share(), "exec")
+    if op == "after_opts" {
+        var opts = rt_arg(args, 0)
+        var fs = rt_gp(ctx.share(), "fs")
+        var r_args = List<JsVal>.new()
+        r_args.push(rt_gp(st.share(), "requestedPath"))
+        r_args.push(opts.move)
+        var tp = proxy_apply(rt_gp(fs.share(), "resolve"), fs, r_args)
+        return promise_then(tp, rt_mk_cb("after_target", st), JsVal.of_undefined())
+    }
+    if op == "after_target" {
+        var target = rt_arg(args, 0)
+        st.set_str("target", target.share())
+        var fs = rt_gp(ctx, "fs")
+        var s_args = List<JsVal>.new()
+        s_args.push(target.move)
+        s_args.push(rt_gp(exec, "signal"))
+        var ip = proxy_apply(rt_gp(fs.share(), "stat"), fs, s_args)
+        return promise_then(ip, rt_mk_cb("after_stat", st), JsVal.of_undefined())
+    }
+    if op == "after_stat" {
+        var info = rt_arg(args, 0)
+        var target = rt_gp(st, "target")
+        var disp = rt_str_or(rt_gp(target.share(), "displayPath"), "")
+        if is_nullable(info.share()) {
+            var obs = JsVal.of_object()
+            obs.set_str("kind", JsVal.of_str("absent"))
+            var em_args = List<JsVal>.new()
+            em_args.push(JsVal.of_str("fs/observed"))
+            em_args.push(target.move)
+            em_args.push(obs.move)
+            em_args.push(exec.move)
+            var _em = proxy_apply(rt_gp(ctx.share(), "emit"), ctx, em_args)
+            return promise_reject(fs_error_create("cannot read \"" + disp + "\": not found", "FS_NOT_FOUND", JsVal.of_undefined()))
+        }
+        var itype = rt_str_or(rt_gp(info.share(), "type"), "")
+        if itype != "file" {
+            return promise_reject(fs_error_create("cannot read \"" + disp + "\": not a regular file", "FS_NOT_REGULAR_FILE", JsVal.of_undefined()))
+        }
+        var out = JsVal.of_object()
+        out.set_str("target", target)
+        out.set_str("info", info)
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type RtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return rt_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rt_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RtCb { op: op, st: st })
+}
+
+/// Resolve a path, observe absence, and require a regular file (`resolveRegularReadTarget`).
+pub fn resolve_regular_read_target(ctx JsVal, exec JsVal, requested_path Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("exec", exec.share())
+    st.set_str("requestedPath", JsVal.of_str(requested_path))
+    var opts_p = session_resolve_options(ctx, exec)
+    return promise_then(opts_p, rt_mk_cb("after_opts", st), JsVal.of_undefined())
+}

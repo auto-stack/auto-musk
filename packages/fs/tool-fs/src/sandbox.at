@@ -1,0 +1,233 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/sandbox` mirrored from
+// `packages/fs/tool-fs/src/sandbox.ts`
+// (blob 08b776fd927208ba0873cc0b8189fff781703c50) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.types.fs_error_create
+use dsh_fs.types.is_fs_error
+use dsh_sandbox.escalation.approve_escalation
+use dsh_sandbox.escalation.escalation_hint_marker
+use dsh_sandbox.escalation.escalation_targets
+use dsh_sandbox.escalation.sandbox_denial_marker
+use dsh_sandbox.escalation.sandbox_permissions_description
+use dsh_sandbox.escalation.validate_escalation_args
+use dsh_tools.schema.create_tool_args_error
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn sb_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sb_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sb_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn sb_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+fn sb_trim(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && sb_is_ws(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && sb_is_ws(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn sb_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sb_copy_with_mode(policy JsVal, mode JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = policy.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), sb_gp(policy.share(), k))
+        i = i + 1
+    }
+    out.set_str("mode", mode)
+    return out
+}
+
+fn sb_schema_fields(modes JsVal) JsVal {
+    var enum_copy = JsVal.of_array()
+    var i = 0
+    while i < modes.arr_len() {
+        enum_copy.arr_push(modes.arr_get(i))
+        i = i + 1
+    }
+    var sp_field = JsVal.of_object()
+    sp_field.set_str("type", JsVal.of_str("string"))
+    sp_field.set_str("enum", enum_copy)
+    sp_field.set_str("description", JsVal.of_str(sandbox_permissions_description("operation")))
+
+    var j_field = JsVal.of_object()
+    j_field.set_str("type", JsVal.of_str("string"))
+    j_field.set_str("description", JsVal.of_str("Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user\u{2019}s current request."))
+
+    var out = JsVal.of_object()
+    out.set_str("sandbox_permissions", sp_field)
+    out.set_str("justification", j_field)
+    return out
+}
+
+fn sb_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    var ctx = sb_gp(st.share(), "ctx")
+    var modes = sb_gp(st.share(), "escalationModes")
+    var policy_svc = sb_gp(st, "policy")
+    if op == "schemaFields" {
+        return sb_schema_fields(modes)
+    }
+    if op == "resolvePolicy" {
+        var tool_name = sb_arg(args, 0)
+        var call_args = sb_arg(args, 1)
+        var exec = sb_arg(args, 2)
+        var standing = JsVal.of_undefined()
+        if !is_nullable(policy_svc.share()) {
+            var agent = sb_gp(exec.share(), "agent")
+            var req = JsVal.of_object()
+            if !is_nullable(agent.share()) {
+                req.set_str("session", sb_gp(agent, "session"))
+            }
+            standing = sb_call_1(sb_gp(policy_svc.share(), "resolve"), policy_svc, req)
+        }
+        var sp = sb_gp(call_args.share(), "sandbox_permissions")
+        var raw_j = sb_gp(call_args, "justification")
+        if !is_nullable(sp.share()) && sp.tag() == TAG_STR && sb_str_or(sb_gp(standing.share(), "mode"), "") == sp.as_str() {
+            return promise_resolve(standing)
+        }
+        var just = raw_j.share()
+        if is_nullable(sp.share()) && raw_j.tag() == TAG_STR && sb_trim(raw_j.as_str()) == "" {
+            just = JsVal.of_undefined()
+        }
+        validate_escalation_args(sp.share(), just.share())
+        if is_nullable(sp.share()) || is_nullable(just.share()) {
+            return promise_resolve(standing)
+        }
+        if modes.arr_len() == 0 {
+            var errs = JsVal.of_array()
+            errs.arr_push(JsVal.of_str("sandbox_permissions is not available in this composition (no sandboxing filesystem to escalate)"))
+            throw_js_val(create_tool_args_error(errs))
+            return JsVal.of_undefined()
+        }
+        var ap_req = JsVal.of_object()
+        ap_req.set_str("requestedMode", sp)
+        ap_req.set_str("justification", just)
+        ap_req.set_str("effectiveMode", sb_gp(standing.share(), "mode"))
+        ap_req.set_str("subject", JsVal.of_str("operation"))
+
+        var approver = sb_call_1(sb_gp(ctx.share(), "get"), ctx, JsVal.of_str("approval"))
+        var ap_ctx = JsVal.of_object()
+        ap_ctx.set_str("approver", approver)
+        ap_ctx.set_str("agent", sb_gp(exec.share(), "agent"))
+        ap_ctx.set_str("callId", sb_gp(exec.share(), "callId"))
+        ap_ctx.set_str("toolName", tool_name)
+        ap_ctx.set_str("signal", sb_gp(exec, "signal"))
+        var ap_p = approve_escalation(ap_req, ap_ctx)
+        return promise_then(ap_p, sb_mk_cb("apply_mode", standing), JsVal.of_undefined())
+    }
+    if op == "apply_mode" {
+        return sb_copy_with_mode(st, sb_arg(args, 0))
+    }
+    if op == "mapError" {
+        var err = sb_arg(args, 0)
+        var policy = sb_arg(args, 1)
+        if !is_fs_error(err.share()) {
+            return err
+        }
+        var code = sb_str_or(sb_gp(err.share(), "code"), "")
+        if code != "FS_SANDBOX_DENIED" {
+            return err
+        }
+        var mode = sb_str_or(sb_gp(policy, "mode"), "")
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        return fs_error_create(
+            sandbox_denial_marker(mode) + "\n" + escalation_hint_marker("operation"),
+            "FS_SANDBOX_DENIED",
+            opts,
+        )
+    }
+    return JsVal.of_undefined()
+}
+
+type SbCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sb_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SbCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sb_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SbCb { op: op, st: st })
+}
+
+/// Construct `FsSandboxController` (`new FsSandboxController(ctx)`).
+pub fn create_fs_sandbox_controller(ctx JsVal) JsVal {
+    var fs = sb_gp(ctx.share(), "fs")
+    var default_mode = sb_gp(fs, "sandboxMode")
+    var modes = JsVal.of_array()
+    var policy = JsVal.of_undefined()
+    if !is_nullable(default_mode.share()) {
+        modes = escalation_targets()
+        policy = sb_call_1(sb_gp(ctx.share(), "get"), ctx.share(), JsVal.of_str("sandboxPolicy"))
+        if is_nullable(policy.share()) {
+            throw_plain_error("Error", "tool-fs: the mounted filesystem confines but ctx.sandboxPolicy is missing")
+            return JsVal.of_undefined()
+        }
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("escalationModes", modes.share())
+    st.set_str("policy", policy)
+
+    var obj = JsVal.of_object()
+    obj.set_str("escalationModes", modes)
+    obj.set_str("schemaFields", sb_mk_cb("schemaFields", st.share()))
+    obj.set_str("resolvePolicy", sb_mk_cb("resolvePolicy", st.share()))
+    obj.set_str("mapError", sb_mk_cb("mapError", st))
+    return obj
+}

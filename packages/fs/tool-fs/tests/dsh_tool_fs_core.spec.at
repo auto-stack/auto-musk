@@ -1,0 +1,408 @@
+// Auto behavioral spec for PLAN-191 (`@deepseek-ai/dsh-tool-fs` Slice 1/4).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.types.fs_error_create
+use dsh_tool_fs.diff.DIFF_CONTEXT
+use dsh_tool_fs.diff.compute_hunk_diffs
+use dsh_tool_fs.diff.diffs_from_meta
+use dsh_tool_fs.diff.path_from_meta
+use dsh_tool_fs.diff.stopped_from_meta
+use dsh_tool_fs.error.remediate_fs_error
+use dsh_tool_fs.image_error.image_input_error_codes
+use dsh_tool_fs.image_error.make_image_input_error
+use dsh_tool_fs.mutation_result.mutation_result
+use dsh_tool_fs.read_target.resolve_regular_read_target
+use dsh_tool_fs.sandbox.create_fs_sandbox_controller
+use dsh_tool_fs.session_cwd.session_resolve_options
+use schemastery.index.js_json_stringify
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sp_str_or(v JsVal, d Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return d
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id.clone()))
+    rec.set_str("op", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn null_if_undef(v JsVal) JsVal {
+    if is_nullable(v.share()) {
+        return JsVal.of_null()
+    }
+    return v
+}
+
+fn sp_contains(s Str, sub Str) bool {
+    var sn = s.len()
+    var nn = sub.len()
+    var i = 0
+    while i + nn <= sn {
+        if s.slice(i, i + nn).to(Str) == sub {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sp_ends_with(s Str, suf Str) bool {
+    if suf.len() > s.len() {
+        return false
+    }
+    return s.slice(s.len() - suf.len(), s.len()).to(Str) == suf
+}
+
+fn sp_str_gt(a Str, b Str) bool {
+    var an = a.len()
+    var bn = b.len()
+    var n = an
+    if bn < n {
+        n = bn
+    }
+    var i = 0
+    while i < n {
+        var ac = a.char_at(i).to_codepoint()
+        var bc = b.char_at(i).to_codepoint()
+        if ac != bc {
+            return ac > bc
+        }
+        i = i + 1
+    }
+    return an > bn
+}
+
+fn sp_sort_strs(arr List<Str>) JsVal {
+    var n = arr.len()
+    var i = 1
+    while i < n {
+        var cur = arr.get(i).clone()
+        var j = i - 1
+        while j >= 0 && sp_str_gt(arr.get(j).clone(), cur.clone()) {
+            var prev = arr.get(j).clone()
+            arr.set(j + 1, prev.move)
+            j = j - 1
+        }
+        arr.set(j + 1, cur.move)
+        i = i + 1
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        out.arr_push(JsVal.of_str(arr.get(k).clone()))
+        k = k + 1
+    }
+    return out
+}
+
+fn sp_await(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn sp_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_emit" {
+        var rec = JsVal.of_object()
+        rec.set_str("event", sp_arg(args, 0))
+        rec.set_str("kind", gp(sp_arg(args, 2), "kind"))
+        st.arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    if op == "fs_pp" {
+        var t = sp_arg(args, 0)
+        return JsVal.of_str("/abs/" + sp_str_or(gp(t, "displayPath"), ""))
+    }
+    if op == "fs_resolve" {
+        var req = sp_str_or(sp_arg(args, 0), "")
+        var opts = sp_arg(args, 1)
+        var cwd = gp(opts, "cwd")
+        var out = JsVal.of_object()
+        if cwd.tag() == TAG_STR {
+            out.set_str("displayPath", JsVal.of_str(cwd.as_str() + "/" + req))
+        } else {
+            out.set_str("displayPath", JsVal.of_str(req))
+        }
+        return promise_resolve(out)
+    }
+    if op == "fs_stat" {
+        var t = sp_arg(args, 0)
+        var dp = sp_str_or(gp(t, "displayPath"), "")
+        if sp_ends_with(dp.clone(), "missing.txt") {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var info = JsVal.of_object()
+        if sp_ends_with(dp, "dir") {
+            info.set_str("type", JsVal.of_str("directory"))
+        } else {
+            info.set_str("type", JsVal.of_str("file"))
+            info.set_str("size", JsVal.of_int(10))
+        }
+        return promise_resolve(info)
+    }
+    if op == "wd_ensure" {
+        return promise_resolve(JsVal.of_str("/wd"))
+    }
+    if op == "ctx_get_none" {
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_get_pol" {
+        if sp_str_or(sp_arg(args, 0), "") == "sandboxPolicy" {
+            var pol = JsVal.of_object()
+            pol.set_str("resolve", mk_cb("pol_res", JsVal.of_undefined()))
+            return pol
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "pol_res" {
+        var roots = JsVal.of_array()
+        roots.arr_push(JsVal.of_str("/ws"))
+        var p = JsVal.of_object()
+        p.set_str("mode", JsVal.of_str("workspace-write"))
+        p.set_str("workspaceRoot", JsVal.of_str("/ws"))
+        p.set_str("allowNetwork", JsVal.of_bool(false))
+        p.set_str("writableRoots", roots)
+        return p
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn case1() void {
+    var cid = "case_1_errors_and_image_error"
+    var not_obs = remediate_fs_error(fs_error_create("raw reason", "FS_NOT_OBSERVED", JsVal.of_undefined()), "a/b.ts")
+    var stale = remediate_fs_error(fs_error_create("changed since read", "FS_STALE_VERSION", JsVal.of_undefined()), "a/b.ts")
+    var other = remediate_fs_error(fs_error_create("missing", "FS_EDIT_NOT_FOUND", JsVal.of_undefined()), "a/b.ts")
+    var plain_in = JsVal.of_object()
+    plain_in.set_str("name", JsVal.of_str("Error"))
+    plain_in.set_str("message", JsVal.of_str("boom"))
+    var plain = remediate_fs_error(plain_in, "a/b.ts")
+    var f1 = JsVal.of_object()
+    f1.set_str("notObsCode", gp(not_obs.share(), "code"))
+    f1.set_str("notObsMsg", gp(not_obs, "message"))
+    f1.set_str("staleCode", gp(stale.share(), "code"))
+    f1.set_str("staleMsg", gp(stale, "message"))
+    f1.set_str("otherSame", JsVal.of_bool(sp_str_or(gp(other, "message"), "") == "missing"))
+    f1.set_str("plainSame", JsVal.of_bool(sp_str_or(gp(plain, "message"), "") == "boom"))
+    emit_trace(cid.clone(), 1, f1)
+
+    var img_err = make_image_input_error("bad model", "IMAGE_UNSUPPORTED_MODEL", JsVal.of_undefined())
+    var f2 = JsVal.of_object()
+    f2.set_str("codes", image_input_error_codes())
+    f2.set_str("imgName", gp(img_err.share(), "name"))
+    f2.set_str("imgCode", gp(img_err.share(), "code"))
+    f2.set_str("imgMsg", gp(img_err, "message"))
+    emit_trace(cid.clone(), 2, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case2() void {
+    var cid = "case_2_diff_and_meta_helpers"
+    var before = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"
+    var after = "line1\nline2\nline3\nCHANGED\nline5\nline6\nline7\nline8\n"
+    var single = compute_hunk_diffs("f.txt", before, after)
+    var ins = compute_hunk_diffs("n.txt", "", "a\nb\n")
+    var same = compute_hunk_diffs("s.txt", "abc\n", "abc\n")
+    var f1 = JsVal.of_object()
+    f1.set_str("diffContext", JsVal.of_int(DIFF_CONTEXT))
+    f1.set_str("single", single.share())
+    f1.set_str("insert", ins)
+    f1.set_str("sameCount", JsVal.of_int(same.arr_len()))
+    emit_trace(cid.clone(), 1, f1)
+
+    var ok_meta = JsVal.of_object()
+    ok_meta.set_str("diffs", single)
+    ok_meta.set_str("stopped", JsVal.of_bool(true))
+    ok_meta.set_str("path", JsVal.of_str("f.txt"))
+
+    var bad_d = JsVal.of_object()
+    bad_d.set_str("path", JsVal.of_str("f.txt"))
+    bad_d.set_str("oldText", JsVal.of_int(123))
+    bad_d.set_str("newText", JsVal.of_str("x"))
+    var bad_arr = JsVal.of_array()
+    bad_arr.arr_push(bad_d)
+    var bad_meta = JsVal.of_object()
+    bad_meta.set_str("diffs", bad_arr)
+
+    var st_bad = JsVal.of_object()
+    st_bad.set_str("stopped", JsVal.of_str("true"))
+    var p_empty = JsVal.of_object()
+    p_empty.set_str("path", JsVal.of_str(""))
+
+    var d_ok = diffs_from_meta(ok_meta.share())
+    var f2 = JsVal.of_object()
+    f2.set_str("diffsOkLen", JsVal.of_int(d_ok.arr_len()))
+    f2.set_str("diffsBad", null_if_undef(diffs_from_meta(bad_meta)))
+    f2.set_str("stoppedTrue", JsVal.of_bool(stopped_from_meta(ok_meta.share())))
+    f2.set_str("stoppedFalse", JsVal.of_bool(stopped_from_meta(st_bad)))
+    f2.set_str("pathOk", path_from_meta(ok_meta))
+    f2.set_str("pathEmpty", null_if_undef(path_from_meta(p_empty)))
+    emit_trace(cid.clone(), 2, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case3() void {
+    var cid = "case_3_target_mutation_and_sandbox"
+    var emitted = JsVal.of_array()
+    var fs = JsVal.of_object()
+    fs.set_str("sandboxMode", JsVal.of_undefined())
+    fs.set_str("processPath", mk_cb("fs_pp", JsVal.of_undefined()))
+    fs.set_str("resolve", mk_cb("fs_resolve", JsVal.of_undefined()))
+    fs.set_str("stat", mk_cb("fs_stat", JsVal.of_undefined()))
+    var wd = JsVal.of_object()
+    wd.set_str("ensure", mk_cb("wd_ensure", JsVal.of_undefined()))
+    var ctx = JsVal.of_object()
+    ctx.set_str("emit", mk_cb("ctx_emit", emitted.share()))
+    ctx.set_str("fs", fs)
+    ctx.set_str("workingDirectory", wd)
+    ctx.set_str("get", mk_cb("ctx_get_none", JsVal.of_undefined()))
+
+    var ex_no = JsVal.of_object()
+    ex_no.set_str("signal", JsVal.of_undefined())
+    var ag = JsVal.of_object()
+    ag.set_str("id", JsVal.of_str("a1"))
+    var ex_ag = JsVal.of_object()
+    ex_ag.set_str("agent", ag)
+    ex_ag.set_str("signal", JsVal.of_undefined())
+
+    var o_no = gp(sp_await(session_resolve_options(ctx.share(), ex_no.share())), "val")
+    var o_ag = gp(sp_await(session_resolve_options(ctx.share(), ex_ag)), "val")
+    var tgt = JsVal.of_object()
+    tgt.set_str("displayPath", JsVal.of_str("x.txt"))
+    var outcome = JsVal.of_object()
+    outcome.set_str("version", JsVal.of_str("v1"))
+    outcome.set_str("created", JsVal.of_bool(true))
+    var mr = mutation_result(ctx.share(), tgt, outcome, ex_no.share())
+
+    var miss_b = sp_await(resolve_regular_read_target(ctx.share(), ex_no.share(), "missing.txt"))
+    var miss_e = gp(miss_b, "reason")
+    var dir_b = sp_await(resolve_regular_read_target(ctx, ex_no, "dir"))
+    var dir_e = gp(dir_b, "reason")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("optsNoAgentHasCwd", JsVal.of_bool(!is_nullable(gp(o_no, "cwd"))))
+    f1.set_str("optsAgentCwd", gp(o_ag, "cwd"))
+    f1.set_str("mr", mr)
+    f1.set_str("missCode", gp(miss_e.share(), "code"))
+    f1.set_str("missMsg", gp(miss_e, "message"))
+    f1.set_str("dirCode", gp(dir_e.share(), "code"))
+    f1.set_str("dirMsg", gp(dir_e, "message"))
+    f1.set_str("emitted", emitted)
+    emit_trace(cid.clone(), 1, f1)
+
+    var bad_fs = JsVal.of_object()
+    bad_fs.set_str("sandboxMode", JsVal.of_str("workspace-write"))
+    var bad_ctx = JsVal.of_object()
+    bad_ctx.set_str("fs", bad_fs.share())
+    bad_ctx.set_str("get", mk_cb("ctx_get_none", JsVal.of_undefined()))
+    var missing_pol_msg = ""
+    try {
+        var _c = create_fs_sandbox_controller(bad_ctx)
+        missing_pol_msg = "NO_ERROR"
+    } catch m {
+        missing_pol_msg = sp_str_or(gp(take_thrown_val(m), "message"), "Error")
+    }
+
+    var good_ctx = JsVal.of_object()
+    good_ctx.set_str("fs", bad_fs)
+    good_ctx.set_str("get", mk_cb("ctx_get_pol", JsVal.of_undefined()))
+    var ctrl = create_fs_sandbox_controller(good_ctx)
+    var sf = proxy_apply(gp(ctrl.share(), "schemaFields"), ctrl.share(), List<JsVal>.new())
+    var pol_obj = JsVal.of_object()
+    pol_obj.set_str("mode", JsVal.of_str("workspace-write"))
+    var denied = call_2(gp(ctrl.share(), "mapError"), ctrl.share(), fs_error_create("nope", "FS_SANDBOX_DENIED", JsVal.of_undefined()), pol_obj)
+    var pass = call_2(gp(ctrl.share(), "mapError"), ctrl.share(), fs_error_create("other", "FS_NOT_FOUND", JsVal.of_undefined()), JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("missingPolMsg", JsVal.of_str(missing_pol_msg))
+    f2.set_str("escalationModes", gp(ctrl, "escalationModes"))
+    f2.set_str("schemaKeys", sp_sort_strs(sf.own_enumerable_string_keys()))
+    f2.set_str("deniedCode", gp(denied.share(), "code"))
+    f2.set_str("deniedHasSandbox", JsVal.of_bool(sp_contains(sp_str_or(gp(denied, "message"), ""), "[sandbox: workspace-write]")))
+    f2.set_str("passCode", gp(pass, "code"))
+    emit_trace(cid.clone(), 2, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case1()
+    case2()
+    case3()
+    print("ALL_SPEC_PASS|3")
+}
