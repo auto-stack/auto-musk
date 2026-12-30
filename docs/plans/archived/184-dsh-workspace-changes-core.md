@@ -1,6 +1,6 @@
 # PLAN-184: Port `@deepseek-ai/dsh-workspace-changes` Slice 1/2 (core helpers)
 
-- **Status**: `in_progress`
+- **Status**: `completed`
 - **Package**: `@deepseek-ai/dsh-workspace-changes` (Slice 1/2: 6/8 source files; `recorder.ts` + `index.ts` deferred to `PLAN-185`)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Worktree**: `D:/autostack/.wt/musk-184/auto-musk` (`plan-184-dev`)
