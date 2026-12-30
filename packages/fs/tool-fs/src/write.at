@@ -1,0 +1,445 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/write` mirrored from
+// `packages/fs/tool-fs/src/write.ts`
+// (blob 37d1263d208f2e1daf18da9f274ce164b9308c24) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use diff.compute_hunk_diffs
+use diff.diffs_from_meta
+use diff.path_from_meta
+use dsh_tools.schema.create_tool_args_error
+use dsh_tools.schema.define_tool
+use error.remediate_fs_error
+use mutation_result.mutation_result
+use session_cwd.session_resolve_options
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn wr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wr_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn wr_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn wr_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+fn wr_trim(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && wr_is_ws(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && wr_is_ws(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn wr_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wr_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wr_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wr_call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wr_call_5(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal, a4 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    a.push(a4.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+/// Validate value constraints for `write` (`parseWriteArgs`).
+pub fn parse_write_args(args JsVal) JsVal {
+    var fp = wr_str_or(wr_gp(args.share(), "file_path"), "")
+    if wr_trim(fp.clone()).len() == 0 {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("file_path must be a non-empty string"))
+        throw_js_val(create_tool_args_error(errs))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("filePath", JsVal.of_str(fp))
+    out.set_str("content", wr_gp(args, "content"))
+    return out
+}
+
+/// Format a write outcome as the model-facing confirmation envelope (`formatWriteOutput`).
+pub fn format_write_output(display_path Str, outcome JsVal) Str {
+    var op_s = wr_str_or(wr_gp(outcome, "operation"), "")
+    var verb = "Updated"
+    if op_s == "create" {
+        verb = "Created"
+    }
+    return "<path>" + display_path + "</path>\n<type>file</type>\n<content>\n" + verb + " file\n</content>"
+}
+
+fn wr_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "default_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "prompt_text" {
+        var ctx = wr_gp(st, "ctx")
+        var scope = wr_gp(wr_arg(args, 0), "scope")
+        var tools = wr_gp(ctx, "tools")
+        var has_w = wr_call_2(wr_gp(tools.share(), "get"), tools.share(), JsVal.of_str("write"), scope.share())
+        if is_nullable(has_w) {
+            return JsVal.of_str("")
+        }
+        var has_e = wr_call_2(wr_gp(tools.share(), "get"), tools, JsVal.of_str("edit"), scope)
+        var extra = ""
+        if !is_nullable(has_e) {
+            extra = " and prefer edit for targeted changes"
+        }
+        return JsVal.of_str("Read an existing file before overwriting it with write" + extra + ".")
+    }
+    if op == "render" {
+        var val = wr_arg(args, 1)
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(format_write_output(wr_str_or(wr_gp(val.share(), "path"), ""), val)))
+        var out = JsVal.of_array()
+        out.arr_push(blk)
+        return out
+    }
+    if op == "pres_meta" {
+        var val = wr_arg(args, 1)
+        var path_s = wr_str_or(wr_gp(val.share(), "path"), "")
+        var before = wr_gp(val.share(), "before")
+        var diffs = JsVal.of_array()
+        if before.tag() != TAG_NULL && before.tag() == TAG_STR {
+            var after_s = wr_str_or(wr_gp(val.share(), "after"), "")
+            var hd = compute_hunk_diffs(path_s.clone(), before.as_str(), after_s)
+            var i = 0
+            while i < hd.arr_len() {
+                var item = hd.arr_get(i)
+                var d = JsVal.of_object()
+                d.set_str("path", wr_gp(item.share(), "path"))
+                d.set_str("oldText", wr_gp(item.share(), "oldText"))
+                d.set_str("newText", wr_gp(item, "newText"))
+                diffs.arr_push(d)
+                i = i + 1
+            }
+        }
+        var out = JsVal.of_object()
+        out.set_str("operation", wr_gp(val, "operation"))
+        out.set_str("path", JsVal.of_str(path_s))
+        out.set_str("diffs", diffs)
+        return out
+    }
+    if op == "pres_call" {
+        var call_args = wr_arg(args, 0)
+        var fp = wr_str_or(wr_gp(call_args.share(), "file_path"), "")
+        var d = JsVal.of_object()
+        d.set_str("path", JsVal.of_str(fp.clone()))
+        d.set_str("oldText", JsVal.of_null())
+        d.set_str("newText", wr_gp(call_args, "content"))
+        var diffs = JsVal.of_array()
+        diffs.arr_push(d)
+        var loc = JsVal.of_object()
+        loc.set_str("path", JsVal.of_str(fp.clone()))
+        var locs = JsVal.of_array()
+        locs.arr_push(loc)
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("diff"))
+        v_out.set_str("title", JsVal.of_str("Write " + fp))
+        v_out.set_str("diffs", diffs)
+        v_out.set_str("locations", locs)
+        return v_out
+    }
+    if op == "pres_result" {
+        var call_args = wr_arg(args, 0)
+        var res = wr_arg(args, 1)
+        if wr_is_true(wr_gp(res.share(), "isError")) {
+            return JsVal.of_undefined()
+        }
+        var fp = wr_str_or(wr_gp(call_args.share(), "file_path"), "")
+        var meta = wr_gp(res, "meta")
+        var diffs = diffs_from_meta(meta.share())
+        if diffs.tag() == TAG_UNDEFINED {
+            var mp = path_from_meta(meta)
+            var dp = fp.clone()
+            if mp.tag() == TAG_STR {
+                dp = mp.as_str()
+            }
+            var d = JsVal.of_object()
+            d.set_str("path", JsVal.of_str(dp))
+            d.set_str("oldText", JsVal.of_null())
+            d.set_str("newText", wr_gp(call_args, "content"))
+            diffs = JsVal.of_array()
+            diffs.arr_push(d)
+        }
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("diff"))
+        v_out.set_str("title", JsVal.of_str("Write " + fp))
+        v_out.set_str("diffs", diffs)
+        return v_out
+    }
+    if op == "exec" {
+        var ctx = wr_gp(st.share(), "ctx")
+        var sandbox = wr_gp(st, "sandbox")
+        var call_args = wr_arg(args, 0)
+        var exec = wr_arg(args, 1)
+        var input = JsVal.of_undefined()
+        try {
+            input = parse_write_args(call_args.share())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        var rp = JsVal.of_undefined()
+        try {
+            rp = promise_resolve(wr_call_3(wr_gp(sandbox.share(), "resolvePolicy"), sandbox.share(), JsVal.of_str("write"), call_args, exec.share()))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        var est = JsVal.of_object()
+        est.set_str("ctx", ctx)
+        est.set_str("sandbox", sandbox)
+        est.set_str("exec", exec)
+        est.set_str("input", input)
+        return promise_then(rp, wr_mk_cb("after_policy", est), JsVal.of_undefined())
+    }
+    if op == "after_policy" {
+        st.set_str("policy", wr_arg(args, 0))
+        var op_p = JsVal.of_undefined()
+        try {
+            op_p = promise_resolve(session_resolve_options(wr_gp(st.share(), "ctx"), wr_gp(st.share(), "exec")))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_then(op_p, wr_mk_cb("after_opts", st), JsVal.of_undefined())
+    }
+    if op == "after_opts" {
+        var opts = wr_arg(args, 0)
+        var fs = wr_gp(wr_gp(st.share(), "ctx"), "fs")
+        var fp = wr_gp(wr_gp(st.share(), "input"), "filePath")
+        var tp = JsVal.of_undefined()
+        try {
+            tp = promise_resolve(wr_call_2(wr_gp(fs.share(), "resolve"), fs, fp, opts))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_then(tp, wr_mk_cb("after_target", st), JsVal.of_undefined())
+    }
+    if op == "after_target" {
+        var target = wr_arg(args, 0)
+        st.set_str("target", target.share())
+        var ctx = wr_gp(st.share(), "ctx")
+        var exec = wr_gp(st.share(), "exec")
+        var wf = wr_gp(ctx.share(), "waterfall")
+        var ip = JsVal.of_undefined()
+        try {
+            ip = promise_resolve(wr_call_4(wf, ctx, JsVal.of_str("fs/write-intent"), target, exec, wr_mk_cb("default_undef", JsVal.of_undefined())))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_then(ip, wr_mk_cb("after_intent", st), JsVal.of_undefined())
+    }
+    if op == "after_intent" {
+        var intent = wr_arg(args, 0)
+        var fs = wr_gp(wr_gp(st.share(), "ctx"), "fs")
+        var target = wr_gp(st.share(), "target")
+        var content = wr_gp(wr_gp(st.share(), "input"), "content")
+        var sig = wr_gp(wr_gp(st.share(), "exec"), "signal")
+        var pol = wr_gp(st.share(), "policy")
+        var wp = JsVal.of_undefined()
+        try {
+            wp = promise_resolve(wr_call_5(wr_gp(fs.share(), "writeText"), fs, target, content, intent, sig, pol))
+        } catch m {
+            return wr_dispatch("write_err", st, wr_one(take_thrown_val(m)))
+        }
+        return promise_then(wp, wr_mk_cb("after_write", st.share()), wr_mk_cb("write_err", st))
+    }
+    if op == "write_err" {
+        var err = wr_arg(args, 0)
+        var sandbox = wr_gp(st.share(), "sandbox")
+        var pol = wr_gp(st.share(), "policy")
+        var dp = wr_str_or(wr_gp(wr_gp(st, "target"), "displayPath"), "")
+        var mapped = wr_call_2(wr_gp(sandbox.share(), "mapError"), sandbox, err, pol)
+        return promise_reject(remediate_fs_error(mapped, dp))
+    }
+    if op == "after_write" {
+        var outcome = wr_arg(args, 0)
+        return mutation_result(wr_gp(st.share(), "ctx"), wr_gp(st.share(), "target"), outcome, wr_gp(st, "exec"))
+    }
+    return JsVal.of_undefined()
+}
+
+fn wr_one(v JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(v.move)
+    return a
+}
+
+type WrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return wr_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WrCb { op: op, st: st })
+}
+
+/// Register the `write` tool and its scope-aware system prompt guidance (`applyWriteTool`).
+pub fn apply_write_tool(ctx JsVal, sandbox JsVal) void {
+    var sp = wr_gp(ctx.share(), "systemPrompt")
+    var order = wr_call_1(wr_gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_WRITE"))
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx.share())
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:write"))
+    sec.set_str("order", order)
+    sec.set_str("text", wr_mk_cb("prompt_text", p_st))
+    var _s = wr_call_1(wr_gp(sp.share(), "section"), sp, sec)
+
+    var p_fp = JsVal.of_object()
+    p_fp.set_str("type", JsVal.of_str("string"))
+    p_fp.set_str("required", JsVal.of_bool(true))
+    p_fp.set_str("description", JsVal.of_str("Path to write, resolved by the filesystem backend. Provide `file_path` before `content` in the arguments."))
+    var p_cnt = JsVal.of_object()
+    p_cnt.set_str("type", JsVal.of_str("string"))
+    p_cnt.set_str("required", JsVal.of_bool(true))
+    p_cnt.set_str("description", JsVal.of_str("Full UTF-8 text content to write."))
+    var params = JsVal.of_object()
+    params.set_str("file_path", p_fp)
+    params.set_str("content", p_cnt)
+    var modes = wr_gp(sandbox.share(), "escalationModes")
+    if modes.arr_len() > 0 {
+        var extra = proxy_apply(wr_gp(sandbox.share(), "schemaFields"), sandbox.share(), List<JsVal>.new())
+        var keys = extra.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            params.set_str(k.clone(), wr_gp(extra.share(), k))
+            i = i + 1
+        }
+    }
+
+    var s_str = JsVal.of_object()
+    s_str.set_str("type", JsVal.of_str("string"))
+    var s_null = JsVal.of_object()
+    s_null.set_str("type", JsVal.of_str("null"))
+    var one_of = JsVal.of_array()
+    one_of.arr_push(s_str.share())
+    one_of.arr_push(s_null)
+    var s_before = JsVal.of_object()
+    s_before.set_str("required", JsVal.of_bool(true))
+    s_before.set_str("oneOf", one_of)
+    var op_enum = JsVal.of_array()
+    op_enum.arr_push(JsVal.of_str("create"))
+    op_enum.arr_push(JsVal.of_str("update"))
+    var s_op = JsVal.of_object()
+    s_op.set_str("type", JsVal.of_str("string"))
+    s_op.set_str("required", JsVal.of_bool(true))
+    s_op.set_str("enum", op_enum)
+    var s_path = JsVal.of_object()
+    s_path.set_str("type", JsVal.of_str("string"))
+    s_path.set_str("required", JsVal.of_bool(true))
+    s_path.set_str("description", JsVal.of_str("Canonical absolute path in the filesystem execution world."))
+    var s_after = JsVal.of_object()
+    s_after.set_str("type", JsVal.of_str("string"))
+    s_after.set_str("required", JsVal.of_bool(true))
+    var out_props = JsVal.of_object()
+    out_props.set_str("path", s_path)
+    out_props.set_str("operation", s_op)
+    out_props.set_str("before", s_before)
+    out_props.set_str("after", s_after)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", out_props)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", wr_mk_cb("render", JsVal.of_undefined()))
+    output.set_str("presentationMeta", wr_mk_cb("pres_meta", JsVal.of_undefined()))
+
+    var e_st = JsVal.of_object()
+    e_st.set_str("ctx", ctx.share())
+    e_st.set_str("sandbox", sandbox)
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("write"))
+    def.set_str("description", JsVal.of_str("Create or fully replace a UTF-8 text file."))
+    def.set_str("parameters", params)
+    def.set_str("output", output)
+    def.set_str("execute", wr_mk_cb("exec", e_st))
+    def.set_str("presentCall", wr_mk_cb("pres_call", JsVal.of_undefined()))
+    def.set_str("presentResult", wr_mk_cb("pres_result", JsVal.of_undefined()))
+
+    var tools = wr_gp(ctx, "tools")
+    var _r = wr_call_1(wr_gp(tools.share(), "register"), tools, define_tool(def))
+}

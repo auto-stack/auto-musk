@@ -1,0 +1,453 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/edit` mirrored from
+// `packages/fs/tool-fs/src/edit.ts`
+// (blob 8de03306ca83fa1d3c2ab97f06839a47a4e7d274) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use diff.compute_hunk_diffs
+use diff.diffs_from_meta
+use dsh_tools.schema.create_tool_args_error
+use dsh_tools.schema.define_tool
+use error.remediate_fs_error
+use mutation_result.mutation_result
+use session_cwd.session_resolve_options
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn ed_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ed_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ed_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn ed_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn ed_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+fn ed_trim(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && ed_is_ws(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && ed_is_ws(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn ed_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ed_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ed_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ed_call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ed_call_5(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal, a4 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    a.push(a4.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ed_one(v JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(v.move)
+    return a
+}
+
+/// Validate value constraints for `edit` (`parseEditArgs`).
+pub fn parse_edit_args(args JsVal) JsVal {
+    var fp = ed_str_or(ed_gp(args.share(), "file_path"), "")
+    if ed_trim(fp.clone()).len() == 0 {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("file_path must be a non-empty string"))
+        throw_js_val(create_tool_args_error(errs))
+        return JsVal.of_undefined()
+    }
+    var old_s = ed_str_or(ed_gp(args.share(), "old_string"), "")
+    if old_s.len() == 0 {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("old_string must be a non-empty string"))
+        throw_js_val(create_tool_args_error(errs))
+        return JsVal.of_undefined()
+    }
+    var new_s = ed_str_or(ed_gp(args.share(), "new_string"), "")
+    if old_s == new_s {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("old_string and new_string must differ"))
+        throw_js_val(create_tool_args_error(errs))
+        return JsVal.of_undefined()
+    }
+    var ra_v = ed_gp(args, "replace_all")
+    var replace_all = false
+    if ra_v.tag() != TAG_UNDEFINED {
+        replace_all = ed_is_true(ra_v)
+    }
+    var out = JsVal.of_object()
+    out.set_str("filePath", JsVal.of_str(fp))
+    out.set_str("oldString", JsVal.of_str(old_s))
+    out.set_str("newString", JsVal.of_str(new_s))
+    out.set_str("replaceAll", JsVal.of_bool(replace_all))
+    return out
+}
+
+/// Format an edit success message (`formatEditOutput`).
+pub fn format_edit_output(display_path Str, replace_all bool) Str {
+    if replace_all {
+        return "The file " + display_path + " has been updated. All occurrences were successfully replaced."
+    }
+    return "The file " + display_path + " has been updated successfully."
+}
+
+fn ed_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "default_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "prompt_text" {
+        var ctx = ed_gp(st, "ctx")
+        var scope = ed_gp(ed_arg(args, 0), "scope")
+        var tools = ed_gp(ctx, "tools")
+        var has_e = ed_call_2(ed_gp(tools.share(), "get"), tools, JsVal.of_str("edit"), scope)
+        if is_nullable(has_e) {
+            return JsVal.of_str("")
+        }
+        return JsVal.of_str("Read a file before editing it unless you just created or edited it in this session.")
+    }
+    if op == "render" {
+        var call_args = ed_arg(args, 0)
+        var val = ed_arg(args, 1)
+        var ra = ed_is_true(ed_gp(call_args, "replace_all"))
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(format_edit_output(ed_str_or(ed_gp(val, "path"), ""), ra)))
+        var out = JsVal.of_array()
+        out.arr_push(blk)
+        return out
+    }
+    if op == "pres_meta" {
+        var val = ed_arg(args, 1)
+        var path_s = ed_str_or(ed_gp(val.share(), "path"), "")
+        var before_s = ed_str_or(ed_gp(val.share(), "before"), "")
+        var after_s = ed_str_or(ed_gp(val, "after"), "")
+        var hd = compute_hunk_diffs(path_s.clone(), before_s, after_s)
+        var diffs = JsVal.of_array()
+        var i = 0
+        while i < hd.arr_len() {
+            var item = hd.arr_get(i)
+            var d = JsVal.of_object()
+            d.set_str("path", ed_gp(item.share(), "path"))
+            d.set_str("oldText", ed_gp(item.share(), "oldText"))
+            d.set_str("newText", ed_gp(item, "newText"))
+            diffs.arr_push(d)
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("path", JsVal.of_str(path_s))
+        out.set_str("diffs", diffs)
+        return out
+    }
+    if op == "pres_call" {
+        var call_args = ed_arg(args, 0)
+        var fp = ed_str_or(ed_gp(call_args.share(), "file_path"), "")
+        var old_s = ed_str_or(ed_gp(call_args.share(), "old_string"), "")
+        var old_v = JsVal.of_null()
+        if old_s.len() > 0 {
+            old_v = JsVal.of_str(old_s)
+        }
+        var d = JsVal.of_object()
+        d.set_str("path", JsVal.of_str(fp.clone()))
+        d.set_str("oldText", old_v)
+        d.set_str("newText", ed_gp(call_args, "new_string"))
+        var diffs = JsVal.of_array()
+        diffs.arr_push(d)
+        var loc = JsVal.of_object()
+        loc.set_str("path", JsVal.of_str(fp.clone()))
+        var locs = JsVal.of_array()
+        locs.arr_push(loc)
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("diff"))
+        v_out.set_str("title", JsVal.of_str("Edit " + fp))
+        v_out.set_str("diffs", diffs)
+        v_out.set_str("locations", locs)
+        return v_out
+    }
+    if op == "pres_result" {
+        var call_args = ed_arg(args, 0)
+        var res = ed_arg(args, 1)
+        if ed_is_true(ed_gp(res.share(), "isError")) {
+            return JsVal.of_undefined()
+        }
+        var diffs = diffs_from_meta(ed_gp(res, "meta"))
+        if diffs.tag() == TAG_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        var fp = ed_str_or(ed_gp(call_args, "file_path"), "")
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("diff"))
+        v_out.set_str("title", JsVal.of_str("Edit " + fp))
+        v_out.set_str("diffs", diffs)
+        return v_out
+    }
+    if op == "exec" {
+        var ctx = ed_gp(st.share(), "ctx")
+        var sandbox = ed_gp(st, "sandbox")
+        var call_args = ed_arg(args, 0)
+        var exec = ed_arg(args, 1)
+        var input = JsVal.of_undefined()
+        try {
+            input = parse_edit_args(call_args.share())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        var rp = JsVal.of_undefined()
+        try {
+            rp = promise_resolve(ed_call_3(ed_gp(sandbox.share(), "resolvePolicy"), sandbox.share(), JsVal.of_str("edit"), call_args, exec.share()))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        var est = JsVal.of_object()
+        est.set_str("ctx", ctx)
+        est.set_str("sandbox", sandbox)
+        est.set_str("exec", exec)
+        est.set_str("input", input)
+        return promise_then(rp, ed_mk_cb("after_policy", est), JsVal.of_undefined())
+    }
+    if op == "after_policy" {
+        st.set_str("policy", ed_arg(args, 0))
+        var op_p = JsVal.of_undefined()
+        try {
+            op_p = promise_resolve(session_resolve_options(ed_gp(st.share(), "ctx"), ed_gp(st.share(), "exec")))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_then(op_p, ed_mk_cb("after_opts", st), JsVal.of_undefined())
+    }
+    if op == "after_opts" {
+        var opts = ed_arg(args, 0)
+        var fs = ed_gp(ed_gp(st.share(), "ctx"), "fs")
+        var fp = ed_gp(ed_gp(st.share(), "input"), "filePath")
+        var tp = JsVal.of_undefined()
+        try {
+            tp = promise_resolve(ed_call_2(ed_gp(fs.share(), "resolve"), fs, fp, opts))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_then(tp, ed_mk_cb("after_target", st), JsVal.of_undefined())
+    }
+    if op == "after_target" {
+        var target = ed_arg(args, 0)
+        st.set_str("target", target.share())
+        var ctx = ed_gp(st.share(), "ctx")
+        var exec = ed_gp(st.share(), "exec")
+        var wf = ed_gp(ctx.share(), "waterfall")
+        var ip = JsVal.of_undefined()
+        try {
+            ip = promise_resolve(ed_call_4(wf, ctx, JsVal.of_str("fs/edit-intent"), target, exec, ed_mk_cb("default_undef", JsVal.of_undefined())))
+        } catch m {
+            return ed_dispatch("edit_err", st, ed_one(take_thrown_val(m)))
+        }
+        return promise_then(ip, ed_mk_cb("after_intent", st.share()), ed_mk_cb("edit_err", st))
+    }
+    if op == "after_intent" {
+        var intent = ed_arg(args, 0)
+        var fs = ed_gp(ed_gp(st.share(), "ctx"), "fs")
+        var target = ed_gp(st.share(), "target")
+        var inp = ed_gp(st.share(), "input")
+        var edit_req = JsVal.of_object()
+        edit_req.set_str("oldString", ed_gp(inp.share(), "oldString"))
+        edit_req.set_str("newString", ed_gp(inp.share(), "newString"))
+        edit_req.set_str("replaceAll", ed_gp(inp, "replaceAll"))
+        var sig = ed_gp(ed_gp(st.share(), "exec"), "signal")
+        var pol = ed_gp(st.share(), "policy")
+        var ep = JsVal.of_undefined()
+        try {
+            ep = promise_resolve(ed_call_5(ed_gp(fs.share(), "editText"), fs, target, edit_req, intent, sig, pol))
+        } catch m {
+            return ed_dispatch("edit_err", st, ed_one(take_thrown_val(m)))
+        }
+        return promise_then(ep, ed_mk_cb("after_edit", st.share()), ed_mk_cb("edit_err", st))
+    }
+    if op == "edit_err" {
+        var err = ed_arg(args, 0)
+        var sandbox = ed_gp(st.share(), "sandbox")
+        var pol = ed_gp(st.share(), "policy")
+        var dp = ed_str_or(ed_gp(ed_gp(st, "target"), "displayPath"), "")
+        var mapped = ed_call_2(wr_id_map(sandbox.share()), sandbox, err, pol)
+        return promise_reject(remediate_fs_error(mapped, dp))
+    }
+    if op == "after_edit" {
+        var outcome = ed_arg(args, 0)
+        return mutation_result(ed_gp(st.share(), "ctx"), ed_gp(st.share(), "target"), outcome, ed_gp(st, "exec"))
+    }
+    return JsVal.of_undefined()
+}
+
+fn wr_id_map(sandbox JsVal) JsVal {
+    return ed_gp(sandbox, "mapError")
+}
+
+type EdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ed_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ed_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), EdCb { op: op, st: st })
+}
+
+/// Register the `edit` tool and its scope-aware system prompt guidance (`applyEditTool`).
+pub fn apply_edit_tool(ctx JsVal, sandbox JsVal) void {
+    var sp = ed_gp(ctx.share(), "systemPrompt")
+    var order = ed_call_1(ed_gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_EDIT"))
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx.share())
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:edit"))
+    sec.set_str("order", order)
+    sec.set_str("text", ed_mk_cb("prompt_text", p_st))
+    var _s = ed_call_1(wr_id_sec(sp.share()), sp, sec)
+
+    var p_fp = JsVal.of_object()
+    p_fp.set_str("type", JsVal.of_str("string"))
+    p_fp.set_str("required", JsVal.of_bool(true))
+    p_fp.set_str("description", JsVal.of_str("Path to edit, resolved by the filesystem backend. Provide `file_path` before `old_string` and `new_string` in the arguments."))
+    var p_old = JsVal.of_object()
+    p_old.set_str("type", JsVal.of_str("string"))
+    p_old.set_str("required", JsVal.of_bool(true))
+    p_old.set_str("description", JsVal.of_str("Literal text to replace."))
+    var p_new = JsVal.of_object()
+    p_new.set_str("type", JsVal.of_str("string"))
+    p_new.set_str("required", JsVal.of_bool(true))
+    p_new.set_str("description", JsVal.of_str("Literal replacement text. Use an empty string to delete the match."))
+    var p_ra = JsVal.of_object()
+    p_ra.set_str("type", JsVal.of_str("boolean"))
+    p_ra.set_str("description", JsVal.of_str("Replace all matches. Defaults to false; when false, old_string must appear exactly once."))
+    var params = JsVal.of_object()
+    params.set_str("file_path", p_fp)
+    params.set_str("old_string", p_old)
+    params.set_str("new_string", p_new)
+    params.set_str("replace_all", p_ra)
+    var modes = ed_gp(sandbox.share(), "escalationModes")
+    if modes.arr_len() > 0 {
+        var extra = proxy_apply(ed_gp(sandbox.share(), "schemaFields"), sandbox.share(), List<JsVal>.new())
+        var keys = extra.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            params.set_str(k.clone(), ed_gp(extra.share(), k))
+            i = i + 1
+        }
+    }
+
+    var s_path = JsVal.of_object()
+    s_path.set_str("type", JsVal.of_str("string"))
+    s_path.set_str("required", JsVal.of_bool(true))
+    s_path.set_str("description", JsVal.of_str("Canonical absolute path in the filesystem execution world."))
+    var s_str_req = JsVal.of_object()
+    s_str_req.set_str("type", JsVal.of_str("string"))
+    s_str_req.set_str("required", JsVal.of_bool(true))
+    var out_props = JsVal.of_object()
+    out_props.set_str("path", s_path)
+    out_props.set_str("before", s_str_req.share())
+    out_props.set_str("after", s_str_req)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", out_props)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", ed_mk_cb("render", JsVal.of_undefined()))
+    output.set_str("presentationMeta", ed_mk_cb("pres_meta", JsVal.of_undefined()))
+
+    var e_st = JsVal.of_object()
+    e_st.set_str("ctx", ctx.share())
+    e_st.set_str("sandbox", sandbox)
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("edit"))
+    def.set_str("description", JsVal.of_str("Edit an existing UTF-8 text file by replacing literal text."))
+    def.set_str("parameters", params)
+    def.set_str("output", output)
+    def.set_str("execute", ed_mk_cb("exec", e_st))
+    def.set_str("presentCall", ed_mk_cb("pres_call", JsVal.of_undefined()))
+    def.set_str("presentResult", ed_mk_cb("pres_result", JsVal.of_undefined()))
+
+    var tools = ed_gp(ctx, "tools")
+    var _r = ed_call_1(ed_gp(tools.share(), "register"), tools, define_tool(def))
+}
+
+fn wr_id_sec(sp JsVal) JsVal {
+    return ed_gp(sp, "section")
+}
