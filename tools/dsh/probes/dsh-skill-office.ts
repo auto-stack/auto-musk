@@ -98,18 +98,26 @@ async function main() {
     const missingRoot = await mkdtemp(join(tmpdir(), 'dsh-skill-office-miss-'))
     try {
       await mkdir(join(missingRoot, 'office'))
-      await writeFile(join(missingRoot, 'office', 'SKILL.md'), '---\ndescription: ok\n---\n\nGood body.\n', 'utf8')
+      await writeFile(join(missingRoot, 'office', 'SKILL.md'), '---\ndescription: ok\n---\n\nLine 1.\r\nLine 2.\n', 'utf8')
       await mkdir(join(missingRoot, 'office-docx'))
       await writeFile(join(missingRoot, 'office-docx', 'SKILL.md'), '---\ndescription: bad\n---\n\nBefore break.\n', 'utf8')
+      await mkdir(join(missingRoot, 'office-pptx'))
+      await writeFile(join(missingRoot, 'office-pptx', 'SKILL.md'), '---\ndescription: 3\n---\n\nNum desc.\n', 'utf8')
+      await mkdir(join(missingRoot, 'office-xlsx'))
+      await writeFile(join(missingRoot, 'office-xlsx', 'SKILL.md'), '---\nnull\n---\n\nNull fm.\n', 'utf8')
       const h3 = makeCtx()
       skillOffice.apply(h3.ctx, { assetRoot: missingRoot, pythonEnvironment: 'workspace-dependencies' })
       const p3 = h3.getProvider()
       const firstList = await p3.list({})
       const secondList = await p3.list({})
+      const officeGet3 = await p3.get(firstList.candidates.find((x: any) => x.name === 'office'), {})
       emit(c3, 1, 'missing_omitted_and_dedup', {
         complete: firstList.complete,
         names: firstList.candidates.map((x: any) => x.name),
         warnCountAfterTwoLists: h3.warnings.length,
+        preservesCrlf: officeGet3.content === 'Line 1.\r\nLine 2.',
+        pptxHasNoDescWarn: h3.warnings.some(w => w.includes('office-pptx') && w.includes('has no description')),
+        xlsxHasNoDescWarn: h3.warnings.some(w => w.includes('office-xlsx') && w.includes('has no description')),
       })
 
       const docxCand = firstList.candidates.find((x: any) => x.name === 'office-docx')

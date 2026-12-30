@@ -318,10 +318,55 @@ fn so_unquote_yaml(val Str) Str {
     return t
 }
 
+fn so_is_digit(cp int) bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn so_is_non_string_yaml_scalar(val Str) bool {
+    var t = so_trim(val)
+    if t.len() == 0 { return true }
+    if t == "null" || t == "Null" || t == "NULL" || t == "~" { return true }
+    if t == "true" || t == "True" || t == "TRUE" || t == "false" || t == "False" || t == "FALSE" { return true }
+    if t == ".inf" || t == "-.inf" || t == "+.inf" || t == ".Inf" || t == ".INF" || t == ".nan" || t == ".NaN" || t == ".NAN" { return true }
+    var i = 0
+    var n = t.len()
+    var first = t.char_at(0).to_codepoint()
+    if first == 43 || first == 45 {
+        if n == 1 { return false }
+        i = 1
+    }
+    var seen_digit = false
+    var seen_dot = false
+    var seen_exp = false
+    while i < n {
+        var c = t.char_at(i).to_codepoint()
+        if so_is_digit(c) {
+            seen_digit = true
+        } else if c == 95 && seen_digit {
+            // numeric separator
+        } else if c == 46 && !seen_dot && !seen_exp {
+            seen_dot = true
+        } else if (c == 101 || c == 69) && seen_digit && !seen_exp {
+            seen_exp = true
+            seen_digit = false
+            if i + 1 < n {
+                var nxt = t.char_at(i + 1).to_codepoint()
+                if nxt == 43 || nxt == 45 { i = i + 1 }
+            }
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    return seen_digit
+}
+
 fn so_parse_frontmatter_desc(fm Str) Str {
     var lines = so_split_lines(fm)
     var desc = ""
     var found = false
+    var seen_mapping = false
+    var scalar_count = 0
     var i = 0
     while i < lines.len() {
         var line = lines.get(i).clone()
@@ -336,8 +381,27 @@ fn so_parse_frontmatter_desc(fm Str) Str {
         }
         var colon = so_index_of_char(line.clone(), 58)
         if colon < 0 {
-            so_throw_err("YAMLParseError: expected key: value mapping entry")
+            if seen_mapping {
+                so_throw_err("YAMLParseError: expected key: value mapping entry")
+            }
+            var first_sc = trimmed.char_at(0).to_codepoint()
+            if first_sc == 91 || first_sc == 123 {
+                so_throw_err("YAMLParseError: malformed flow collection in frontmatter")
+            }
+            if first_sc == 34 || first_sc == 39 {
+                var _uq = so_unquote_yaml(trimmed)
+            }
+            scalar_count = scalar_count + 1
+            if scalar_count > 1 {
+                // Multi-line bare scalar still parses as a string (not a mapping with description)
+            }
+            i = i + 1
+            continue
         }
+        if scalar_count > 0 {
+            so_throw_err("YAMLParseError: nested mappings are not allowed in compact mappings")
+        }
+        seen_mapping = true
         var key = so_trim(line.slice(0, colon).to(Str))
         var rest = so_trim(line.slice(colon + 1, line.len()).to(Str))
         if rest == "[" || rest == "{" {
@@ -369,14 +433,24 @@ fn so_parse_frontmatter_desc(fm Str) Str {
                 i = j
                 continue
             }
-            // Reject unquoted value containing ": " (matches YAML implicit map error)
-            if rest.len() > 0 && rest.char_at(0).to_codepoint() != 34 && rest.char_at(0).to_codepoint() != 39 {
+            var is_quoted = rest.len() > 0 && (rest.char_at(0).to_codepoint() == 34 || rest.char_at(0).to_codepoint() == 39)
+            if !is_quoted {
+                // Reject unquoted value containing ": " (matches YAML implicit map error)
                 var c2 = so_index_of_char(rest.clone(), 58)
                 if c2 >= 0 && c2 + 1 < rest.len() && rest.char_at(c2 + 1).to_codepoint() == 32 {
                     so_throw_err("YAMLParseError: nested mappings are not allowed in compact mappings")
                 }
+                var unq = so_unquote_yaml(rest)
+                if so_is_non_string_yaml_scalar(unq.clone()) {
+                    desc = ""
+                    found = true
+                    i = i + 1
+                    continue
+                }
+                desc = unq
+            } else {
+                desc = so_unquote_yaml(rest)
             }
-            desc = so_unquote_yaml(rest)
             found = true
         } else {
             // Still validate quoted strings for other keys so malformed YAML fails
@@ -391,40 +465,57 @@ fn so_parse_frontmatter_desc(fm Str) Str {
 }
 
 fn so_parse_skill(raw Str, path Str) JsVal {
-    var lines = so_split_lines(raw)
-    if lines.len() < 2 || lines.get(0).clone() != "---" {
+    // Match /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/u preserving raw body line endings.
+    var n = raw.len()
+    var open_end = -1
+    if n >= 4 && raw.slice(0, 4).to(Str) == "---\n" {
+        open_end = 4
+    } else if n >= 5 && raw.slice(0, 5).to(Str) == "---\r\n" {
+        open_end = 5
+    }
+    if open_end < 0 {
         so_throw_err("skill-office: " + path + " has no YAML frontmatter")
     }
-    var close_idx = -1
-    var i = 1
-    while i < lines.len() {
-        if lines.get(i).clone() == "---" {
-            close_idx = i
-            break
+    var fm_end = -1
+    var body_start = -1
+    var pos = open_end
+    while pos < n {
+        var nl = -1
+        var after_nl = -1
+        if raw.char_at(pos).to_codepoint() == 10 {
+            nl = pos
+            after_nl = pos + 1
+        } else if raw.char_at(pos).to_codepoint() == 13 && pos + 1 < n && raw.char_at(pos + 1).to_codepoint() == 10 {
+            nl = pos
+            after_nl = pos + 2
         }
-        i = i + 1
+        if nl >= 0 && after_nl + 3 <= n && raw.slice(after_nl, after_nl + 3).to(Str) == "---" {
+            var after_dash = after_nl + 3
+            if after_dash == n {
+                fm_end = nl
+                body_start = n
+                break
+            } else if raw.char_at(after_dash).to_codepoint() == 10 {
+                fm_end = nl
+                body_start = after_dash + 1
+                break
+            } else if raw.char_at(after_dash).to_codepoint() == 13 && after_dash + 1 < n && raw.char_at(after_dash + 1).to_codepoint() == 10 {
+                fm_end = nl
+                body_start = after_dash + 2
+                break
+            }
+        }
+        pos = pos + 1
     }
-    if close_idx < 0 {
+    if fm_end < 0 {
         so_throw_err("skill-office: " + path + " has no YAML frontmatter")
     }
-    var fm = ""
-    var k = 1
-    while k < close_idx {
-        if k > 1 { fm = fm + "\n" }
-        fm = fm + lines.get(k).clone()
-        k = k + 1
-    }
+    var fm = raw.slice(open_end, fm_end).to(Str)
     var desc = so_parse_frontmatter_desc(fm)
     if desc.len() == 0 {
         so_throw_err("skill-office: " + path + " has no description")
     }
-    var body = ""
-    var b = close_idx + 1
-    while b < lines.len() {
-        if b > close_idx + 1 { body = body + "\n" }
-        body = body + lines.get(b).clone()
-        b = b + 1
-    }
+    var body = raw.slice(body_start, n).to(Str)
     var out = JsVal.of_object()
     out.set_str("description", JsVal.of_str(desc))
     out.set_str("content", JsVal.of_str(so_trim(body)))
@@ -679,13 +770,17 @@ type SoCb as JsCallable {
 pub fn apply(ctx Context, config JsVal) void {
     var ops = so_fs_ops()
     var asset_root = ""
+    var has_asset_root = false
     if !is_nullable(config.share()) {
         var ar = so_gp(config.share(), "assetRoot")
-        if ar.tag() == TAG_STR {
-            asset_root = ar.as_str()
+        if ar.tag() != TAG_UNDEF && ar.tag() != TAG_NULL {
+            has_asset_root = true
+            if ar.tag() == TAG_STR {
+                asset_root = ar.as_str()
+            }
         }
     }
-    if asset_root.len() == 0 && !is_nullable(ops.share()) {
+    if !has_asset_root && !is_nullable(ops.share()) {
         var dar = so_gp(ops, "defaultAssetRoot")
         if dar.tag() == TAG_STR {
             asset_root = dar.as_str()
