@@ -1,0 +1,530 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use dsh_typert_protocol.index.remote_error_of
+use dsh_api_workspace_files.client.change_feed.ChangeFeed
+use dsh_api_workspace_files.client.provider.create_file_resource_provider
+use dsh_api_workspace_files.client.index.apply
+use dsh_api_workspace_files.client.index.client_inject
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn t_emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn t_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn t_flush() void {
+    var i = 0
+    while i < 24 {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn t_cap(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    var _t = promise_then(p, t_mk_cb("cap_ok", box.share()), t_mk_cb("cap_err", box.share()))
+    t_flush()
+    return box
+}
+
+fn t_make_abort() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("_ls", JsVal.of_array())
+    sig.set_str("addEventListener", t_mk_cb("sig_add", sig.share()))
+    sig.set_str("removeEventListener", t_mk_cb("sig_rm", sig.share()))
+    var ctl = JsVal.of_object()
+    ctl.set_str("signal", sig.share())
+    ctl.set_str("abort", t_mk_cb("sig_abort", sig))
+    return ctl
+}
+
+fn t_make_qstream() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("q", JsVal.of_array())
+    st.set_str("head", JsVal.of_int(0))
+    st.set_str("wake", JsVal.of_undefined())
+    st.set_str("ended", JsVal.of_bool(false))
+    st.set_str("disposed", JsVal.of_bool(false))
+    var stream = JsVal.of_object()
+    stream.set_str("dispose", t_mk_cb("qs_dispose", st.share()))
+    stream.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("qs_iter", st.share()))
+    st.set_str("stream", stream)
+    return st
+}
+
+fn t_qs_push(qs JsVal, frame JsVal) void {
+    var item = JsVal.of_object()
+    item.set_str("value", frame)
+    item.set_str("accept", t_mk_cb("noop", JsVal.of_undefined()))
+    var res = JsVal.of_object()
+    res.set_str("done", JsVal.of_bool(false))
+    res.set_str("value", item)
+    t_gp(qs.share(), "q").arr_push(res)
+    var w = t_gp(qs.share(), "wake")
+    if w.tag() == TAG_FUNC {
+        qs.set_str("wake", JsVal.of_undefined())
+        var _w = t_call_0(w, JsVal.of_undefined())
+    }
+}
+
+fn t_qs_end(qs JsVal) void {
+    qs.set_str("ended", JsVal.of_bool(true))
+    var res = JsVal.of_object()
+    res.set_str("done", JsVal.of_bool(true))
+    res.set_str("value", JsVal.of_undefined())
+    t_gp(qs.share(), "q").arr_push(res)
+    var w = t_gp(qs.share(), "wake")
+    if w.tag() == TAG_FUNC {
+        qs.set_str("wake", JsVal.of_undefined())
+        var _w = t_call_0(w, JsVal.of_undefined())
+    }
+}
+
+fn t_qs_pop(qs JsVal) JsVal {
+    var q = t_gp(qs.share(), "q")
+    var h = t_gp(qs.share(), "head").as_int()
+    if h >= q.arr_len() { return JsVal.of_undefined() }
+    var v = q.arr_get(h)
+    qs.set_str("head", JsVal.of_int(h + 1))
+    return v
+}
+
+fn t_mk_ready() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("ready"))
+    return o
+}
+
+fn t_mk_change(abs_p Str, ver Str) JsVal {
+    var ch = JsVal.of_object()
+    ch.set_str("absolutePath", JsVal.of_str(abs_p))
+    ch.set_str("version", JsVal.of_str(ver))
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("change"))
+    o.set_str("change", ch)
+    return o
+}
+
+fn t_mk_absent(abs_p Str) JsVal {
+    var ch = JsVal.of_object()
+    ch.set_str("absolutePath", JsVal.of_str(abs_p))
+    ch.set_str("absent", JsVal.of_bool(true))
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("change"))
+    o.set_str("change", ch)
+    return o
+}
+
+fn t_mk_ok_stat(abs_p Str, ver Str, sz int) JsVal {
+    var v = JsVal.of_object()
+    v.set_str("absolutePath", JsVal.of_str(abs_p))
+    v.set_str("version", JsVal.of_str(ver))
+    v.set_str("bytes", JsVal.of_int(sz))
+    var r = JsVal.of_object()
+    r.set_str("ok", JsVal.of_bool(true))
+    r.set_str("value", v)
+    return r
+}
+
+fn t_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "cap_ok" { st.set_str("val", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "cap_err" { st.set_str("err", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "noop" { return JsVal.of_undefined() }
+    if op == "self_iter" { return this_arg }
+    if op == "sig_add" {
+        var ev = t_arg(args, 0)
+        var f = t_arg(args, 1)
+        if ev.tag() == TAG_STR && ev.as_str() == "abort" && f.tag() == TAG_FUNC {
+            t_gp(st, "_ls").arr_push(f)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_rm" {
+        var f = t_arg(args, 1)
+        var ls = t_gp(st, "_ls")
+        var i = 0
+        while i < ls.arr_len() {
+            if ls.arr_get(i).same_ref(f.share()) {
+                ls.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_abort" {
+        if !(t_gp(st.share(), "aborted").as_bool()) {
+            st.set_str("aborted", JsVal.of_bool(true))
+            var ls = t_gp(st.share(), "_ls")
+            var snap = JsVal.of_array()
+            var i = 0
+            while i < ls.arr_len() { snap.arr_push(ls.arr_get(i)); i = i + 1 }
+            st.set_str("_ls", JsVal.of_array())
+            i = 0
+            while i < snap.arr_len() {
+                var _r = t_call_0(snap.arr_get(i), st.share())
+                i = i + 1
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "qs_dispose" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "qs_iter" {
+        var it = JsVal.of_object()
+        it.set_str("next", t_mk_cb("qs_next", st))
+        return it
+    }
+    if op == "qs_next" {
+        var item = t_qs_pop(st.share())
+        if item.tag() != TAG_UNDEF { return promise_resolve(item) }
+        if t_gp(st.share(), "ended").as_bool() {
+            var r = JsVal.of_object(); r.set_str("done", JsVal.of_bool(true)); r.set_str("value", JsVal.of_undefined())
+            return promise_resolve(r)
+        }
+        var pwr = promise_with_resolvers()
+        st.set_str("wake", t_gp(pwr.share(), "resolve"))
+        return promise_then(t_gp(pwr, "promise"), t_mk_cb("qs_next", st), JsVal.of_undefined())
+    }
+    if op == "c1_stream" {
+        st.set_str("opens", JsVal.of_int(t_gp(st.share(), "opens").as_int() + 1))
+        return t_gp(t_gp(st, "qs"), "stream")
+    }
+    if op == "c2_stream" {
+        var idx = t_gp(st.share(), "callIdx").as_int() + 1
+        st.set_str("callIdx", JsVal.of_int(idx))
+        var qs = t_make_qstream()
+        if idx == 1 {
+            var opts = t_arg(args, 0)
+            var _em = t_call_0(t_gp(opts, "ended"), JsVal.of_undefined())
+            t_qs_end(qs.share())
+            var wrap = JsVal.of_object()
+            wrap.set_str("dispose", t_mk_cb("ret_p", t_gp(st, "closeP")))
+            wrap.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("qs_iter", qs))
+            return wrap
+        }
+        var opts2 = t_arg(args, 0)
+        var sig = t_gp(t_make_abort(), "signal")
+        var gen = t_call_1(t_gp(opts2, "open"), JsVal.of_undefined(), sig)
+        var git = t_call_0(proxy_get(gen.share(), JsKey.sym(sym_async_iterator()), gen.share()), gen)
+        var _n = t_call_0(t_gp(git.share(), "next"), git)
+        return t_gp(qs, "stream")
+    }
+    if op == "ret_p" { return st }
+    if op == "c2_changes" {
+        st.set_str("opened2", JsVal.of_bool(true))
+        var qs = t_make_qstream()
+        t_qs_end(qs.share())
+        return t_gp(qs, "stream")
+    }
+    if op == "c3_stat" {
+        var idx = t_gp(st.share(), "calls").as_int()
+        st.set_str("calls", JsVal.of_int(idx + 1))
+        return promise_resolve(t_gp(st, "cur"))
+    }
+    if op == "c4_register" {
+        var p = t_arg(args, 0)
+        st.set_str("proto", t_gp(p, "protocol"))
+        return t_mk_cb("c4_release", st)
+    }
+    if op == "c4_release" {
+        st.set_str("released", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "c4_effect" {
+        st.set_str("eff", t_call_0(t_arg(args, 0), JsVal.of_undefined()))
+        return t_mk_cb("noop", JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_change_feed_share_bind_and_refresh"
+    var qs = t_make_qstream()
+    var sst = JsVal.of_object()
+    sst.set_str("opens", JsVal.of_int(0))
+    sst.set_str("qs", qs.share())
+    var ns = JsVal.of_object()
+    ns.set_str("stat", t_mk_cb("noop", JsVal.of_undefined()))
+    ns.set_str("changes", t_mk_cb("noop", JsVal.of_undefined()))
+    var remote = JsVal.of_object()
+    remote.set_str("$stream", t_mk_cb("c1_stream", sst.share()))
+    remote.set_str("workspaceFiles", ns)
+
+    var feed = ChangeFeed.create(remote)
+    var a1 = t_make_abort()
+    var a2 = t_make_abort()
+    var f1 = feed.follow("s1", "a.txt", t_gp(a1.share(), "signal"))
+    var f2 = feed.follow("s1", "a.txt", t_gp(a2.share(), "signal"))
+    var _b1 = t_call_1(t_gp(f1.share(), "bind"), f1.share(), JsVal.of_str("C:\\ws\\a.txt"))
+    t_qs_push(qs.share(), t_mk_ready())
+    var r1 = t_gp(t_cap(t_gp(f1.share(), "ready")), "val")
+    var r2 = t_gp(t_cap(t_gp(f2.share(), "ready")), "val")
+    var it1 = t_call_0(proxy_get(f1.share(), JsKey.sym(sym_async_iterator()), f1.share()), f1)
+    var it2 = t_call_0(proxy_get(f2.share(), JsKey.sym(sym_async_iterator()), f2.share()), f2)
+
+    t_qs_push(qs.share(), t_mk_change("C:/ws/other.txt", "vx"))
+    t_qs_push(qs.share(), t_mk_change("C:/ws/a.txt", "v2"))
+    t_qs_push(qs.share(), t_mk_absent("C:/ws/a.txt"))
+    var n1a = t_gp(t_gp(t_cap(t_call_0(t_gp(it1.share(), "next"), it1.share())), "val"), "value")
+    var n1b = t_gp(t_gp(t_cap(t_call_0(t_gp(it1.share(), "next"), it1.share())), "val"), "value")
+    var n2a = t_gp(t_gp(t_cap(t_call_0(t_gp(it2.share(), "next"), it2)), "val"), "value")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("streamOpens", t_gp(sst, "opens"))
+    d1.set_str("r1", r1)
+    d1.set_str("r2", r2)
+    d1.set_str("f1FirstKind", t_gp(n1a.share(), "kind"))
+    d1.set_str("f1FirstVer", t_gp(n1a, "version"))
+    d1.set_str("f1SecondKind", t_gp(n1b, "kind"))
+    d1.set_str("f2FirstKind", t_gp(n2a, "kind"))
+    t_emit(cid, 1, "share_bind_and_edit_kinds", d1)
+
+    t_qs_push(qs.share(), t_mk_ready())
+    var ref1 = t_gp(t_gp(t_cap(t_call_0(t_gp(it1.share(), "next"), it1)), "val"), "value")
+    var _ab1 = t_call_0(t_gp(a1, "abort"), JsVal.of_undefined())
+    t_flush()
+    var disp_before = t_gp(qs.share(), "disposed")
+    var _ab2 = t_call_0(t_gp(a2, "abort"), JsVal.of_undefined())
+    var _st = t_cap(feed.settle())
+    var d2 = JsVal.of_object()
+    d2.set_str("refreshKind", t_gp(ref1, "kind"))
+    d2.set_str("dispBefore", disp_before)
+    d2.set_str("dispAfter", t_gp(qs, "disposed"))
+    t_emit(cid, 2, "reconnect_refresh_and_last_dispose", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_change_feed_preabort_openafter_and_end"
+    var pre_ctl = t_make_abort()
+    var _ab0 = t_call_0(t_gp(pre_ctl.share(), "abort"), JsVal.of_undefined())
+    var pre_st = JsVal.of_object(); pre_st.set_str("opens", JsVal.of_int(0)); pre_st.set_str("qs", t_make_qstream())
+    var pre_rem = JsVal.of_object()
+    pre_rem.set_str("$stream", t_mk_cb("c1_stream", pre_st.share()))
+    pre_rem.set_str("workspaceFiles", JsVal.of_object())
+    var pre_feed = ChangeFeed.create(pre_rem)
+    var pf = pre_feed.follow("s1", "x", t_gp(pre_ctl, "signal"))
+    var pre_ready = t_gp(t_cap(t_gp(pf.share(), "ready")), "val")
+    var pfit = t_call_0(proxy_get(pf.share(), JsKey.sym(sym_async_iterator()), pf.share()), pf)
+    var pre_next = t_gp(t_cap(t_call_0(t_gp(pfit.share(), "next"), pfit)), "val")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("preOpens", t_gp(pre_st, "opens"))
+    d1.set_str("preReady", pre_ready)
+    d1.set_str("preDone", t_gp(pre_next, "done"))
+    t_emit(cid, 1, "preaborted_follow_never_opens", d1)
+
+    var d_close = promise_with_resolvers()
+    var c2st = JsVal.of_object()
+    c2st.set_str("callIdx", JsVal.of_int(0))
+    c2st.set_str("opened2", JsVal.of_bool(false))
+    c2st.set_str("closeP", t_gp(d_close.share(), "promise"))
+    var ns2 = JsVal.of_object(); ns2.set_str("changes", t_mk_cb("c2_changes", c2st.share()))
+    var rem2 = JsVal.of_object()
+    rem2.set_str("$stream", t_mk_cb("c2_stream", c2st.share()))
+    rem2.set_str("workspaceFiles", ns2)
+    var feed2 = ChangeFeed.create(rem2)
+    var f1 = feed2.follow("s1", "z.txt", t_gp(t_make_abort(), "signal"))
+    var end_ready = t_gp(t_cap(t_gp(f1, "ready")), "val")
+    t_flush()
+    var f2 = feed2.follow("s1", "z.txt", t_gp(t_make_abort(), "signal"))
+    t_flush()
+    var opened_while = t_gp(c2st.share(), "opened2")
+    var _rc = t_call_0(t_gp(d_close, "resolve"), JsVal.of_undefined())
+    t_flush()
+    var opened_after = t_gp(c2st, "opened2")
+    var _df = t_call_0(t_gp(f2.share(), "dispose"), f2)
+    var _s2 = t_cap(feed2.settle())
+
+    var d2 = JsVal.of_object()
+    d2.set_str("endReady", end_ready)
+    d2.set_str("openedWhileClosing", opened_while)
+    d2.set_str("openedAfterClose", opened_after)
+    t_emit(cid, 2, "open_after_predecessor_and_end", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_provider_addresses_stat_and_dedup"
+    var dummy_rem = JsVal.of_object()
+    var dqs = t_make_qstream()
+    var dst = JsVal.of_object(); dst.set_str("opens", JsVal.of_int(0)); dst.set_str("qs", dqs)
+    dummy_rem.set_str("$stream", t_mk_cb("c1_stream", dst))
+    dummy_rem.set_str("workspaceFiles", JsVal.of_object())
+    var dummy_feed = ChangeFeed.create(dummy_rem.share())
+    var p0 = create_file_resource_provider(dummy_rem, dummy_feed)
+    var opt0 = JsVal.of_object(); opt0.set_str("signal", t_gp(t_make_abort(), "signal"))
+    var bad_it = t_call_2(t_gp(p0.share(), "open"), p0.share(), JsVal.of_str("https://example.com/x"), opt0.share())
+    var bad_res = t_gp(t_gp(t_cap(t_call_0(t_gp(bad_it.share(), "next"), bad_it)), "val"), "value")
+    var abs_it = t_call_2(t_gp(p0.share(), "open"), p0, JsVal.of_str("dsh-resource://file/absolute/etc/hosts"), opt0)
+    var abs_res = t_gp(t_gp(t_cap(t_call_0(t_gp(abs_it.share(), "next"), abs_it)), "val"), "value")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("badCode", t_gp(remote_error_of(t_gp(bad_res, "error")), "code"))
+    d1.set_str("absCode", t_gp(remote_error_of(t_gp(abs_res, "error")), "code"))
+    t_emit(cid, 1, "address_rejection_codes", d1)
+
+    var qs = t_make_qstream()
+    var c3st = JsVal.of_object()
+    c3st.set_str("calls", JsVal.of_int(0))
+    c3st.set_str("cur", t_mk_ok_stat("/ws/f.txt", "v1", 10))
+    var sst = JsVal.of_object(); sst.set_str("opens", JsVal.of_int(0)); sst.set_str("qs", qs.share())
+    var ns = JsVal.of_object(); ns.set_str("stat", t_mk_cb("c3_stat", c3st.share()))
+    var rem = JsVal.of_object()
+    rem.set_str("$stream", t_mk_cb("c1_stream", sst))
+    rem.set_str("workspaceFiles", ns)
+    var feed = ChangeFeed.create(rem.share())
+    var prov = create_file_resource_provider(rem, feed)
+    var opt = JsVal.of_object(); opt.set_str("signal", t_gp(t_make_abort(), "signal"))
+    var it = t_call_2(t_gp(prov.share(), "open"), prov, JsVal.of_str("dsh-resource://file/session/s1/f.txt"), opt)
+    t_qs_push(qs.share(), t_mk_ready())
+    var y0 = t_gp(t_gp(t_cap(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var p1 = t_call_0(t_gp(it.share(), "next"), it.share())
+    var b1 = JsVal.of_object()
+    var _t1 = promise_then(p1, t_mk_cb("cap_ok", b1.share()), t_mk_cb("cap_err", b1.share()))
+    t_qs_push(qs.share(), t_mk_change("/ws/f.txt", "v1"))
+    t_flush()
+    var calls_after_dup_v1 = t_gp(c3st.share(), "calls")
+    c3st.set_str("cur", t_mk_ok_stat("/ws/f.txt", "v2", 12))
+    t_qs_push(qs.share(), t_mk_change("/ws/f.txt", "v2"))
+    t_flush()
+    var y1 = t_gp(t_gp(b1, "val"), "value")
+    var err_r = JsVal.of_object(); err_r.set_str("ok", JsVal.of_bool(false)); err_r.set_str("error", new_error_with_stack("gone", ""))
+    c3st.set_str("cur", err_r)
+    t_qs_push(qs.share(), t_mk_absent("/ws/f.txt"))
+    var y2 = t_gp(t_gp(t_cap(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var p3 = t_call_0(t_gp(it.share(), "next"), it.share())
+    var b3 = JsVal.of_object()
+    var _t3 = promise_then(p3, t_mk_cb("cap_ok", b3.share()), t_mk_cb("cap_err", b3.share()))
+    t_qs_push(qs.share(), t_mk_absent("/ws/f.txt"))
+    t_flush()
+    var calls_after_dup_absent = t_gp(c3st.share(), "calls")
+    c3st.set_str("cur", t_mk_ok_stat("/ws/f.txt", "v3", 15))
+    t_qs_push(qs.share(), t_mk_change("/ws/f.txt", "v3"))
+    t_flush()
+    var y3 = t_gp(t_gp(b3, "val"), "value")
+    var _rt = t_cap(t_call_1(t_gp(it.share(), "return"), it, JsVal.of_undefined()))
+
+    var d2 = JsVal.of_object()
+    d2.set_str("v0", t_gp(t_gp(y0, "value"), "version"))
+    d2.set_str("callsAfterDupV1", calls_after_dup_v1)
+    d2.set_str("v1", t_gp(t_gp(y1, "value"), "version"))
+    d2.set_str("y2Ok", t_gp(y2, "ok"))
+    d2.set_str("callsAfterDupAbsent", calls_after_dup_absent)
+    d2.set_str("v3", t_gp(t_gp(y3, "value"), "version"))
+    d2.set_str("statCalls", t_gp(c3st, "calls"))
+    t_emit(cid, 2, "provider_dedup_and_recovery", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_client_inject_apply_and_settle"
+    var app_st = JsVal.of_object()
+    app_st.set_str("released", JsVal.of_bool(false))
+    var rem = JsVal.of_object()
+    rem.set_str("$stream", t_mk_cb("noop", JsVal.of_undefined()))
+    rem.set_str("workspaceFiles", JsVal.of_object())
+    var resources = JsVal.of_object()
+    resources.set_str("register", t_mk_cb("c4_register", app_st.share()))
+    var ctx = Context.new()
+    var cjs = ctx.js_val.share()
+    var _p1 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("remote"), rem)
+    var _p2 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("remote.workspaceFiles"), JsVal.of_object())
+    var _p3 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("resources"), resources)
+    var fib = t_gp(cjs, "fiber")
+    var _se = proxy_set(fib.share(), JsKey.str("effect"), t_mk_cb("c4_effect", app_st.share()), fib)
+    apply(ctx)
+
+    var d1 = JsVal.of_object()
+    d1.set_str("inject", client_inject())
+    d1.set_str("registeredProto", t_gp(app_st.share(), "proto"))
+    t_emit(cid, 1, "inject_and_register", d1)
+
+    var _dis = t_cap(t_call_0(t_gp(app_st.share(), "eff"), JsVal.of_undefined()))
+    var d2 = JsVal.of_object()
+    d2.set_str("released", t_gp(app_st, "released"))
+    t_emit(cid, 2, "apply_dispose_and_settle", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() void {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}
