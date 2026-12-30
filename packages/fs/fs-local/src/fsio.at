@@ -2216,51 +2216,88 @@ fn mem_resolve_link(nodes JsVal, p Str, follow_last bool, depth int) JsVal {
     if depth > 16 {
         return promise_reject(mem_err("ELOOP", "too many levels of symbolic links"))
     }
-    // Check ancestors for symlinks or non-directory segments
     var norm = p.clone()
     if !fsio_is_absolute(norm.clone()) {
         norm = fsio_resolve(fsio_host_cwd(), norm)
     }
-    var direct = mem_get_entry(nodes.share(), norm.clone())
-    if direct.tag() == TAG_OBJECT {
-        if follow_last && fsio_gp(direct.share(), "kind").as_str() == "symlink" {
-            var target = fsio_gp(direct, "target").as_str()
-            var next_p = target.clone()
-            if !fsio_is_absolute(target.clone()) {
-                next_p = fsio_resolve(fsio_dirname(norm), target)
-            }
-            return mem_resolve_link(nodes, next_p, true, depth + 1)
-        }
-        return promise_resolve(JsVal.of_str(norm))
+    var c0 = 0
+    var c1 = 0
+    if norm.len() >= 3 {
+        c0 = norm.char_at(0).to_codepoint()
+        c1 = norm.char_at(1).to_codepoint()
     }
-    // Walk up to detect ENOTDIR (regular file ancestor) or symlink ancestor
-    var cur = fsio_dirname(norm.clone())
-    var tail = fsio_basename(norm.clone())
-    var safety = 0
-    while safety < 64 {
-        safety = safety + 1
-        var e = mem_get_entry(nodes.share(), cur.clone())
-        if e.tag() == TAG_OBJECT {
-            var k = fsio_gp(e.share(), "kind").as_str()
-            if k == "file" {
-                return promise_reject(mem_err("ENOTDIR", "not a directory: " + cur))
+    var is_win_drive = ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && c1 == 58
+    var cur = "/"
+    var pos = 1
+    if is_win_drive {
+        cur = norm.slice(0, 3).to(Str)
+        pos = 3
+    }
+    var segs = JsVal.of_array()
+    var seg_start = pos
+    while pos <= norm.len() {
+        var at_sep = pos == norm.len()
+        if !at_sep {
+            var cp = norm.char_at(pos).to_codepoint()
+            if cp == 47 || (is_win_drive && cp == 92) {
+                at_sep = true
             }
-            if k == "symlink" {
-                var target = fsio_gp(e, "target").as_str()
-                var base_dir = target.clone()
-                if !fsio_is_absolute(target.clone()) {
-                    base_dir = fsio_resolve(fsio_dirname(cur), target)
+        }
+        if at_sep {
+            if pos > seg_start {
+                var part = norm.slice(seg_start, pos).to(Str)
+                if part != "." {
+                    segs.arr_push(JsVal.of_str(part))
                 }
-                return mem_resolve_link(nodes, fsio_join(base_dir, tail), follow_last, depth + 1)
             }
-            break
+            seg_start = pos + 1
         }
-        var par = fsio_dirname(cur.clone())
-        if par == cur { break }
-        tail = fsio_join(fsio_basename(cur), tail)
-        cur = par
+        pos = pos + 1
     }
-    return promise_reject(mem_err("ENOENT", "no such file or directory: " + norm))
+    var i = 0
+    var n = segs.arr_len()
+    while i < n {
+        var seg = segs.arr_get(i).as_str()
+        if seg == ".." {
+            cur = fsio_dirname(cur)
+        } else {
+            var next = fsio_join(cur.clone(), seg)
+            var e = mem_get_entry(nodes.share(), next.clone())
+            if e.tag() != TAG_OBJECT {
+                return promise_reject(mem_err("ENOENT", "no such file or directory: " + next))
+            }
+            var k = fsio_gp(e.share(), "kind").as_str()
+            if k == "symlink" {
+                if follow_last || i < n - 1 {
+                    var target = fsio_gp(e, "target").as_str()
+                    var combined = target.clone()
+                    if !fsio_is_absolute(target.clone()) {
+                        combined = fsio_resolve(cur, target)
+                    }
+                    var j = i + 1
+                    while j < n {
+                        combined = fsio_join(combined, segs.arr_get(j).as_str())
+                        j = j + 1
+                    }
+                    return mem_resolve_link(nodes, combined, follow_last, depth + 1)
+                }
+                cur = next
+            } else if k == "file" {
+                if i < n - 1 {
+                    return promise_reject(mem_err("ENOTDIR", "not a directory: " + next))
+                }
+                cur = next
+            } else {
+                cur = next
+            }
+        }
+        i = i + 1
+    }
+    var is_root = cur == "/" || (is_win_drive && cur.len() <= 3)
+    if !is_root && mem_get_entry(nodes, cur.clone()).tag() != TAG_OBJECT {
+        return promise_reject(mem_err("ENOENT", "no such file or directory: " + cur))
+    }
+    return promise_resolve(JsVal.of_str(cur))
 }
 
 fn mem_ensure_dir(state JsVal, nodes JsVal, dir Str) void {
