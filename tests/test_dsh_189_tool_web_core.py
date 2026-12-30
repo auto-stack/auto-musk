@@ -36,7 +36,7 @@ MUTATIONS = [
         "wrong_depth_ceiling",
         "packages/web/tool-web/src/fetch.at",
         "const MAX_CONVERSION_DEPTH int = 512",
-        "const MAX_CONVERSION_DEPTH int = 600",
+        "const MAX_CONVERSION_DEPTH int = 1",
     ),
     (
         "wrong_present_call_kind",
