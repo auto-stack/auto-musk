@@ -1,0 +1,160 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/apply-patch-presentation` mirrored from
+// `packages/fs/tool-fs/src/apply-patch-presentation.ts`
+// (blob fb85129c6184cd04bd24de44b1481cb935ea3d85) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use diff.diffs_from_meta
+use diff.stopped_from_meta
+use dsh_fs_patch.parse.parse_patch
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn ap_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ap_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn ap_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn ap_join_hunk_lines(hunks JsVal, field Str) Str {
+    var acc = ""
+    var first = true
+    if hunks.tag() != TAG_ARRAY {
+        return ""
+    }
+    var i = 0
+    while i < hunks.arr_len() {
+        var lines = ap_gp(hunks.arr_get(i), field.clone())
+        if lines.tag() == TAG_ARRAY {
+            var j = 0
+            while j < lines.arr_len() {
+                if !first {
+                    acc = acc + "\n"
+                }
+                acc = acc + ap_str_or(lines.arr_get(j), "")
+                first = false
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+/// Preview the requested patch operations without touching the filesystem (`presentPatchCall`).
+pub fn present_patch_call(patch Str) JsVal {
+    var ops = JsVal.of_undefined()
+    try {
+        ops = parse_patch(patch)
+    } catch m {
+        var err = take_thrown_val(m)
+        if ap_str_or(ap_gp(err.share(), "name"), "") == "PatchParseError" {
+            return JsVal.of_undefined()
+        }
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+    var diffs = JsVal.of_array()
+    var seen = JsVal.of_object()
+    var locations = JsVal.of_array()
+    var i = 0
+    while i < ops.arr_len() {
+        var op_v = ops.arr_get(i)
+        var kind = ap_str_or(ap_gp(op_v.share(), "kind"), "")
+        var p = ap_str_or(ap_gp(op_v.share(), "path"), "")
+        if !seen.has_own(JsKey.str(p.clone())) {
+            seen.set_str(p.clone(), JsVal.of_bool(true))
+            var loc = JsVal.of_object()
+            loc.set_str("path", JsVal.of_str(p.clone()))
+            locations.arr_push(loc)
+        }
+        if kind == "add" {
+            var d = JsVal.of_object()
+            d.set_str("path", JsVal.of_str(p))
+            d.set_str("oldText", JsVal.of_null())
+            d.set_str("newText", ap_gp(op_v, "content"))
+            diffs.arr_push(d)
+        } else if kind == "update" {
+            var move_to = ap_gp(op_v.share(), "moveTo")
+            if move_to.tag() != TAG_UNDEFINED && move_to.tag() == TAG_STR {
+                var mp = move_to.as_str()
+                if !seen.has_own(JsKey.str(mp.clone())) {
+                    seen.set_str(mp.clone(), JsVal.of_bool(true))
+                    var mloc = JsVal.of_object()
+                    mloc.set_str("path", JsVal.of_str(mp))
+                    locations.arr_push(mloc)
+                }
+            }
+            var hunks = ap_gp(op_v, "hunks")
+            var old_s = ap_join_hunk_lines(hunks.share(), "oldLines")
+            var new_s = ap_join_hunk_lines(hunks, "newLines")
+            var old_v = JsVal.of_null()
+            if old_s.len() > 0 {
+                old_v = JsVal.of_str(old_s)
+            }
+            var new_v = JsVal.of_null()
+            if new_s.len() > 0 {
+                new_v = JsVal.of_str(new_s)
+            }
+            var d = JsVal.of_object()
+            d.set_str("path", JsVal.of_str(p))
+            d.set_str("oldText", old_v)
+            d.set_str("newText", new_v)
+            diffs.arr_push(d)
+        }
+        i = i + 1
+    }
+    var count = locations.arr_len()
+    var unit = "files"
+    if count == 1 {
+        unit = "file"
+    }
+    var v_out = JsVal.of_object()
+    v_out.set_str("card", JsVal.of_str("diff"))
+    v_out.set_str("title", JsVal.of_str("Apply patch (" + count.to(Str) + " " + unit + ")"))
+    v_out.set_str("diffs", diffs)
+    v_out.set_str("locations", locations)
+    return v_out
+}
+
+/// Present applied patch metadata (`presentPatchResult`).
+pub fn present_patch_result(result JsVal) JsVal {
+    if ap_is_true(ap_gp(result.share(), "isError")) {
+        return JsVal.of_undefined()
+    }
+    var meta = ap_gp(result, "meta")
+    var diffs = diffs_from_meta(meta.share())
+    if meta.tag() == TAG_UNDEFINED || diffs.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var title = "Apply patch"
+    if stopped_from_meta(meta) {
+        title = "Apply patch (stopped)"
+    }
+    var v_out = JsVal.of_object()
+    v_out.set_str("card", JsVal.of_str("diff"))
+    v_out.set_str("title", JsVal.of_str(title))
+    v_out.set_str("diffs", diffs)
+    return v_out
+}

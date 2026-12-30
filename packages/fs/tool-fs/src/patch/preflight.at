@@ -1,0 +1,469 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/patch/preflight` mirrored from
+// `packages/fs/tool-fs/src/patch/preflight.ts`
+// (blob 532b60d7ad53ab91f297998589b5323a497ca056) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.types.fs_error_create
+use dsh_fs.types.is_fs_error
+use dsh_fs_patch.apply.apply_hunks
+use patch.plan.destination_intent
+use patch.plan.patch_failure
+use patch.plan.source_intent
+use patch.types.make_patch_failure
+use patch.types.make_patch_refusal
+use session_cwd.session_resolve_options
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn pf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pf_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pf_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn pf_int_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn pf_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn pf_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pf_contains_nul(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pf_normalize_crlf(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var c = s.char_at(i).to_codepoint()
+        if c == 13 && i + 1 < n && s.char_at(i + 1).to_codepoint() == 10 {
+            out = out + "\n"
+            i = i + 2
+        } else {
+            out = out + s.char_at(i).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn pf_preview_80(s Str) Str {
+    if s.len() > 80 {
+        return s.slice(0, 80).to(Str) + "\u{2026}"
+    }
+    return s
+}
+
+fn pf_regular_err(state JsVal, target JsVal) JsVal {
+    var info = pf_gp(state, "info")
+    if info.tag() != TAG_UNDEFINED {
+        var tp = pf_str_or(pf_gp(info, "type"), "")
+        if tp != "file" {
+            var dp = pf_str_or(pf_gp(target, "displayPath"), "")
+            return fs_error_create("cannot modify \"" + dp + "\": not a regular file", "FS_NOT_REGULAR_FILE", JsVal.of_undefined())
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn pf_get_state(st JsVal, target JsVal) JsVal {
+    var states = pf_gp(st.share(), "states")
+    var tk = pf_str_or(pl_key_of(target.share()), "")
+    if states.has_own(JsKey.str(tk.clone())) {
+        return promise_resolve(pf_gp(states, tk))
+    }
+    var ctx = pf_gp(st.share(), "ctx")
+    var exec = pf_gp(st.share(), "exec")
+    var fs = pf_gp(ctx, "fs")
+    var sp = JsVal.of_undefined()
+    try {
+        sp = promise_resolve(pf_call_2(pf_gp(fs.share(), "stat"), fs, target, pf_gp(exec, "signal")))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+    var bst = JsVal.of_object()
+    bst.set_str("states", states)
+    bst.set_str("tk", JsVal.of_str(tk))
+    return promise_then(sp, pf_mk_cb("state_save", bst), JsVal.of_undefined())
+}
+
+fn pl_key_of(target JsVal) JsVal {
+    return pf_gp(target, "targetKey")
+}
+
+fn pf_publish(st JsVal, target JsVal, has_content bool, content Str) void {
+    var states = pf_gp(st, "states")
+    var tk = pf_str_or(pf_gp(target, "targetKey"), "")
+    var s = JsVal.of_object()
+    s.set_str("exists", JsVal.of_bool(has_content))
+    s.set_str("info", JsVal.of_undefined())
+    s.set_str("touched", JsVal.of_bool(true))
+    if has_content {
+        s.set_str("content", JsVal.of_str(content))
+    }
+    states.set_str(tk, s)
+}
+
+fn pf_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "state_save" {
+        var info = pf_arg(args, 0)
+        var s = JsVal.of_object()
+        s.set_str("exists", JsVal.of_bool(info.tag() != TAG_UNDEFINED))
+        s.set_str("info", info)
+        s.set_str("touched", JsVal.of_bool(false))
+        pf_gp(st.share(), "states").set_str(pf_str_or(pf_gp(st, "tk"), ""), s.share())
+        return s
+    }
+    if op == "loop" {
+        var ops = pf_gp(st.share(), "operations")
+        var idx = pf_int_or(pf_gp(st.share(), "idx"), 0)
+        if idx >= ops.arr_len() {
+            return promise_resolve(pf_gp(st, "refusals"))
+        }
+        var cur = ops.arr_get(idx)
+        st.set_str("curOp", cur.share())
+        st.set_str("failurePath", pf_gp(pf_gp(cur.share(), "target"), "displayPath"))
+        var kind = pf_str_or(pf_gp(cur.share(), "kind"), "")
+        var tgt = pf_gp(cur.share(), "target")
+        if kind == "move" {
+            var dst = pf_gp(cur.share(), "destination")
+            if pf_str_or(pf_gp(tgt.share(), "targetKey"), "") == pf_str_or(pf_gp(dst, "targetKey"), "") {
+                var dp = pf_str_or(pf_gp(tgt, "displayPath"), "")
+                var e = fs_error_create("cannot move \"" + dp + "\" to itself", "FS_SAME_TARGET", JsVal.of_undefined())
+                return pf_dispatch("check_err", st, pf_one_arg(e))
+            }
+        }
+        if kind == "delete" || kind == "move" {
+            var op_p = JsVal.of_undefined()
+            try {
+                op_p = promise_resolve(session_resolve_options(pf_gp(st.share(), "ctx"), pf_gp(st.share(), "exec")))
+            } catch m {
+                return pf_dispatch("check_err", st, pf_one_arg(take_thrown_val(m)))
+            }
+            return promise_then(op_p, pf_mk_cb("after_lstat_opts", st.share()), pf_mk_cb("check_err", st))
+        }
+        return pf_dispatch("after_lstat", st, List<JsVal>.new())
+    }
+    if op == "after_lstat_opts" {
+        var opts = pf_arg(args, 0)
+        var fs = pf_gp(pf_gp(st.share(), "ctx"), "fs")
+        var raw_p = pf_gp(pf_gp(st.share(), "curOp"), "rawPath")
+        var lp = JsVal.of_undefined()
+        try {
+            lp = promise_resolve(pf_call_2(pf_gp(fs.share(), "lstat"), fs, raw_p, opts))
+        } catch m {
+            return pf_dispatch("check_err", st, pf_one_arg(take_thrown_val(m)))
+        }
+        return promise_then(lp, pf_mk_cb("after_lstat_info", st.share()), pf_mk_cb("check_err", st))
+    }
+    if op == "after_lstat_info" {
+        var info = pf_arg(args, 0)
+        if info.tag() != TAG_UNDEFINED && pf_str_or(pf_gp(info, "type"), "") == "symlink" {
+            var cur = pf_gp(st.share(), "curOp")
+            var kind = pf_str_or(pf_gp(cur.share(), "kind"), "")
+            var dp = pf_str_or(pf_gp(pf_gp(cur, "target"), "displayPath"), "")
+            var f = make_patch_failure(
+                "PATCH_SYMLINK_SOURCE",
+                "cannot " + kind + " \"" + dp + "\": path is a symbolic link \u{2014} operate on its target path instead",
+                JsVal.of_undefined(),
+            )
+            return pf_dispatch("record_failure", st, pf_one_arg(f))
+        }
+        return pf_dispatch("after_lstat", st, List<JsVal>.new())
+    }
+    if op == "after_lstat" {
+        var tgt = pf_gp(pf_gp(st.share(), "curOp"), "target")
+        var sp = pf_get_state(st.share(), tgt)
+        return promise_then(sp, pf_mk_cb("after_src_state", st.share()), pf_mk_cb("check_err", st))
+    }
+    if op == "after_src_state" {
+        var state = pf_arg(args, 0)
+        st.set_str("curState", state.share())
+        var cur = pf_gp(st.share(), "curOp")
+        var kind = pf_str_or(pf_gp(cur.share(), "kind"), "")
+        var tgt = pf_gp(cur, "target")
+        if kind == "add" {
+            var touched = pf_is_true(pf_gp(state.share(), "touched"))
+            if touched {
+                return pf_dispatch("after_add_intent", st, pf_one_arg(JsVal.of_undefined()))
+            }
+            var ip = destination_intent(pf_gp(st.share(), "ctx"), pf_gp(st.share(), "exec"), tgt)
+            return promise_then(ip, pf_mk_cb("after_add_intent", st.share()), pf_mk_cb("check_err", st))
+        }
+        var touched_s = pf_is_true(pf_gp(state.share(), "touched"))
+        if touched_s {
+            return pf_dispatch("after_src_intent", st, pf_one_arg(JsVal.of_undefined()))
+        }
+        var intent_kind = "edit"
+        if kind == "delete" {
+            intent_kind = "delete"
+        }
+        var sp = source_intent(pf_gp(st.share(), "ctx"), pf_gp(st.share(), "exec"), tgt, intent_kind)
+        return promise_then(sp, pf_mk_cb("after_src_intent", st.share()), pf_mk_cb("check_err", st))
+    }
+    if op == "after_add_intent" {
+        var intent = pf_arg(args, 0)
+        var state = pf_gp(st.share(), "curState")
+        var cur = pf_gp(st.share(), "curOp")
+        var tgt = pf_gp(cur.share(), "target")
+        var err = pf_check_destination(state, tgt.share(), intent)
+        if err.tag() != TAG_UNDEFINED {
+            return pf_dispatch("check_err", st, pf_one_arg(err))
+        }
+        pf_publish(st.share(), tgt, true, pf_str_or(pf_gp(cur, "content"), ""))
+        return pf_dispatch("next_op", st, List<JsVal>.new())
+    }
+    if op == "after_src_intent" {
+        var intent = pf_arg(args, 0)
+        var state = pf_gp(st.share(), "curState")
+        var cur = pf_gp(st.share(), "curOp")
+        var kind = pf_str_or(pf_gp(cur.share(), "kind"), "")
+        var tgt = pf_gp(cur.share(), "target")
+        var dp = pf_str_or(pf_gp(tgt.share(), "displayPath"), "")
+        var label = kind.clone()
+        if kind == "update" {
+            label = "edit"
+        }
+        if !pf_is_true(pf_gp(state.share(), "exists")) {
+            return pf_dispatch("check_err", st, pf_one_arg(fs_error_create("cannot " + label + " \"" + dp + "\": not found", "FS_NOT_FOUND", JsVal.of_undefined())))
+        }
+        var reg_err = pf_regular_err(state.share(), tgt.share())
+        if reg_err.tag() != TAG_UNDEFINED {
+            return pf_dispatch("check_err", st, pf_one_arg(reg_err))
+        }
+        if intent.tag() != TAG_UNDEFINED {
+            var iv = pf_str_or(pf_gp(intent, "version"), "__NONE_I__")
+            var sv = pf_str_or(pf_gp(pf_gp(state.share(), "info"), "version"), "__NONE_S__")
+            if iv != sv {
+                return pf_dispatch("check_err", st, pf_one_arg(fs_error_create("cannot " + label + " \"" + dp + "\": file changed since it was read", "FS_STALE_VERSION", JsVal.of_undefined())))
+            }
+        }
+        if kind == "delete" {
+            pf_publish(st.share(), tgt, false, "")
+            return pf_dispatch("next_op", st, List<JsVal>.new())
+        }
+        if kind == "move" {
+            var dst = pf_gp(cur, "destination")
+            st.set_str("failurePath", pf_gp(dst.share(), "displayPath"))
+            var dsp = pf_get_state(st.share(), dst)
+            return promise_then(dsp, pf_mk_cb("after_move_dst_state", st.share()), pf_mk_cb("check_err", st))
+        }
+        return pf_dispatch("read_content", st, List<JsVal>.new())
+    }
+    if op == "after_move_dst_state" {
+        var dstate = pf_arg(args, 0)
+        st.set_str("curDstState", dstate.share())
+        if pf_is_true(pf_gp(dstate, "touched")) {
+            return pf_dispatch("after_move_dst_intent", st, pf_one_arg(JsVal.of_undefined()))
+        }
+        var dst = pf_gp(pf_gp(st.share(), "curOp"), "destination")
+        var ip = destination_intent(pf_gp(st.share(), "ctx"), pf_gp(st.share(), "exec"), dst)
+        return promise_then(ip, pf_mk_cb("after_move_dst_intent", st.share()), pf_mk_cb("check_err", st))
+    }
+    if op == "after_move_dst_intent" {
+        var intent = pf_arg(args, 0)
+        var dstate = pf_gp(st.share(), "curDstState")
+        var cur = pf_gp(st.share(), "curOp")
+        var dst = pf_gp(cur.share(), "destination")
+        var err = pf_check_destination(dstate, dst, intent)
+        if err.tag() != TAG_UNDEFINED {
+            return pf_dispatch("check_err", st, pf_one_arg(err))
+        }
+        st.set_str("failurePath", pf_gp(pf_gp(cur, "target"), "displayPath"))
+        return pf_dispatch("read_content", st, List<JsVal>.new())
+    }
+    if op == "read_content" {
+        var state = pf_gp(st.share(), "curState")
+        var cached = pf_gp(state.share(), "content")
+        if cached.tag() != TAG_UNDEFINED {
+            return pf_dispatch("apply_hunks_step", st, pf_one_arg(cached))
+        }
+        var fs = pf_gp(pf_gp(st.share(), "ctx"), "fs")
+        var tgt = pf_gp(pf_gp(st.share(), "curOp"), "target")
+        var sig = pf_gp(pf_gp(st.share(), "exec"), "signal")
+        var rp = JsVal.of_undefined()
+        try {
+            rp = promise_resolve(pf_call_2(pf_gp(fs.share(), "readText"), fs, tgt, sig))
+        } catch m {
+            return pf_dispatch("check_err", st, pf_one_arg(take_thrown_val(m)))
+        }
+        return promise_then(rp, pf_mk_cb("after_read_text", st.share()), pf_mk_cb("check_err", st))
+    }
+    if op == "after_read_text" {
+        var raw = pf_str_or(pf_arg(args, 0), "")
+        if pf_contains_nul(raw.clone()) {
+            var dp = pf_str_or(pf_gp(pf_gp(pf_gp(st.share(), "curOp"), "target"), "displayPath"), "")
+            return pf_dispatch("check_err", st, pf_one_arg(fs_error_create("cannot patch \"" + dp + "\": binary file", "FS_NOT_TEXT", JsVal.of_undefined())))
+        }
+        var norm = pf_normalize_crlf(raw)
+        pf_gp(st.share(), "curState").set_str("content", JsVal.of_str(norm.clone()))
+        return pf_dispatch("apply_hunks_step", st, pf_one_arg(JsVal.of_str(norm)))
+    }
+    if op == "apply_hunks_step" {
+        var before = pf_str_or(pf_arg(args, 0), "")
+        var cur = pf_gp(st.share(), "curOp")
+        var res = apply_hunks(before, pf_gp(cur.share(), "hunks"))
+        if !pf_is_true(pf_gp(res.share(), "ok")) {
+            var fail_obj = pf_gp(res, "failure")
+            var pattern = pf_gp(fail_obj.share(), "pattern")
+            var first = ""
+            if pattern.tag() == TAG_ARRAY && pattern.arr_len() > 0 {
+                first = pf_str_or(pattern.arr_get(0), "")
+            }
+            var preview = pf_preview_80(first)
+            var hline = pf_int_or(pf_gp(fail_obj.share(), "hunkLineNumber"), 1)
+            var stage = pf_str_or(pf_gp(fail_obj, "stage"), "")
+            var dp = pf_str_or(pf_gp(pf_gp(cur, "target"), "displayPath"), "")
+            var f = make_patch_failure(
+                "FS_PATCH_MISMATCH",
+                "cannot patch \"" + dp + "\": hunk at patch line " + hline.to(Str) + " (" + stage + ") does not match \u{2014} " + preview,
+                JsVal.of_int(hline),
+            )
+            return pf_dispatch("record_failure", st, pf_one_arg(f))
+        }
+        var after = pf_str_or(pf_gp(res, "after"), "")
+        var kind = pf_str_or(pf_gp(cur.share(), "kind"), "")
+        if kind == "move" {
+            pf_publish(st.share(), pf_gp(cur.share(), "destination"), true, after)
+            pf_publish(st.share(), pf_gp(cur, "target"), false, "")
+        } else {
+            pf_publish(st.share(), pf_gp(cur, "target"), true, after)
+        }
+        return pf_dispatch("next_op", st, List<JsVal>.new())
+    }
+    if op == "check_err" {
+        var err = pf_arg(args, 0)
+        if !is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var fail_path = pf_str_or(pf_gp(st.share(), "failurePath"), "")
+        var f = patch_failure(pf_gp(st.share(), "sandbox"), pf_gp(st.share(), "policy"), err, fail_path)
+        return pf_dispatch("record_failure", st, pf_one_arg(f))
+    }
+    if op == "record_failure" {
+        var f = pf_arg(args, 0)
+        var rec = pf_gp(pf_gp(st.share(), "curOp"), "record")
+        pf_gp(st.share(), "refusals").arr_push(make_patch_refusal(rec, f))
+        return pf_dispatch("next_op", st, List<JsVal>.new())
+    }
+    if op == "next_op" {
+        st.set_str("idx", JsVal.of_int(pf_int_or(pf_gp(st.share(), "idx"), 0) + 1))
+        return pf_dispatch("loop", st, List<JsVal>.new())
+    }
+    return JsVal.of_undefined()
+}
+
+fn pf_check_destination(state JsVal, target JsVal, intent JsVal) JsVal {
+    var reg_err = pf_regular_err(state.share(), target.share())
+    if reg_err.tag() != TAG_UNDEFINED {
+        return reg_err
+    }
+    if intent.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var dp = pf_str_or(pf_gp(target, "displayPath"), "")
+    var ik = pf_str_or(pf_gp(intent.share(), "kind"), "")
+    var exists = pf_is_true(pf_gp(state.share(), "exists"))
+    if ik == "createIfAbsent" && exists {
+        return fs_error_create("cannot overwrite existing \"" + dp + "\" without reading it first", "FS_NOT_OBSERVED", JsVal.of_undefined())
+    }
+    if ik == "replaceIfVersion" {
+        var iv = pf_str_or(pf_gp(intent, "version"), "__NONE_I__")
+        var sv = pf_str_or(pf_gp(pf_gp(state, "info"), "version"), "__NONE_S__")
+        if !exists || sv != iv {
+            return fs_error_create("cannot write \"" + dp + "\": file changed since it was read", "FS_STALE_VERSION", JsVal.of_undefined())
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn pf_one_arg(v JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(v.move)
+    return a
+}
+
+type PfCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return pf_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PfCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pf_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PfCb { op: op, st: st })
+}
+
+/// Collect every independent preflight refusal (`preflightPatch`).
+pub fn preflight_patch(ctx JsVal, sandbox JsVal, exec JsVal, policy JsVal, operations JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("sandbox", sandbox)
+    st.set_str("exec", exec)
+    st.set_str("policy", policy)
+    st.set_str("operations", operations)
+    st.set_str("states", JsVal.of_object())
+    st.set_str("refusals", JsVal.of_array())
+    st.set_str("idx", JsVal.of_int(0))
+    return pf_dispatch("loop", st, List<JsVal>.new())
+}

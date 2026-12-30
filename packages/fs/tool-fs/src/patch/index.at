@@ -1,0 +1,167 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/patch/index` mirrored from
+// `packages/fs/tool-fs/src/patch/index.ts`
+// (blob 7854c4837af0028066f1d94b71c3c0d260624966) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use patch.execute.commit_patch
+use patch.plan.plan_patch
+use patch.preflight.preflight_patch
+use patch.types.make_patch_failure
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn pi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pi_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pi_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn pi_int_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn pi_sort_refusals(arr JsVal) JsVal {
+    var items = List<JsVal>.new()
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        items.push(arr.arr_get(i))
+        i = i + 1
+    }
+    var a = 1
+    while a < n {
+        var cur = items.get(a).share()
+        var cur_idx = pi_int_or(pi_gp(pi_gp(cur.share(), "operation"), "index"), 0)
+        var b = a - 1
+        while b >= 0 && pi_int_or(pi_gp(pi_gp(items.get(b).share(), "operation"), "index"), 0) > cur_idx {
+            var prev = items.get(b).share()
+            items.set(b + 1, prev.move)
+            b = b - 1
+        }
+        items.set(b + 1, cur.move)
+        a = a + 1
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        out.arr_push(items.get(k).share())
+        k = k + 1
+    }
+    return out
+}
+
+fn pi_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "plan_err" {
+        var err = pi_arg(args, 0)
+        var nm = pi_str_or(pi_gp(err.share(), "name"), "")
+        if nm != "PatchParseError" {
+            return promise_reject(err)
+        }
+        var rep = JsVal.of_object()
+        rep.set_str("phase", JsVal.of_str("syntax"))
+        rep.set_str("failure", make_patch_failure("PATCH_SYNTAX", pi_str_or(pi_gp(err, "message"), ""), JsVal.of_undefined()))
+        return promise_resolve(rep)
+    }
+    if op == "after_plan" {
+        var plan_res = pi_arg(args, 0)
+        st.set_str("planRefusals", pi_gp(plan_res.share(), "refusals"))
+        var ops = pi_gp(plan_res, "operations")
+        st.set_str("operations", ops.share())
+        var pp = preflight_patch(
+            pi_gp(st.share(), "ctx"),
+            pi_gp(st.share(), "sandbox"),
+            pi_gp(st.share(), "exec"),
+            pi_gp(st.share(), "policy"),
+            ops,
+        )
+        return promise_then(pp, pi_mk_cb("after_preflight", st), JsVal.of_undefined())
+    }
+    if op == "after_preflight" {
+        var pf_refusals = pi_arg(args, 0)
+        var combined = JsVal.of_array()
+        var pr = pi_gp(st.share(), "planRefusals")
+        var i = 0
+        while i < pr.arr_len() {
+            combined.arr_push(pr.arr_get(i))
+            i = i + 1
+        }
+        i = 0
+        while i < pf_refusals.arr_len() {
+            combined.arr_push(pf_refusals.arr_get(i))
+            i = i + 1
+        }
+        if combined.arr_len() > 0 {
+            var rep = JsVal.of_object()
+            rep.set_str("phase", JsVal.of_str("preflight"))
+            rep.set_str("refusals", pi_sort_refusals(combined))
+            return promise_resolve(rep)
+        }
+        return commit_patch(
+            pi_gp(st.share(), "ctx"),
+            pi_gp(st.share(), "sandbox"),
+            pi_gp(st.share(), "exec"),
+            pi_gp(st.share(), "policy"),
+            pi_gp(st, "operations"),
+        )
+    }
+    return JsVal.of_undefined()
+}
+
+type PiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return pi_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pi_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PiCb { op: op, st: st })
+}
+
+/// Preflight a whole patch before sequential guarded mutations (`executePatch`).
+pub fn execute_patch(ctx JsVal, sandbox JsVal, exec JsVal, request JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("sandbox", sandbox.share())
+    st.set_str("exec", exec.share())
+    st.set_str("policy", pi_gp(request.share(), "sandboxPolicy"))
+    var pp = plan_patch(ctx, sandbox, exec, request)
+    return promise_then(pp, pi_mk_cb("after_plan", st.share()), pi_mk_cb("plan_err", st))
+}

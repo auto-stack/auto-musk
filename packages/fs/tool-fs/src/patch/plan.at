@@ -1,0 +1,297 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/patch/plan` mirrored from
+// `packages/fs/tool-fs/src/patch/plan.ts`
+// (blob baab3634aa8564480278359d5aa7dc88607c8b8e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.types.is_fs_error
+use dsh_fs_patch.parse.parse_patch
+use error.remediate_fs_error
+use patch.types.make_patch_failure
+use patch.types.make_patch_operation_record
+use patch.types.make_patch_refusal
+use session_cwd.session_resolve_options
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn pl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pl_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn pl_int_or(v JsVal, fallback int) int {
+    if v.tag() == 3 {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn pl_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pl_call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pl_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "default_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_opts_ok" {
+        var opts = pl_arg(args, 0)
+        var ctx = pl_gp(st.share(), "ctx")
+        var req_path = pl_gp(st, "path")
+        var fs = pl_gp(ctx, "fs")
+        var p = JsVal.of_undefined()
+        try {
+            p = promise_resolve(pl_call_2(pl_gp(fs.share(), "resolve"), fs, req_path, opts))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return p
+    }
+    if op == "resolve_dedup" {
+        var target = pl_arg(args, 0)
+        var key = pl_str_or(pl_gp(target.share(), "targetKey"), "")
+        var cache = pl_gp(st, "targets")
+        if cache.has_own(JsKey.str(key.clone())) {
+            return pl_gp(cache, key)
+        }
+        cache.set_str(key, target.share())
+        return target
+    }
+    if op == "step" {
+        var parsed = pl_gp(st.share(), "parsed")
+        var idx = pl_int_or(pl_gp(st.share(), "idx"), 0)
+        if idx >= parsed.arr_len() {
+            var out = JsVal.of_object()
+            out.set_str("operations", pl_gp(st.share(), "operations"))
+            out.set_str("refusals", pl_gp(st, "refusals"))
+            return promise_resolve(out)
+        }
+        var item = parsed.arr_get(idx)
+        var kind = pl_str_or(pl_gp(item.share(), "kind"), "")
+        var move_to = JsVal.of_undefined()
+        if kind == "update" {
+            move_to = pl_gp(item.share(), "moveTo")
+        }
+        var rec_kind = kind.clone()
+        if move_to.tag() != TAG_UNDEFINED {
+            rec_kind = "move"
+        }
+        var raw_path = pl_str_or(pl_gp(item.share(), "path"), "")
+        var line_num = pl_int_or(pl_gp(item.share(), "lineNumber"), 1)
+        var rec = make_patch_operation_record(idx, rec_kind, raw_path.clone(), move_to.share(), line_num)
+        st.set_str("curItem", item)
+        st.set_str("curRec", rec)
+        st.set_str("curMoveTo", move_to)
+        st.set_str("curRawPath", JsVal.of_str(raw_path.clone()))
+        st.set_str("curFailPath", JsVal.of_str(raw_path.clone()))
+        var rp = pl_resolve_target(pl_gp(st.share(), "ctx"), pl_gp(st.share(), "exec"), pl_gp(st.share(), "targets"), raw_path)
+        return promise_then(rp, pl_mk_cb("after_src", st.share()), pl_mk_cb("op_err", st))
+    }
+    if op == "after_src" {
+        var target = pl_arg(args, 0)
+        var rec = pl_gp(st.share(), "curRec")
+        var item = pl_gp(st.share(), "curItem")
+        var move_to = pl_gp(st.share(), "curMoveTo")
+        var raw_path = pl_gp(st.share(), "curRawPath")
+        rec.set_str("path", pl_gp(target.share(), "displayPath"))
+        var kind = pl_str_or(pl_gp(item.share(), "kind"), "")
+        if kind == "update" && move_to.tag() != TAG_UNDEFINED {
+            st.set_str("curTarget", target)
+            st.set_str("curFailPath", move_to.share())
+            var mp = pl_resolve_target(pl_gp(st.share(), "ctx"), pl_gp(st.share(), "exec"), pl_gp(st.share(), "targets"), move_to.as_str())
+            return promise_then(mp, pl_mk_cb("after_dst", st.share()), pl_mk_cb("op_err", st))
+        }
+        var planned = JsVal.of_object()
+        planned.set_str("record", rec)
+        planned.set_str("target", target)
+        planned.set_str("rawPath", raw_path)
+        if kind == "add" {
+            planned.set_str("kind", JsVal.of_str("add"))
+            planned.set_str("content", pl_gp(item, "content"))
+        } else if kind == "delete" {
+            planned.set_str("kind", JsVal.of_str("delete"))
+        } else {
+            planned.set_str("kind", JsVal.of_str("update"))
+            planned.set_str("hunks", pl_gp(item, "hunks"))
+        }
+        pl_gp(st.share(), "operations").arr_push(planned)
+        st.set_str("idx", JsVal.of_int(pl_int_or(pl_gp(st.share(), "idx"), 0) + 1))
+        return pl_dispatch("step", st, List<JsVal>.new())
+    }
+    if op == "after_dst" {
+        var dst = pl_arg(args, 0)
+        var rec = pl_gp(st.share(), "curRec")
+        var item = pl_gp(st.share(), "curItem")
+        rec.set_str("destination", pl_gp(dst.share(), "displayPath"))
+        var planned = JsVal.of_object()
+        planned.set_str("record", rec)
+        planned.set_str("target", pl_gp(st.share(), "curTarget"))
+        planned.set_str("rawPath", pl_gp(st.share(), "curRawPath"))
+        planned.set_str("kind", JsVal.of_str("move"))
+        planned.set_str("destination", dst)
+        planned.set_str("hunks", pl_gp(item, "hunks"))
+        pl_gp(st.share(), "operations").arr_push(planned)
+        st.set_str("idx", JsVal.of_int(pl_int_or(pl_gp(st.share(), "idx"), 0) + 1))
+        return pl_dispatch("step", st, List<JsVal>.new())
+    }
+    if op == "op_err" {
+        var err = pl_arg(args, 0)
+        if !is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var fail_path = pl_str_or(pl_gp(st.share(), "curFailPath"), "")
+        var failure = patch_failure(pl_gp(st.share(), "sandbox"), pl_gp(st.share(), "policy"), err, fail_path)
+        var refusal = make_patch_refusal(pl_gp(st.share(), "curRec"), failure)
+        pl_gp(st.share(), "refusals").arr_push(refusal)
+        st.set_str("idx", JsVal.of_int(pl_int_or(pl_gp(st.share(), "idx"), 0) + 1))
+        return pl_dispatch("step", st, List<JsVal>.new())
+    }
+    return JsVal.of_undefined()
+}
+
+type PlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return pl_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PlCb { op: op, st: st })
+}
+
+fn pl_resolve_target(ctx JsVal, exec JsVal, targets JsVal, req_path Str) JsVal {
+    var rst = JsVal.of_object()
+    rst.set_str("ctx", ctx.share())
+    rst.set_str("path", JsVal.of_str(req_path))
+    rst.set_str("targets", targets)
+    var op_p = JsVal.of_undefined()
+    try {
+        op_p = promise_resolve(session_resolve_options(ctx, exec))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+    var tp = promise_then(op_p, pl_mk_cb("resolve_opts_ok", rst.share()), JsVal.of_undefined())
+    return promise_then(tp, pl_mk_cb("resolve_dedup", rst), JsVal.of_undefined())
+}
+
+/// Obtain a source guard without recording an observation (`sourceIntent`).
+pub fn source_intent(ctx JsVal, exec JsVal, target JsVal, kind Str) JsVal {
+    var ev = "fs/edit-intent"
+    if kind == "delete" {
+        ev = "fs/delete-intent"
+    }
+    var wf = pl_gp(ctx.share(), "waterfall")
+    var cb = pl_mk_cb("default_undef", JsVal.of_undefined())
+    var p = JsVal.of_undefined()
+    try {
+        p = promise_resolve(pl_call_4(wf, ctx, JsVal.of_str(ev), target, exec, cb))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+    return p
+}
+
+/// Obtain a write guard without recording an observation (`destinationIntent`).
+pub fn destination_intent(ctx JsVal, exec JsVal, target JsVal) JsVal {
+    var wf = pl_gp(ctx.share(), "waterfall")
+    var cb = pl_mk_cb("default_undef", JsVal.of_undefined())
+    var p = JsVal.of_undefined()
+    try {
+        p = promise_resolve(pl_call_4(wf, ctx, JsVal.of_str("fs/write-intent"), target, exec, cb))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+    return p
+}
+
+/// Preserve filesystem codes while applying sandbox denial & remediation policy (`patchFailure`).
+pub fn patch_failure(sandbox JsVal, policy JsVal, err JsVal, display_path Str) JsVal {
+    var map_fn = pl_gp(sandbox.share(), "mapError")
+    var mapped_in = pl_call_2(map_fn, sandbox, err, policy)
+    var mapped = remediate_fs_error(mapped_in, display_path)
+    var code = pl_str_or(pl_gp(mapped.share(), "code"), "")
+    var msg = pl_str_or(pl_gp(mapped, "message"), "")
+    return make_patch_failure(code, msg, JsVal.of_undefined())
+}
+
+/// List all targets the operation can mutate, destination first for moves (`mutationTargets`).
+pub fn mutation_targets(operation JsVal) JsVal {
+    var out = JsVal.of_array()
+    var kind = pl_str_or(pl_gp(operation.share(), "kind"), "")
+    if kind == "move" {
+        out.arr_push(pl_gp(operation.share(), "destination"))
+    }
+    out.arr_push(pl_gp(operation, "target"))
+    return out
+}
+
+/// Resolve every operation in a patch (`planPatch`).
+pub fn plan_patch(ctx JsVal, sandbox JsVal, exec JsVal, request JsVal) JsVal {
+    var patch_txt = pl_str_or(pl_gp(request.share(), "patch"), "")
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = parse_patch(patch_txt)
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("sandbox", sandbox)
+    st.set_str("exec", exec)
+    st.set_str("policy", pl_gp(request, "sandboxPolicy"))
+    st.set_str("parsed", parsed)
+    st.set_str("targets", JsVal.of_object())
+    st.set_str("operations", JsVal.of_array())
+    st.set_str("refusals", JsVal.of_array())
+    st.set_str("idx", JsVal.of_int(0))
+    return pl_dispatch("step", st, List<JsVal>.new())
+}

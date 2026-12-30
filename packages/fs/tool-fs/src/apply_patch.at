@@ -1,0 +1,207 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/apply-patch` mirrored from
+// `packages/fs/tool-fs/src/apply-patch.ts`
+// (blob fe7492c5a6075d88aa403946e0c115af575b8370) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use apply_patch_output.patch_output_schema
+use apply_patch_output.patch_presentation_meta
+use apply_patch_output.patch_tool_value
+use apply_patch_output.render_patch
+use apply_patch_presentation.present_patch_call
+use apply_patch_presentation.present_patch_result
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_tools.schema.define_tool
+use patch.index.execute_patch
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn apt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn apt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn apt_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn apt_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn apt_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn apt_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn apt_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "prompt_text" {
+        var ctx = apt_gp(st, "ctx")
+        var scope = apt_gp(apt_arg(args, 0), "scope")
+        var tools = apt_gp(ctx, "tools")
+        var found = apt_call_2(apt_gp(tools.share(), "get"), tools, JsVal.of_str("apply_patch"), scope)
+        if is_nullable(found) {
+            return JsVal.of_str("")
+        }
+        return JsVal.of_str("Prefer apply_patch over separate edit calls for changes across files or separated regions. Give every hunk enough surrounding context lines to match one place in the current file. The whole patch is checked first (syntax, hunk matching, missing files) and a rejected patch changes nothing; once applying starts, operations run in order, stop at the first failure, and are not rolled back, so re-read affected files before retrying when needed.")
+    }
+    if op == "render" {
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(render_patch(apt_arg(args, 1))))
+        var out = JsVal.of_array()
+        out.arr_push(blk)
+        return out
+    }
+    if op == "pres_meta" {
+        return patch_presentation_meta(apt_arg(args, 1))
+    }
+    if op == "pres_call" {
+        return present_patch_call(apt_str_or(apt_gp(apt_arg(args, 0), "input"), ""))
+    }
+    if op == "pres_result" {
+        return present_patch_result(apt_arg(args, 1))
+    }
+    if op == "exec" {
+        var ctx = apt_gp(st.share(), "ctx")
+        var sandbox = apt_gp(st, "sandbox")
+        var call_args = apt_arg(args, 0)
+        var exec = apt_arg(args, 1)
+        var rp = JsVal.of_undefined()
+        try {
+            rp = promise_resolve(apt_call_3(apt_gp(sandbox.share(), "resolvePolicy"), sandbox.share(), JsVal.of_str("apply_patch"), call_args.share(), exec.share()))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        var est = JsVal.of_object()
+        est.set_str("ctx", ctx)
+        est.set_str("sandbox", sandbox)
+        est.set_str("exec", exec)
+        est.set_str("input", apt_gp(call_args, "input"))
+        return promise_then(rp, apt_mk_cb("after_policy", est), JsVal.of_undefined())
+    }
+    if op == "after_policy" {
+        var pol = apt_arg(args, 0)
+        var req = JsVal.of_object()
+        req.set_str("patch", apt_gp(st.share(), "input"))
+        req.set_str("sandboxPolicy", pol)
+        var ep = execute_patch(apt_gp(st.share(), "ctx"), apt_gp(st.share(), "sandbox"), apt_gp(st, "exec"), req)
+        return promise_then(ep, apt_mk_cb("after_exec", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "after_exec" {
+        var rep = apt_arg(args, 0)
+        var v_out = JsVal.of_undefined()
+        try {
+            v_out = patch_tool_value(rep)
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_resolve(v_out)
+    }
+    return JsVal.of_undefined()
+}
+
+type AptCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return apt_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AptCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn apt_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), AptCb { op: op, st: st })
+}
+
+/// Register the `apply_patch` tool and its scope-aware guidance (`applyApplyPatchTool`).
+pub fn apply_apply_patch_tool(ctx JsVal, sandbox JsVal) void {
+    var sp = apt_gp(ctx.share(), "systemPrompt")
+    var order = apt_call_1(apt_gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_APPLY_PATCH"))
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx.share())
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:apply_patch"))
+    sec.set_str("order", order)
+    sec.set_str("text", apt_mk_cb("prompt_text", p_st))
+    var _s = apt_call_1(apt_gp(sp.share(), "section"), sp, sec)
+
+    var p_in = JsVal.of_object()
+    p_in.set_str("type", JsVal.of_str("string"))
+    p_in.set_str("required", JsVal.of_bool(true))
+    p_in.set_str("description", JsVal.of_str("Patch text: start with *** Begin Patch and end with *** End Patch. Use *** Add File: path with + lines; *** Update File: path, optionally followed by *** Move to: path, with @@ or @@ context and space-prefixed context, + added, or - removed lines; *** End of File anchors the last hunk to the file end. Use *** Delete File: path to delete. Paths are relative to the Session working directory."))
+    var params = JsVal.of_object()
+    params.set_str("input", p_in)
+    var modes = apt_gp(sandbox.share(), "escalationModes")
+    if modes.arr_len() > 0 {
+        var extra = proxy_apply(apt_gp(sandbox.share(), "schemaFields"), sandbox.share(), List<JsVal>.new())
+        var keys = extra.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            params.set_str(k.clone(), apt_gp(extra.share(), k))
+            i = i + 1
+        }
+    }
+
+    var output = JsVal.of_object()
+    output.set_str("schema", patch_output_schema())
+    output.set_str("render", apt_mk_cb("render", JsVal.of_undefined()))
+    output.set_str("presentationMeta", apt_mk_cb("pres_meta", JsVal.of_undefined()))
+
+    var e_st = JsVal.of_object()
+    e_st.set_str("ctx", ctx.share())
+    e_st.set_str("sandbox", sandbox)
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("apply_patch"))
+    def.set_str("description", JsVal.of_str("Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions."))
+    def.set_str("parameters", params)
+    def.set_str("output", output)
+    def.set_str("execute", apt_mk_cb("exec", e_st))
+    def.set_str("presentCall", apt_mk_cb("pres_call", JsVal.of_undefined()))
+    def.set_str("presentResult", apt_mk_cb("pres_result", JsVal.of_undefined()))
+
+    var tools = apt_gp(ctx, "tools")
+    var _r = apt_call_1(apt_gp(tools.share(), "register"), tools, define_tool(def))
+}

@@ -1,0 +1,495 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/patch/execute` mirrored from
+// `packages/fs/tool-fs/src/patch/execute.ts`
+// (blob c6cf6da5a727ff8a27c8c14fe83d3f609051042c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.types.fs_error_create
+use dsh_fs.types.is_fs_error
+use patch.plan.destination_intent
+use patch.plan.mutation_targets
+use patch.plan.patch_failure
+use patch.plan.source_intent
+use patch.types.make_patch_file_change
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn ex_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ex_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ex_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn ex_int_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn ex_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn ex_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ex_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ex_call_5(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal, a4 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    a.push(a4.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ex_emit_obs(ctx JsVal, target JsVal, obs JsVal, exec JsVal) void {
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str("fs/observed"))
+    a.push(target.move)
+    a.push(obs.move)
+    a.push(exec.move)
+    var _r = proxy_apply(ex_gp(ctx.share(), "emit"), ctx, a)
+}
+
+fn ex_one(v JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(v.move)
+    return a
+}
+
+fn ex_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "loop" {
+        var ops = ex_gp(st.share(), "operations")
+        var idx = ex_int_or(ex_gp(st.share(), "idx"), 0)
+        if idx >= ops.arr_len() {
+            return ex_finish(st)
+        }
+        var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+        if ex_is_true(ex_gp(sig, "aborted")) {
+            st.set_str("cancelled", JsVal.of_bool(true))
+            return ex_finish(st)
+        }
+        var cur = ops.arr_get(idx)
+        st.set_str("curOp", cur.share())
+        st.set_str("started", JsVal.of_bool(false))
+        st.set_str("before", JsVal.of_array())
+        st.set_str("beforeIdx", JsVal.of_int(0))
+        st.set_str("mutTargets", mutation_targets(cur.share()))
+        st.set_str("failurePath", ex_gp(ex_gp(cur, "target"), "displayPath"))
+        return ex_dispatch("snap_next", st, List<JsVal>.new())
+    }
+    if op == "snap_next" {
+        var mt = ex_gp(st.share(), "mutTargets")
+        var bi = ex_int_or(ex_gp(st.share(), "beforeIdx"), 0)
+        if bi >= mt.arr_len() {
+            return ex_dispatch("run_op", st, List<JsVal>.new())
+        }
+        var tgt = mt.arr_get(bi)
+        var fs = ex_gp(ex_gp(st.share(), "ctx"), "fs")
+        var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+        var sp = JsVal.of_undefined()
+        try {
+            sp = promise_resolve(ex_call_2(ex_gp(fs.share(), "stat"), fs, tgt, sig))
+        } catch m {
+            return ex_dispatch("op_err", st, ex_one(take_thrown_val(m)))
+        }
+        return promise_then(sp, ex_mk_cb("snap_save", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "snap_save" {
+        var info = ex_arg(args, 0)
+        var bi = ex_int_or(ex_gp(st.share(), "beforeIdx"), 0)
+        var tgt = ex_gp(st.share(), "mutTargets").arr_get(bi)
+        var entry = JsVal.of_object()
+        entry.set_str("target", tgt)
+        entry.set_str("info", info)
+        ex_gp(st.share(), "before").arr_push(entry)
+        st.set_str("beforeIdx", JsVal.of_int(bi + 1))
+        return ex_dispatch("snap_next", st, List<JsVal>.new())
+    }
+    if op == "run_op" {
+        var cur = ex_gp(st.share(), "curOp")
+        var kind = ex_str_or(ex_gp(cur.share(), "kind"), "")
+        var tgt = ex_gp(cur, "target")
+        var ctx = ex_gp(st.share(), "ctx")
+        var exec = ex_gp(st.share(), "exec")
+        if kind == "add" {
+            var ip = destination_intent(ctx, exec, tgt)
+            return promise_then(ip, ex_mk_cb("do_add", st.share()), ex_mk_cb("op_err", st))
+        }
+        var ik = "edit"
+        if kind == "delete" {
+            ik = "delete"
+        }
+        var ip = source_intent(ctx, exec, tgt, ik)
+        if kind == "update" {
+            return promise_then(ip, ex_mk_cb("do_update", st.share()), ex_mk_cb("op_err", st))
+        }
+        if kind == "delete" {
+            return promise_then(ip, ex_mk_cb("do_delete", st.share()), ex_mk_cb("op_err", st))
+        }
+        return promise_then(ip, ex_mk_cb("after_move_src_intent", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "do_add" {
+        var intent = ex_arg(args, 0)
+        st.set_str("started", JsVal.of_bool(true))
+        var cur = ex_gp(st.share(), "curOp")
+        var fs = ex_gp(ex_gp(st.share(), "ctx"), "fs")
+        var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+        var p = JsVal.of_undefined()
+        try {
+            p = promise_resolve(ex_call_5(ex_gp(fs.share(), "writeText"), fs, ex_gp(cur.share(), "target"), ex_gp(cur, "content"), intent, sig, ex_gp(st.share(), "policy")))
+        } catch m {
+            return ex_dispatch("op_err", st, ex_one(take_thrown_val(m)))
+        }
+        return promise_then(p, ex_mk_cb("done_write", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "do_update" {
+        var intent = ex_arg(args, 0)
+        st.set_str("started", JsVal.of_bool(true))
+        var cur = ex_gp(st.share(), "curOp")
+        var fs = ex_gp(ex_gp(st.share(), "ctx"), "fs")
+        var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+        var p = JsVal.of_undefined()
+        try {
+            p = promise_resolve(ex_call_5(ex_gp(fs.share(), "patchText"), fs, ex_gp(cur.share(), "target"), ex_gp(cur, "hunks"), intent, sig, ex_gp(st.share(), "policy")))
+        } catch m {
+            return ex_dispatch("op_err", st, ex_one(take_thrown_val(m)))
+        }
+        return promise_then(p, ex_mk_cb("done_write", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "done_write" {
+        var res = ex_arg(args, 0)
+        var cur = ex_gp(st.share(), "curOp")
+        var tgt = ex_gp(cur.share(), "target")
+        var ctx = ex_gp(st.share(), "ctx")
+        var obs = JsVal.of_object()
+        obs.set_str("kind", JsVal.of_str("present"))
+        obs.set_str("version", ex_gp(res.share(), "version"))
+        ex_emit_obs(ctx.share(), tgt.share(), obs, ex_gp(st.share(), "exec"))
+        var fs = ex_gp(ctx, "fs")
+        var pp = ex_str_or(ex_call_1(ex_gp(fs.share(), "processPath"), fs, tgt), "")
+        var changes = JsVal.of_array()
+        changes.arr_push(make_patch_file_change(pp, ex_gp(res.share(), "before"), ex_gp(res, "after")))
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("completed"))
+        out.set_str("operation", ex_gp(cur, "record"))
+        out.set_str("changes", changes)
+        return ex_dispatch("store_outcome", st, ex_one(out))
+    }
+    if op == "do_delete" {
+        var intent = ex_arg(args, 0)
+        st.set_str("started", JsVal.of_bool(true))
+        var cur = ex_gp(st.share(), "curOp")
+        var fs = ex_gp(ex_gp(st.share(), "ctx"), "fs")
+        var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+        var a = List<JsVal>.new()
+        a.push(ex_gp(cur, "target"))
+        a.push(intent)
+        a.push(sig)
+        a.push(ex_gp(st.share(), "policy"))
+        var p = JsVal.of_undefined()
+        try {
+            p = promise_resolve(proxy_apply(ex_gp(fs.share(), "deleteFile"), fs, a))
+        } catch m {
+            return ex_dispatch("op_err", st, ex_one(take_thrown_val(m)))
+        }
+        return promise_then(p, ex_mk_cb("done_delete", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "done_delete" {
+        var res = ex_arg(args, 0)
+        var cur = ex_gp(st.share(), "curOp")
+        var tgt = ex_gp(cur.share(), "target")
+        var ctx = ex_gp(st.share(), "ctx")
+        var obs = JsVal.of_object()
+        obs.set_str("kind", JsVal.of_str("absent"))
+        ex_emit_obs(ctx.share(), tgt.share(), obs, ex_gp(st.share(), "exec"))
+        var fs = ex_gp(ctx, "fs")
+        var pp = ex_str_or(ex_call_1(ex_gp(fs.share(), "processPath"), fs, tgt), "")
+        var changes = JsVal.of_array()
+        changes.arr_push(make_patch_file_change(pp, ex_gp(res, "before"), JsVal.of_null()))
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("completed"))
+        out.set_str("operation", ex_gp(cur, "record"))
+        out.set_str("changes", changes)
+        return ex_dispatch("store_outcome", st, ex_one(out))
+    }
+    if op == "after_move_src_intent" {
+        st.set_str("moveSrcIntent", ex_arg(args, 0))
+        var dst = ex_gp(ex_gp(st.share(), "curOp"), "destination")
+        st.set_str("failurePath", ex_gp(dst.share(), "displayPath"))
+        var dp = destination_intent(ex_gp(st.share(), "ctx"), ex_gp(st.share(), "exec"), dst)
+        return promise_then(dp, ex_mk_cb("do_move", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "do_move" {
+        var dst_intent = ex_arg(args, 0)
+        var src_intent = ex_gp(st.share(), "moveSrcIntent")
+        st.set_str("started", JsVal.of_bool(true))
+        var cur = ex_gp(st.share(), "curOp")
+        var opts = JsVal.of_object()
+        opts.set_str("hunks", ex_gp(cur.share(), "hunks"))
+        if src_intent.tag() != TAG_UNDEFINED {
+            opts.set_str("expectedSource", src_intent)
+        }
+        if dst_intent.tag() != TAG_UNDEFINED {
+            opts.set_str("expectedDestination", dst_intent)
+        }
+        var fs = ex_gp(ex_gp(st.share(), "ctx"), "fs")
+        var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+        var p = JsVal.of_undefined()
+        try {
+            p = promise_resolve(ex_call_5(ex_gp(fs.share(), "moveFile"), fs, ex_gp(cur.share(), "target"), ex_gp(cur, "destination"), opts, sig, ex_gp(st.share(), "policy")))
+        } catch m {
+            return ex_dispatch("op_err", st, ex_one(take_thrown_val(m)))
+        }
+        return promise_then(p, ex_mk_cb("done_move", st.share()), ex_mk_cb("op_err", st))
+    }
+    if op == "done_move" {
+        var res = ex_arg(args, 0)
+        var cur = ex_gp(st.share(), "curOp")
+        var tgt = ex_gp(cur.share(), "target")
+        var dst = ex_gp(cur.share(), "destination")
+        var ctx = ex_gp(st.share(), "ctx")
+        var exec = ex_gp(st.share(), "exec")
+        var d_res = ex_gp(res.share(), "destination")
+        var obs_d = JsVal.of_object()
+        obs_d.set_str("kind", JsVal.of_str("present"))
+        obs_d.set_str("version", ex_gp(d_res.share(), "version"))
+        ex_emit_obs(ctx.share(), dst.share(), obs_d, exec.share())
+        var fs = ex_gp(ctx.share(), "fs")
+        var dst_pp = ex_str_or(ex_call_1(ex_gp(fs.share(), "processPath"), fs.share(), dst), "")
+        var changes = JsVal.of_array()
+        changes.arr_push(make_patch_file_change(dst_pp, ex_gp(d_res.share(), "before"), ex_gp(d_res, "after")))
+        var out = JsVal.of_object()
+        if ex_is_true(ex_gp(res.share(), "sourceDeleted")) {
+            var obs_s = JsVal.of_object()
+            obs_s.set_str("kind", JsVal.of_str("absent"))
+            ex_emit_obs(ctx, tgt.share(), obs_s, exec)
+            var src_pp = ex_str_or(ex_call_1(ex_gp(fs.share(), "processPath"), fs, tgt), "")
+            changes.arr_push(make_patch_file_change(src_pp, ex_gp(res, "sourceBefore"), JsVal.of_null()))
+            out.set_str("status", JsVal.of_str("completed"))
+            out.set_str("operation", ex_gp(cur, "record"))
+            out.set_str("changes", changes)
+        } else {
+            var sf = ex_gp(res, "sourceFailure")
+            var err = fs_error_create(ex_str_or(ex_gp(sf.share(), "message"), ""), ex_str_or(ex_gp(sf, "code"), ""), JsVal.of_undefined())
+            var fail = patch_failure(ex_gp(st.share(), "sandbox"), ex_gp(st.share(), "policy"), err, ex_str_or(ex_gp(tgt, "displayPath"), ""))
+            out.set_str("status", JsVal.of_str("failed"))
+            out.set_str("operation", ex_gp(cur, "record"))
+            out.set_str("failure", fail)
+            out.set_str("changes", changes)
+        }
+        return ex_dispatch("store_outcome", st, ex_one(out))
+    }
+    if op == "op_err" {
+        var err = ex_arg(args, 0)
+        if !is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var fail_path = ex_str_or(ex_gp(st.share(), "failurePath"), "")
+        var failure = patch_failure(ex_gp(st.share(), "sandbox"), ex_gp(st.share(), "policy"), err.share(), fail_path)
+        var code = ex_str_or(ex_gp(err, "code"), "")
+        var started = ex_is_true(ex_gp(st.share(), "started"))
+        if started && code == "FS_ABORTED" {
+            return ex_dispatch("make_unknown", st, ex_one(failure))
+        }
+        if started && code == "FS_IO_ERROR" {
+            st.set_str("pendingFail", failure)
+            st.set_str("unchangedIdx", JsVal.of_int(0))
+            return ex_dispatch("unchanged_next", st, List<JsVal>.new())
+        }
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("failed"))
+        out.set_str("operation", ex_gp(ex_gp(st.share(), "curOp"), "record"))
+        out.set_str("failure", failure)
+        out.set_str("changes", JsVal.of_array())
+        return ex_dispatch("store_outcome", st, ex_one(out))
+    }
+    if op == "unchanged_next" {
+        var before = ex_gp(st.share(), "before")
+        var ui = ex_int_or(ex_gp(st.share(), "unchangedIdx"), 0)
+        if ui >= before.arr_len() {
+            var out = JsVal.of_object()
+            out.set_str("status", JsVal.of_str("failed"))
+            out.set_str("operation", ex_gp(ex_gp(st.share(), "curOp"), "record"))
+            out.set_str("failure", ex_gp(st.share(), "pendingFail"))
+            out.set_str("changes", JsVal.of_array())
+            return ex_dispatch("store_outcome", st, ex_one(out))
+        }
+        var entry = before.arr_get(ui)
+        var fs = ex_gp(ex_gp(st.share(), "ctx"), "fs")
+        var sp = JsVal.of_undefined()
+        try {
+            sp = promise_resolve(ex_call_1(ex_gp(fs.share(), "stat"), fs, ex_gp(entry, "target")))
+        } catch m {
+            var e = take_thrown_val(m)
+            if !is_fs_error(e.share()) {
+                return promise_reject(e)
+            }
+            return ex_dispatch("make_unknown", st, ex_one(ex_gp(st.share(), "pendingFail")))
+        }
+        return promise_then(sp, ex_mk_cb("unchanged_check", st.share()), ex_mk_cb("unchanged_err", st))
+    }
+    if op == "unchanged_check" {
+        var after = ex_arg(args, 0)
+        var ui = ex_int_or(ex_gp(st.share(), "unchangedIdx"), 0)
+        var entry = ex_gp(st.share(), "before").arr_get(ui)
+        var av = ex_gp(after, "version")
+        var bv = ex_gp(ex_gp(entry, "info"), "version")
+        var same = av.tag() == bv.tag() && (av.tag() == TAG_UNDEFINED || (av.tag() == TAG_STR && av.as_str() == bv.as_str()))
+        if !same {
+            return ex_dispatch("make_unknown", st, ex_one(ex_gp(st.share(), "pendingFail")))
+        }
+        st.set_str("unchangedIdx", JsVal.of_int(ui + 1))
+        return ex_dispatch("unchanged_next", st, List<JsVal>.new())
+    }
+    if op == "unchanged_err" {
+        var e = ex_arg(args, 0)
+        if !is_fs_error(e.share()) {
+            return promise_reject(e)
+        }
+        return ex_dispatch("make_unknown", st, ex_one(ex_gp(st.share(), "pendingFail")))
+    }
+    if op == "make_unknown" {
+        var failure = ex_arg(args, 0)
+        var f2 = JsVal.of_object()
+        f2.set_str("code", ex_gp(failure.share(), "code"))
+        f2.set_str("message", JsVal.of_str(ex_str_or(ex_gp(failure.share(), "message"), "") + " \u{2014} re-read the affected files before retrying"))
+        var hl = ex_gp(failure, "hunkLine")
+        if hl.tag() != TAG_UNDEFINED {
+            f2.set_str("hunkLine", hl)
+        }
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("unknown"))
+        out.set_str("operation", ex_gp(ex_gp(st.share(), "curOp"), "record"))
+        out.set_str("failure", f2)
+        return ex_dispatch("store_outcome", st, ex_one(out))
+    }
+    if op == "store_outcome" {
+        var outcome = ex_arg(args, 0)
+        var outcomes = ex_gp(st.share(), "outcomes")
+        var idx = ex_int_or(ex_gp(st.share(), "idx"), 0)
+        outcomes.arr_set(idx, outcome.share())
+        var status = ex_str_or(ex_gp(outcome, "status"), "")
+        if status != "completed" {
+            var sig = ex_gp(ex_gp(st.share(), "exec"), "signal")
+            st.set_str("cancelled", JsVal.of_bool(ex_is_true(ex_gp(sig, "aborted"))))
+            return ex_finish(st)
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        return ex_dispatch("loop", st, List<JsVal>.new())
+    }
+    return JsVal.of_undefined()
+}
+
+fn ex_finish(st JsVal) JsVal {
+    var outcomes = ex_gp(st.share(), "outcomes")
+    var seen = JsVal.of_object()
+    var affected = JsVal.of_array()
+    var i = 0
+    while i < outcomes.arr_len() {
+        var oc = outcomes.arr_get(i)
+        var ch = ex_gp(oc, "changes")
+        if ch.tag() == 5 {
+            var j = 0
+            while j < ch.arr_len() {
+                var p = ex_str_or(ex_gp(ch.arr_get(j), "path"), "")
+                if !seen.has_own(JsKey.str(p.clone())) {
+                    seen.set_str(p.clone(), JsVal.of_bool(true))
+                    affected.arr_push(JsVal.of_str(p))
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    var report = JsVal.of_object()
+    report.set_str("phase", JsVal.of_str("commit"))
+    report.set_str("outcomes", outcomes)
+    report.set_str("affectedPaths", affected)
+    report.set_str("cancelled", ex_gp(st, "cancelled"))
+    return promise_resolve(report)
+}
+
+type ExCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ex_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ExCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ex_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ExCb { op: op, st: st })
+}
+
+/// Commit a fully admitted patch plan sequentially (`commitPatch`).
+pub fn commit_patch(ctx JsVal, sandbox JsVal, exec JsVal, policy JsVal, operations JsVal) JsVal {
+    var outcomes = JsVal.of_array()
+    var i = 0
+    while i < operations.arr_len() {
+        var op_obj = operations.arr_get(i)
+        var sk = JsVal.of_object()
+        sk.set_str("status", JsVal.of_str("skipped"))
+        sk.set_str("operation", ex_gp(op_obj, "record"))
+        outcomes.arr_push(sk)
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("sandbox", sandbox)
+    st.set_str("exec", exec)
+    st.set_str("policy", policy)
+    st.set_str("operations", operations)
+    st.set_str("outcomes", outcomes)
+    st.set_str("cancelled", JsVal.of_bool(false))
+    st.set_str("idx", JsVal.of_int(0))
+    return ex_dispatch("loop", st, List<JsVal>.new())
+}

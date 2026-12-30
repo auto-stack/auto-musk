@@ -1,0 +1,466 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/apply-patch-output` mirrored from
+// `packages/fs/tool-fs/src/apply-patch-output.ts`
+// (blob 5388b46dbad8a74e36c57ca3c4e6a71fb8818e7d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use diff.compute_hunk_diffs
+use dsh_fs.types.fs_error_create
+use dsh_llm.index.js_harness_error_proto
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+var _patch_err_proto_box List<JsVal> = List<JsVal>.new()
+
+fn ao_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ao_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn ao_int_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn ao_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+/// Shared prototype for `PatchToolError` (inherits `HarnessError.prototype`).
+pub fn js_patch_tool_error_proto() JsVal {
+    if _patch_err_proto_box.len() == 0 {
+        var hp = js_harness_error_proto()
+        var p = JsVal.of_object_with_proto(hp)
+        p.set_str("name", JsVal.of_str("PatchToolError"))
+        p.set_str("__is_harness_error", JsVal.of_bool(true))
+        _patch_err_proto_box.push(p)
+    }
+    return _patch_err_proto_box.get(0).share()
+}
+
+/// Construct a `PatchToolError(message, code)`.
+pub fn make_patch_tool_error(message Str, code Str) JsVal {
+    var inst = JsVal.of_object_with_proto(js_patch_tool_error_proto())
+    var _dn = define_data_descriptor(inst.share(), JsKey.str("name"), JsVal.of_str("PatchToolError"), true, false, true)
+    var _dm = define_data_descriptor(inst.share(), JsKey.str("message"), JsVal.of_str(message.clone()), true, false, true)
+    var _dc = define_data_descriptor(inst.share(), JsKey.str("code"), JsVal.of_str(code), true, false, true)
+    var _ds = define_data_descriptor(inst.share(), JsKey.str("stack"), JsVal.of_str("PatchToolError: " + message + "\n    at PatchToolError (<native>:1:1)"), true, false, true)
+    var _ih = define_data_descriptor(inst.share(), JsKey.str("__is_harness_error"), JsVal.of_bool(true), true, false, true)
+    return inst
+}
+
+fn ao_rejection(code Str, message Str) JsVal {
+    if code == "PATCH_SYNTAX" || code == "PATCH_SYMLINK_SOURCE" {
+        return make_patch_tool_error(message, code)
+    }
+    return fs_error_create(message, code, JsVal.of_undefined())
+}
+
+fn ao_refusal_error(refusals JsVal) JsVal {
+    var first = refusals.arr_get(0)
+    var first_code = ao_str_or(ao_gp(ao_gp(first, "failure"), "code"), "")
+    var lines = ""
+    var i = 0
+    var n = refusals.arr_len()
+    while i < n {
+        var r = refusals.arr_get(i)
+        var op_rec = ao_gp(r.share(), "operation")
+        var fail = ao_gp(r, "failure")
+        var idx = ao_int_or(ao_gp(op_rec.share(), "index"), 0) + 1
+        var kind = ao_str_or(ao_gp(op_rec.share(), "kind"), "")
+        var p = ao_str_or(ao_gp(op_rec.share(), "path"), "")
+        var pline = ao_int_or(ao_gp(op_rec, "patchLine"), 1)
+        var msg = ao_str_or(ao_gp(fail, "message"), "")
+        if i > 0 {
+            lines = lines + "\n"
+        }
+        lines = lines + "- operation " + idx.to(Str) + " (" + kind + " " + p + ", patch line " + pline.to(Str) + "): " + msg
+        i = i + 1
+    }
+    return ao_rejection(first_code, "Patch rejected before any change (" + n.to(Str) + " problems):\n" + lines)
+}
+
+/// Build the strict canonical `patchOutputSchema`.
+pub fn patch_output_schema() JsVal {
+    var s_str = JsVal.of_object()
+    s_str.set_str("type", JsVal.of_str("string"))
+    var s_null = JsVal.of_object()
+    s_null.set_str("type", JsVal.of_str("null"))
+    var one_of = JsVal.of_array()
+    one_of.arr_push(s_str.share())
+    one_of.arr_push(s_null)
+    var s_nullable_str_req = JsVal.of_object()
+    s_nullable_str_req.set_str("required", JsVal.of_bool(true))
+    s_nullable_str_req.set_str("oneOf", one_of)
+
+    var s_str_req = JsVal.of_object()
+    s_str_req.set_str("type", JsVal.of_str("string"))
+    s_str_req.set_str("required", JsVal.of_bool(true))
+    var s_int = JsVal.of_object()
+    s_int.set_str("type", JsVal.of_str("integer"))
+    var s_int_req = JsVal.of_object()
+    s_int_req.set_str("type", JsVal.of_str("integer"))
+    s_int_req.set_str("required", JsVal.of_bool(true))
+    var s_bool_req = JsVal.of_object()
+    s_bool_req.set_str("type", JsVal.of_str("boolean"))
+    s_bool_req.set_str("required", JsVal.of_bool(true))
+
+    var ch_props = JsVal.of_object()
+    ch_props.set_str("path", s_str_req.share())
+    ch_props.set_str("before", s_nullable_str_req.share())
+    ch_props.set_str("after", s_nullable_str_req)
+    var ch_item = JsVal.of_object()
+    ch_item.set_str("type", JsVal.of_str("object"))
+    ch_item.set_str("additionalProperties", JsVal.of_bool(false))
+    ch_item.set_str("properties", ch_props)
+    var s_changes = JsVal.of_object()
+    s_changes.set_str("type", JsVal.of_str("array"))
+    s_changes.set_str("items", ch_item)
+
+    var k_enum = JsVal.of_array()
+    k_enum.arr_push(JsVal.of_str("add"))
+    k_enum.arr_push(JsVal.of_str("update"))
+    k_enum.arr_push(JsVal.of_str("delete"))
+    k_enum.arr_push(JsVal.of_str("move"))
+    var s_kind = JsVal.of_object()
+    s_kind.set_str("type", JsVal.of_str("string"))
+    s_kind.set_str("enum", k_enum)
+    s_kind.set_str("required", JsVal.of_bool(true))
+
+    var st_enum = JsVal.of_array()
+    st_enum.arr_push(JsVal.of_str("completed"))
+    st_enum.arr_push(JsVal.of_str("failed"))
+    st_enum.arr_push(JsVal.of_str("unknown"))
+    st_enum.arr_push(JsVal.of_str("skipped"))
+    var s_status = JsVal.of_object()
+    s_status.set_str("type", JsVal.of_str("string"))
+    s_status.set_str("enum", st_enum)
+    s_status.set_str("required", JsVal.of_bool(true))
+
+    var op_props = JsVal.of_object()
+    op_props.set_str("index", s_int_req.share())
+    op_props.set_str("kind", s_kind)
+    op_props.set_str("path", s_str_req.share())
+    op_props.set_str("destination", s_str.share())
+    op_props.set_str("patchLine", s_int_req)
+    op_props.set_str("status", s_status)
+    op_props.set_str("code", s_str.share())
+    op_props.set_str("message", s_str.share())
+    op_props.set_str("hunkLine", s_int)
+    op_props.set_str("changes", s_changes)
+    var op_item = JsVal.of_object()
+    op_item.set_str("type", JsVal.of_str("object"))
+    op_item.set_str("additionalProperties", JsVal.of_bool(false))
+    op_item.set_str("properties", op_props)
+    var s_ops = JsVal.of_object()
+    s_ops.set_str("type", JsVal.of_str("array"))
+    s_ops.set_str("required", JsVal.of_bool(true))
+    s_ops.set_str("items", op_item)
+
+    var s_phase = JsVal.of_object()
+    s_phase.set_str("type", JsVal.of_str("string"))
+    s_phase.set_str("const", JsVal.of_str("commit"))
+    s_phase.set_str("required", JsVal.of_bool(true))
+
+    var s_aff = JsVal.of_object()
+    s_aff.set_str("type", JsVal.of_str("array"))
+    s_aff.set_str("items", s_str)
+    s_aff.set_str("required", JsVal.of_bool(true))
+
+    var props = JsVal.of_object()
+    props.set_str("phase", s_phase)
+    props.set_str("cancelled", s_bool_req)
+    props.set_str("operations", s_ops)
+    props.set_str("affectedPaths", s_aff)
+
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("object"))
+    out.set_str("additionalProperties", JsVal.of_bool(false))
+    out.set_str("properties", props)
+    return out
+}
+
+/// Convert a `PatchExecutionReport` into a flat commit value or throw (`patchToolValue`).
+pub fn patch_tool_value(report JsVal) JsVal {
+    var phase = ao_str_or(ao_gp(report.share(), "phase"), "")
+    if phase == "syntax" {
+        var f = ao_gp(report, "failure")
+        throw_js_val(ao_rejection(ao_str_or(ao_gp(f.share(), "code"), ""), ao_str_or(ao_gp(f, "message"), "")))
+        return JsVal.of_undefined()
+    }
+    if phase == "preflight" {
+        throw_js_val(ao_refusal_error(ao_gp(report, "refusals")))
+        return JsVal.of_undefined()
+    }
+    var outcomes = ao_gp(report.share(), "outcomes")
+    var n = outcomes.arr_len()
+    if n > 0 {
+        var first = outcomes.arr_get(0)
+        var f_status = ao_str_or(ao_gp(first.share(), "status"), "")
+        var f_ch = ao_gp(first.share(), "changes")
+        var f_ch_empty = f_ch.tag() != TAG_ARRAY || f_ch.arr_len() == 0
+        var rest_skipped = true
+        var i = 1
+        while i < n {
+            if ao_str_or(ao_gp(outcomes.arr_get(i), "status"), "") != "skipped" {
+                rest_skipped = false
+            }
+            i = i + 1
+        }
+        if f_status == "failed" && f_ch_empty && rest_skipped {
+            var one = JsVal.of_array()
+            one.arr_push(first)
+            throw_js_val(ao_refusal_error(one))
+            return JsVal.of_undefined()
+        }
+    }
+    var ops = JsVal.of_array()
+    var j = 0
+    while j < n {
+        var oc = outcomes.arr_get(j)
+        var op_rec = ao_gp(oc.share(), "operation")
+        var flat = JsVal.of_object()
+        flat.set_str("index", ao_gp(op_rec.share(), "index"))
+        flat.set_str("kind", ao_gp(op_rec.share(), "kind"))
+        flat.set_str("path", ao_gp(op_rec.share(), "path"))
+        var dst = ao_gp(op_rec.share(), "destination")
+        if dst.tag() != TAG_UNDEFINED {
+            flat.set_str("destination", dst)
+        }
+        flat.set_str("patchLine", ao_gp(op_rec, "patchLine"))
+        flat.set_str("status", ao_gp(oc.share(), "status"))
+        var fail = ao_gp(oc.share(), "failure")
+        if fail.tag() == TAG_OBJECT {
+            flat.set_str("code", ao_gp(fail.share(), "code"))
+            flat.set_str("message", ao_gp(fail.share(), "message"))
+            var hl = ao_gp(fail, "hunkLine")
+            if hl.tag() != TAG_UNDEFINED {
+                flat.set_str("hunkLine", hl)
+            }
+        }
+        var ch = ao_gp(oc, "changes")
+        if ch.tag() != TAG_UNDEFINED {
+            flat.set_str("changes", ch)
+        }
+        ops.arr_push(flat)
+        j = j + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("phase", JsVal.of_str("commit"))
+    out.set_str("cancelled", ao_gp(report.share(), "cancelled"))
+    out.set_str("affectedPaths", ao_gp(report, "affectedPaths"))
+    out.set_str("operations", ops)
+    return out
+}
+
+/// Identify a stopped commit (`patchStopped`).
+pub fn patch_stopped(value JsVal) bool {
+    if ao_is_true(ao_gp(value.share(), "cancelled")) {
+        return true
+    }
+    var ops = ao_gp(value, "operations")
+    var i = 0
+    while i < ops.arr_len() {
+        if ao_str_or(ao_gp(ops.arr_get(i), "status"), "") != "completed" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ao_completed_lines(ops JsVal) List<Str> {
+    var out = List<Str>.new()
+    var groups = List<Str>.new()
+    groups.push("add")
+    groups.push("update")
+    groups.push("delete")
+    var gi = 0
+    while gi < groups.len() {
+        var g = groups.get(gi).clone()
+        var prefix = "M"
+        if g == "add" {
+            prefix = "A"
+        } else if g == "delete" {
+            prefix = "D"
+        }
+        var i = 0
+        while i < ops.arr_len() {
+            var op_v = ops.arr_get(i)
+            if ao_str_or(ao_gp(op_v.share(), "status"), "") == "completed" {
+                var k = ao_str_or(ao_gp(op_v.share(), "kind"), "")
+                var mapped = k.clone()
+                if k == "move" {
+                    mapped = "update"
+                }
+                if mapped == g {
+                    var dst = ao_gp(op_v.share(), "destination")
+                    var p = ao_str_or(ao_gp(op_v, "path"), "")
+                    if dst.tag() == TAG_STR {
+                        p = dst.as_str()
+                    }
+                    out.push(prefix.clone() + " " + p)
+                }
+            }
+            i = i + 1
+        }
+        gi = gi + 1
+    }
+    return out
+}
+
+/// Render completed paths and stopped-operation diagnostics (`renderPatch`).
+pub fn render_patch(value JsVal) Str {
+    var ops = ao_gp(value.share(), "operations")
+    if !patch_stopped(value) {
+        if ops.arr_len() == 0 {
+            return "Success. No operations in patch."
+        }
+        var lines = "Success. Updated the following files:"
+        var cl = ao_completed_lines(ops)
+        var i = 0
+        while i < cl.len() {
+            lines = lines + "\n" + cl.get(i).clone()
+            i = i + 1
+        }
+        return lines
+    }
+    var completed = 0
+    var total = ops.arr_len()
+    var ci = 0
+    while ci < total {
+        if ao_str_or(ao_gp(ops.arr_get(ci), "status"), "") == "completed" {
+            completed = completed + 1
+        }
+        ci = ci + 1
+    }
+    var out = "Patch stopped after " + completed.to(Str) + " of " + total.to(Str) + " operations."
+    if completed > 0 {
+        out = out + "\nCompleted:"
+        var cl = ao_completed_lines(ops.share())
+        var i = 0
+        while i < cl.len() {
+            out = out + "\n" + cl.get(i).clone()
+            i = i + 1
+        }
+    }
+    var st_names = List<Str>.new()
+    st_names.push("failed")
+    st_names.push("unknown")
+    st_names.push("skipped")
+    var st_titles = List<Str>.new()
+    st_titles.push("Failed:")
+    st_titles.push("Outcome unknown:")
+    st_titles.push("Not executed:")
+    var si = 0
+    while si < st_names.len() {
+        var st_name = st_names.get(si).clone()
+        var section = ""
+        var i = 0
+        while i < total {
+            var op_v = ops.arr_get(i)
+            if ao_str_or(ao_gp(op_v.share(), "status"), "") == st_name {
+                var idx = ao_int_or(ao_gp(op_v.share(), "index"), 0) + 1
+                var kind = ao_str_or(ao_gp(op_v.share(), "kind"), "")
+                var p = ao_str_or(ao_gp(op_v.share(), "path"), "")
+                var label = "- operation " + idx.to(Str) + " (" + kind + " " + p
+                if st_name == "skipped" {
+                    section = section + "\n" + label + ")"
+                } else {
+                    var dst_v = ao_gp(op_v.share(), "destination")
+                    var dst_s = ""
+                    var dst_part = ""
+                    if dst_v.tag() == TAG_STR {
+                        dst_s = dst_v.as_str()
+                        dst_part = " -> " + dst_s
+                    }
+                    var pline = ao_int_or(ao_gp(op_v.share(), "patchLine"), 1)
+                    var msg = ao_str_or(ao_gp(op_v.share(), "message"), "")
+                    section = section + "\n" + label + dst_part + ", patch line " + pline.to(Str) + "): " + msg
+                    var ch = ao_gp(op_v, "changes")
+                    if st_name == "failed" && kind == "move" && ch.tag() == TAG_ARRAY && ch.arr_len() > 0 {
+                        section = section + "\n  destination " + dst_s + " was written; source " + p + " remains"
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if section.len() > 0 {
+            out = out + "\n" + st_titles.get(si).clone() + section
+        }
+        si = si + 1
+    }
+    return out
+}
+
+/// Derive hunks only from known completed effects (`patchPresentationMeta`).
+pub fn patch_presentation_meta(value JsVal) JsVal {
+    var ops = ao_gp(value.share(), "operations")
+    var diffs = JsVal.of_array()
+    var i = 0
+    while i < ops.arr_len() {
+        var op_v = ops.arr_get(i)
+        var status = ao_str_or(ao_gp(op_v.share(), "status"), "")
+        if status == "completed" || status == "failed" {
+            var ch = ao_gp(op_v, "changes")
+            if ch.tag() == TAG_ARRAY {
+                var j = 0
+                while j < ch.arr_len() {
+                    var c = ch.arr_get(j)
+                    var p = ao_str_or(ao_gp(c.share(), "path"), "")
+                    var before = ao_gp(c.share(), "before")
+                    var after = ao_gp(c, "after")
+                    if before.tag() != TAG_NULL && before.tag() == TAG_STR {
+                        if after.tag() == TAG_NULL {
+                            var d = JsVal.of_object()
+                            d.set_str("path", JsVal.of_str(p))
+                            d.set_str("oldText", before)
+                            d.set_str("newText", JsVal.of_str(""))
+                            diffs.arr_push(d)
+                        } else if after.tag() == TAG_STR {
+                            var hd = compute_hunk_diffs(p, before.as_str(), after.as_str())
+                            var k = 0
+                            while k < hd.arr_len() {
+                                var item = hd.arr_get(k)
+                                var d = JsVal.of_object()
+                                d.set_str("path", ao_gp(item.share(), "path"))
+                                d.set_str("oldText", ao_gp(item.share(), "oldText"))
+                                d.set_str("newText", ao_gp(item, "newText"))
+                                diffs.arr_push(d)
+                                k = k + 1
+                            }
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("diffs", diffs)
+    out.set_str("stopped", JsVal.of_bool(patch_stopped(value)))
+    return out
+}
