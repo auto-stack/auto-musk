@@ -1,6 +1,6 @@
 # PLAN-186: Port `@deepseek-ai/dsh-bash-sandbox` (2/2 complete package closure)
 
-- **Status**: `in_progress`
+- **Status**: `completed`
 - **Package**: `@deepseek-ai/dsh-bash-sandbox` (2/2 complete package closure)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Worktree**: `D:/autostack/.wt/musk-186/auto-musk` (`plan-186-dev`)
