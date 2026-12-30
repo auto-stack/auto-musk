@@ -64,6 +64,7 @@ async function case2CompareAndCapture(): Promise<void> {
   const added = compareText(null, 'x\ny\n', 100)
   const deleted = compareText('x\n', null, 100)
   const same = compareText('same\n', 'same\n', 100)
+  const emptyPair = compareText(null, null, 100)
   const coarseBefore = Array.from({ length: 4000 }, (_, i) => `old ${i}`).join('\n')
   const coarseAfter = Array.from({ length: 4000 }, (_, i) => `new ${i}`).join('\n')
   const coarse = compareText(coarseBefore, coarseAfter, 1)
@@ -76,6 +77,7 @@ async function case2CompareAndCapture(): Promise<void> {
     addedMeta: [added.added, added.deleted, added.hunks[0]?.oldStart, added.hunks[0]?.oldLines, added.hunks[0]?.newStart, added.hunks[0]?.newLines],
     deletedMeta: [deleted.added, deleted.deleted],
     sameHunks: same.hunks.length,
+    emptyHunks: emptyPair.hunks.length,
     coarseFlag: coarse.coarse,
     coarseAdded: coarse.added,
     coarseDeleted: coarse.deleted,
