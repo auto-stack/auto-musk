@@ -1,0 +1,1178 @@
+// Pure Auto `@deepseek-ai/dsh-fs-local` service (`LocalFileSystem`) mirrored from
+// `packages/fs/fs-local/src/index.ts`
+// (blob e9ee2b8395a85c802205867558c5bcd6e45f81d8) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `chokidar.watch` is abstracted via pure-Auto seam `set_fs_watcher_factory` /
+// `reset_fs_watcher_factory` (disclosed in `index.toml` `[gaps]`).
+
+pub use fsio.create_memory_fs_host
+pub use fsio.fsio_str_gt
+pub use fsio.get_fs_host
+pub use fsio.reset_fs_host
+pub use fsio.set_fs_host
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use dsh_fs.index.fs_error_create
+use dsh_fs.index.fs_version
+use dsh_fs.index.is_fs_error
+use dsh_fs.index.js_file_system_ctor
+use dsh_fs_patch.index.apply_hunks
+use fsio.apply_literal_edit
+use fsio.expand_home_prefix
+use fsio.fsio_is_absolute
+use fsio.fsio_resolve
+use fsio.fsio_sep
+use fsio.list_directory
+use fsio.local_display_path
+use fsio.normalize_line_endings
+use fsio.probe
+use fsio.probe_no_follow
+use fsio.read_byte_window
+use fsio.read_for_edit
+use fsio.read_text_for_diff
+use fsio.read_whole_bytes
+use fsio.read_whole_text
+use fsio.remove_file
+use fsio.resolve_local_target
+use fsio.restore_line_endings
+use fsio.stream_whole_text
+use fsio.write_file_atomic
+use schemastery.index.Schema
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+pub const DEFAULT_DIFF_BASIS_MAX_BYTES int = 10485760
+pub const MAX_DIFF_BASIS_BYTES f64 = 536870888.0d
+const MAX_SAFE_INTEGER_F64 f64 = 9007199254740991.0d
+
+var _lfs_ctor_box List<JsVal> = List<JsVal>.new()
+var _lfs_watcher_box List<JsVal> = List<JsVal>.new()
+
+/// Install a pure-Auto watcher factory `(root, opts) -> watcher` replacing `chokidar.watch`.
+pub fn set_fs_watcher_factory(factory_fn JsVal) void {
+    _lfs_watcher_box = List<JsVal>.new()
+    _lfs_watcher_box.push(factory_fn)
+}
+
+/// Clear the installed watcher factory seam.
+pub fn reset_fs_watcher_factory() void {
+    _lfs_watcher_box = List<JsVal>.new()
+}
+
+fn lfs_get_watcher_factory() JsVal {
+    if _lfs_watcher_box.len() > 0 {
+        return _lfs_watcher_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn lfs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lfs_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn lfs_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn lfs_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lfs_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lfs_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lfs_is_aborted(sig JsVal) bool {
+    if is_nullable(sig.share()) || sig.tag() != TAG_OBJECT {
+        return false
+    }
+    var ab = lfs_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn lfs_throw_if_aborted(sig JsVal) void {
+    if lfs_is_aborted(sig.share()) {
+        var r = lfs_gp(sig, "reason")
+        if r.tag() == 0 {
+            r = new_error_with_stack("This operation was aborted", "AbortError: This operation was aborted")
+            r.set_str("name", JsVal.of_str("AbortError"))
+        }
+        throw_js_val(r)
+    }
+}
+
+fn lfs_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn lfs_is_safe_pos_int(v JsVal) bool {
+    if !v.is_finite_number() {
+        return false
+    }
+    var f = v.as_f64()
+    if (f - f) != 0.0d || f <= 0.0d || f > MAX_SAFE_INTEGER_F64 {
+        return false
+    }
+    var iv = f.to(i64).to(f64)
+    return iv == f
+}
+
+fn lfs_utf8_byte_len(s Str) f64 {
+    var total = 0.0d
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 0x80 {
+            total = total + 1.0d
+        } else if cp < 0x800 {
+            total = total + 2.0d
+        } else if cp < 0x10000 {
+            total = total + 3.0d
+        } else {
+            total = total + 4.0d
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn lfs_hex_digit(n int) Str {
+    var digits = "0123456789ABCDEF"
+    return digits.slice(n, n + 1).to(Str)
+}
+
+fn lfs_encode_uri_char(cp int) Str {
+    if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
+        return char.from_codepoint(cp).to(Str)
+    }
+    if cp == 45 || cp == 46 || cp == 95 || cp == 126 || cp == 47 || cp == 58 || cp == 64 || cp == 33 || cp == 36 || cp == 38 || cp == 39 || cp == 40 || cp == 41 || cp == 42 || cp == 43 || cp == 44 || cp == 59 || cp == 61 {
+        return char.from_codepoint(cp).to(Str)
+    }
+    if cp < 0x80 {
+        return "%" + lfs_hex_digit(cp / 16) + lfs_hex_digit(cp % 16)
+    }
+    return char.from_codepoint(cp).to(Str)
+}
+
+fn lfs_path_to_file_url(p Str) Str {
+    var abs = fsio_resolve("/", p)
+    var prefix = "file://"
+    if abs.len() >= 2 && abs.char_at(1).to_codepoint() == 58 {
+        prefix = "file:///"
+    }
+    var out = prefix
+    var i = 0
+    while i < abs.len() {
+        var cp = abs.char_at(i).to_codepoint()
+        if cp == 92 {
+            out = out + "/"
+        } else {
+            out = out + lfs_encode_uri_char(cp)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn lfs_split_segs(p Str, sep_s Str) JsVal {
+    var segs = JsVal.of_array()
+    var scp = sep_s.char_at(0).to_codepoint()
+    var i = 0
+    while i < p.len() {
+        while i < p.len() && p.char_at(i).to_codepoint() == scp { i = i + 1 }
+        var start = i
+        while i < p.len() && p.char_at(i).to_codepoint() != scp { i = i + 1 }
+        if i > start {
+            segs.arr_push(JsVal.of_str(p.slice(start, i).to(Str)))
+        }
+    }
+    return segs
+}
+
+fn lfs_relative_path(from_p Str, to_p Str) Str {
+    var sep_s = fsio_sep()
+    var f = fsio_resolve("/", from_p)
+    var t = fsio_resolve("/", to_p)
+    if f == t { return "" }
+    var fs = lfs_split_segs(f, sep_s.clone())
+    var ts = lfs_split_segs(t, sep_s.clone())
+    var common = 0
+    var lim = fs.arr_len()
+    if ts.arr_len() < lim { lim = ts.arr_len() }
+    while common < lim && fs.arr_get(common).as_str() == ts.arr_get(common).as_str() {
+        common = common + 1
+    }
+    var out = ""
+    var i = common
+    while i < fs.arr_len() {
+        if out.len() > 0 { out = out + sep_s }
+        out = out + ".."
+        i = i + 1
+    }
+    var j = common
+    while j < ts.arr_len() {
+        if out.len() > 0 { out = out + sep_s }
+        out = out + ts.arr_get(j).as_str()
+        j = j + 1
+    }
+    return out
+}
+
+fn lfs_dirname_of(p Str) Str {
+    var sep_s = fsio_sep()
+    var scp = sep_s.char_at(0).to_codepoint()
+    var end = p.len()
+    while end > 1 && p.char_at(end - 1).to_codepoint() == scp { end = end - 1 }
+    var i = end - 1
+    while i >= 0 && p.char_at(i).to_codepoint() != scp { i = i - 1 }
+    if i < 0 { return "." }
+    if i == 0 { return sep_s }
+    return p.slice(0, i).to(Str)
+}
+
+fn lfs_dedup_sort_keys(keys JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < keys.arr_len() {
+        var k = keys.arr_get(i).as_str()
+        var found = false
+        var j = 0
+        while j < out.arr_len() {
+            if out.arr_get(j).as_str() == k {
+                found = true
+                break
+            }
+            j = j + 1
+        }
+        if !found {
+            out.arr_push(JsVal.of_str(k))
+        }
+        i = i + 1
+    }
+    // Insertion sort using `fsio_str_gt` (never `<` / `>` on Str).
+    var m = 1
+    while m < out.arr_len() {
+        var cur = out.arr_get(m)
+        var cur_s = cur.as_str()
+        var j = m - 1
+        while j >= 0 && fsio_str_gt(out.arr_get(j).as_str(), cur_s.clone()) {
+            out.arr_set(j + 1, out.arr_get(j))
+            j = j - 1
+        }
+        out.arr_set(j + 1, cur)
+        m = m + 1
+    }
+    return out
+}
+
+fn lfs_lock_find(locks JsVal, key Str) int {
+    var i = 0
+    while i < locks.arr_len() {
+        if lfs_gp(locks.arr_get(i), "key").as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn lfs_lock_get(locks JsVal, key Str) JsVal {
+    var idx = lfs_lock_find(locks.share(), key)
+    if idx < 0 { return promise_resolve(JsVal.of_undefined()) }
+    return lfs_gp(locks.arr_get(idx), "tail")
+}
+
+fn lfs_lock_set(locks JsVal, key Str, tail JsVal) void {
+    var idx = lfs_lock_find(locks.share(), key.clone())
+    var entry = JsVal.of_object()
+    entry.set_str("key", JsVal.of_str(key))
+    entry.set_str("tail", tail)
+    if idx >= 0 {
+        locks.arr_set(idx, entry)
+    } else {
+        locks.arr_push(entry)
+    }
+}
+
+fn lfs_lock_delete_if_same(locks JsVal, key Str, tail JsVal) void {
+    var idx = lfs_lock_find(locks.share(), key)
+    if idx < 0 { return }
+    var cur = lfs_gp(locks.arr_get(idx), "tail")
+    if cur.same_ref(tail) {
+        locks.arr_splice_remove_one(idx)
+    }
+}
+
+fn lfs_with_locks(st JsVal, keys JsVal, op_fn JsVal) JsVal {
+    var ordered = lfs_dedup_sort_keys(keys)
+    var wst = JsVal.of_object()
+    wst.set_str("st", st)
+    wst.set_str("ordered", ordered)
+    wst.set_str("idx", JsVal.of_int(0))
+    wst.set_str("opFn", op_fn)
+    return lfs_lock_acquire(wst)
+}
+
+fn lfs_lock_acquire(wst JsVal) JsVal {
+    var ordered = lfs_gp(wst.share(), "ordered")
+    var idx = lfs_gp(wst.share(), "idx").as_int()
+    if idx >= ordered.arr_len() {
+        var op_fn = lfs_gp(wst, "opFn")
+        return promise_resolve(lfs_call_0(op_fn, JsVal.of_undefined()))
+    }
+    var key = ordered.arr_get(idx).as_str()
+    var st = lfs_gp(wst.share(), "st")
+    var locks = lfs_gp(st, "locks")
+    var prior = lfs_lock_get(locks.share(), key.clone())
+
+    var next_wst = JsVal.of_object()
+    next_wst.set_str("st", lfs_gp(wst.share(), "st"))
+    next_wst.set_str("ordered", ordered)
+    next_wst.set_str("idx", JsVal.of_int(idx + 1))
+    next_wst.set_str("opFn", lfs_gp(wst, "opFn"))
+
+    var run = promise_then(prior, lfs_mk_cb("lock_next", next_wst), JsVal.of_undefined())
+    var tail = promise_then(run.share(), lfs_mk_cb("noop_undef", JsVal.of_undefined()), lfs_mk_cb("noop_undef", JsVal.of_undefined()))
+    lfs_lock_set(locks.share(), key.clone(), tail.share())
+
+    var rel_st = JsVal.of_object()
+    rel_st.set_str("locks", locks)
+    rel_st.set_str("key", JsVal.of_str(key))
+    rel_st.set_str("tail", tail)
+    return promise_then(run, lfs_mk_cb("lock_rel_ok", rel_st.share()), lfs_mk_cb("lock_rel_err", rel_st))
+}
+
+fn lfs_version_after_write(after JsVal, target JsVal) Str {
+    if !is_nullable(after.share()) && after.tag() == TAG_OBJECT {
+        return lfs_gp(after, "version").as_str()
+    }
+    return fs_version("missing:" + lfs_gp(target, "targetKey").as_str())
+}
+
+fn lfs_write_target(target JsVal, expected JsVal) JsVal {
+    var tkey = lfs_gp(target.share(), "targetKey").as_str()
+    var wst = JsVal.of_object()
+    wst.set_str("target", target)
+    wst.set_str("expected", expected)
+    return promise_then(probe(tkey), lfs_mk_cb("wt_probed", wst), JsVal.of_undefined())
+}
+
+fn lfs_require_file(target JsVal, expected JsVal, verb Str) JsVal {
+    var tkey = lfs_gp(target.share(), "targetKey").as_str()
+    var rst = JsVal.of_object()
+    rst.set_str("target", target)
+    rst.set_str("expected", expected)
+    rst.set_str("verb", JsVal.of_str(verb))
+    return promise_then(probe(tkey), lfs_mk_cb("rf_probed", rst), JsVal.of_undefined())
+}
+
+fn lfs_patch_content(target JsVal, before Str, hunks JsVal) Str {
+    var res = apply_hunks(before, hunks)
+    var ok = lfs_gp(res.share(), "ok").as_bool()
+    if !ok {
+        var fail = lfs_gp(res, "failure")
+        var line = lfs_gp(fail.share(), "hunkLineNumber").as_int().to(Str)
+        var stage = lfs_gp(fail, "stage").as_str()
+        var disp = lfs_gp(target, "displayPath").as_str()
+        throw_js_val(fs_error_create("cannot patch \"" + disp + "\": hunk at patch line " + line + " (" + stage + ") does not match", "FS_PATCH_MISMATCH", JsVal.of_undefined()))
+        return ""
+    }
+    return lfs_gp(res, "after").as_str()
+}
+
+fn lfs_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        return create_local_file_system(lfs_arg(args, 0), lfs_arg(args, 1))
+    }
+    if op == "noop_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "lock_next" {
+        return lfs_lock_acquire(st)
+    }
+    if op == "lock_rel_ok" {
+        lfs_lock_delete_if_same(lfs_gp(st.share(), "locks"), lfs_gp(st.share(), "key").as_str(), lfs_gp(st, "tail"))
+        return lfs_arg(args, 0)
+    }
+    if op == "lock_rel_err" {
+        lfs_lock_delete_if_same(lfs_gp(st.share(), "locks"), lfs_gp(st.share(), "key").as_str(), lfs_gp(st, "tail"))
+        return promise_reject(lfs_arg(args, 0))
+    }
+    if op == "processPath" {
+        return lfs_gp(lfs_arg(args, 0), "targetKey")
+    }
+    if op == "processPathFromHostPath" {
+        var hp = lfs_arg(args, 0).as_str()
+        if fsio_is_absolute(hp.clone()) {
+            return JsVal.of_str(fsio_resolve("/", hp))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "fileUrl" {
+        var pp = lfs_gp(lfs_arg(args, 0), "targetKey").as_str()
+        return JsVal.of_str(lfs_path_to_file_url(pp))
+    }
+    if op == "contains" {
+        var parent_p = lfs_gp(lfs_arg(args, 0), "targetKey").as_str()
+        var child_p = lfs_gp(lfs_arg(args, 1), "targetKey").as_str()
+        var rel = lfs_relative_path(parent_p, child_p)
+        var sep_s = fsio_sep()
+        return JsVal.of_bool(rel == "" || (rel != ".." && !lfs_starts_with(rel.clone(), ".." + sep_s) && !fsio_is_absolute(rel)))
+    }
+    if op == "resolve" {
+        try {
+            var p = lfs_arg(args, 0).as_str()
+            var opts = lfs_arg(args, 1)
+            var sig = lfs_gp(opts.share(), "signal")
+            if lfs_is_aborted(sig.share()) {
+                return promise_reject(fs_error_create("resolve aborted", "FS_ABORTED", JsVal.of_undefined()))
+            }
+            var cwd = lfs_gp(lfs_gp(st.share(), "config"), "cwd").as_str()
+            var opt_cwd = lfs_gp(opts, "cwd")
+            if opt_cwd.tag() == TAG_STR { cwd = opt_cwd.as_str() }
+            var rst = JsVal.of_object()
+            rst.set_str("signal", sig)
+            return promise_then(resolve_local_target(cwd, expand_home_prefix(p)), lfs_mk_cb("res_ok", rst), JsVal.of_undefined())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "res_ok" {
+        if lfs_is_aborted(lfs_gp(st, "signal")) {
+            return promise_reject(fs_error_create("resolve aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var local = lfs_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("targetKey", lfs_gp(local.share(), "targetKey"))
+        out.set_str("displayPath", lfs_gp(local, "displayPath"))
+        return out
+    }
+    if op == "stat" {
+        try {
+            var target = lfs_arg(args, 0)
+            var sig = lfs_arg(args, 1)
+            if lfs_is_aborted(sig.share()) {
+                return promise_reject(fs_error_create("stat aborted", "FS_ABORTED", JsVal.of_undefined()))
+            }
+            return promise_then(probe(lfs_gp(target, "targetKey").as_str()), lfs_mk_cb("stat_ok", sig), JsVal.of_undefined())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "stat_ok" {
+        if lfs_is_aborted(st) {
+            return promise_reject(fs_error_create("stat aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var info = lfs_arg(args, 0)
+        if is_nullable(info.share()) { return JsVal.of_undefined() }
+        var out = JsVal.of_object()
+        out.set_str("version", lfs_gp(info.share(), "version"))
+        out.set_str("type", lfs_gp(info.share(), "type"))
+        out.set_str("size", lfs_gp(info, "size"))
+        return out
+    }
+    if op == "lstat" {
+        try {
+            var p = lfs_arg(args, 0).as_str()
+            var opts = lfs_arg(args, 1)
+            var sig = lfs_arg(args, 2)
+            if lfs_is_aborted(sig.share()) {
+                return promise_reject(fs_error_create("lstat aborted", "FS_ABORTED", JsVal.of_undefined()))
+            }
+            if p.len() == 0 {
+                return promise_reject(fs_error_create("file_path must be a non-empty string", "FS_NOT_FOUND", JsVal.of_undefined()))
+            }
+            var cwd = lfs_gp(lfs_gp(st, "config"), "cwd").as_str()
+            var opt_cwd = lfs_gp(opts, "cwd")
+            if opt_cwd.tag() == TAG_STR { cwd = opt_cwd.as_str() }
+            return promise_then(probe_no_follow(local_display_path(cwd, expand_home_prefix(p))), lfs_mk_cb("stat_ok", sig), JsVal.of_undefined())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "readText" {
+        var target = lfs_arg(args, 0)
+        return read_whole_text(target, lfs_arg(args, 1))
+    }
+    if op == "streamText" {
+        var target = lfs_arg(args, 0)
+        return stream_whole_text(target, lfs_arg(args, 1))
+    }
+    if op == "readBytes" {
+        var target = lfs_arg(args, 0)
+        var sig = lfs_arg(args, 1)
+        var max_b = lfs_arg(args, 2).as_f64()
+        var internals = lfs_gp(st, "internals")
+        return read_whole_bytes(target, sig, max_b, internals)
+    }
+    if op == "readByteRange" {
+        return read_byte_window(lfs_arg(args, 0), lfs_arg(args, 1), lfs_arg(args, 2))
+    }
+    if op == "listDir" {
+        return promise_then(list_directory(lfs_arg(args, 0), lfs_arg(args, 1)), lfs_mk_cb("list_map", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "list_map" {
+        var entries = lfs_arg(args, 0)
+        var out = JsVal.of_array()
+        var i = 0
+        while i < entries.arr_len() {
+            var e = entries.arr_get(i)
+            var t = lfs_gp(e.share(), "target")
+            var mapped_t = JsVal.of_object()
+            mapped_t.set_str("targetKey", lfs_gp(t.share(), "targetKey"))
+            mapped_t.set_str("displayPath", lfs_gp(t, "displayPath"))
+            var item = JsVal.of_object()
+            item.set_str("name", lfs_gp(e.share(), "name"))
+            item.set_str("type", lfs_gp(e.share(), "type"))
+            item.set_str("target", mapped_t)
+            var v = lfs_gp(e.share(), "version")
+            if v.tag() != 0 { item.set_str("version", v) }
+            var s = lfs_gp(e, "size")
+            if s.tag() != 0 { item.set_str("size", s) }
+            out.arr_push(item)
+            i = i + 1
+        }
+        return out
+    }
+    if op == "wt_probed" {
+        var existing = lfs_arg(args, 0)
+        var target = lfs_gp(st.share(), "target")
+        var disp = lfs_gp(target, "displayPath").as_str()
+        var expected = lfs_gp(st, "expected")
+        if !is_nullable(existing.share()) && lfs_gp(existing.share(), "type").as_str() != "file" {
+            return promise_reject(fs_error_create("cannot write \"" + disp + "\": not a regular file", "FS_NOT_REGULAR_FILE", JsVal.of_undefined()))
+        }
+        if !is_nullable(expected.share()) && expected.tag() == TAG_OBJECT {
+            var kind = lfs_gp(expected.share(), "kind").as_str()
+            if kind == "replaceIfVersion" {
+                if is_nullable(existing.share()) {
+                    return promise_reject(fs_error_create("cannot write \"" + disp + "\": file no longer exists", "FS_STALE_VERSION", JsVal.of_undefined()))
+                }
+                if lfs_gp(existing.share(), "version").as_str() != lfs_gp(expected, "version").as_str() {
+                    return promise_reject(fs_error_create("cannot write \"" + disp + "\": file changed since it was read", "FS_STALE_VERSION", JsVal.of_undefined()))
+                }
+            } else if kind == "createIfAbsent" && !is_nullable(existing.share()) {
+                return promise_reject(fs_error_create("cannot overwrite existing \"" + disp + "\" without reading it first", "FS_NOT_OBSERVED", JsVal.of_undefined()))
+            }
+        }
+        return existing
+    }
+    if op == "rf_probed" {
+        var existing = lfs_arg(args, 0)
+        var target = lfs_gp(st.share(), "target")
+        var disp = lfs_gp(target, "displayPath").as_str()
+        var expected = lfs_gp(st.share(), "expected")
+        var verb = lfs_gp(st, "verb").as_str()
+        if is_nullable(existing.share()) {
+            return promise_reject(fs_error_create("cannot " + verb + " \"" + disp + "\": file changed since it was read", "FS_STALE_VERSION", JsVal.of_undefined()))
+        }
+        if lfs_gp(existing.share(), "type").as_str() != "file" {
+            return promise_reject(fs_error_create("cannot " + verb + " \"" + disp + "\": not a regular file", "FS_NOT_REGULAR_FILE", JsVal.of_undefined()))
+        }
+        if !is_nullable(expected.share()) && expected.tag() == TAG_OBJECT {
+            if lfs_gp(existing.share(), "version").as_str() != lfs_gp(expected, "version").as_str() {
+                return promise_reject(fs_error_create("cannot " + verb + " \"" + disp + "\": file changed since it was read", "FS_STALE_VERSION", JsVal.of_undefined()))
+            }
+        }
+        return existing
+    }
+    if op == "writeText" {
+        var target = lfs_arg(args, 0)
+        var keys = JsVal.of_array()
+        keys.arr_push(lfs_gp(target.share(), "targetKey"))
+        var ost = JsVal.of_object()
+        ost.set_str("st", st.share())
+        ost.set_str("target", target)
+        ost.set_str("content", lfs_arg(args, 1))
+        ost.set_str("expected", lfs_arg(args, 2))
+        ost.set_str("signal", lfs_arg(args, 3))
+        return lfs_with_locks(st, keys, lfs_mk_cb("do_write_text", ost))
+    }
+    if op == "do_write_text" {
+        var target = lfs_gp(st.share(), "target")
+        var expected = lfs_gp(st.share(), "expected")
+        return promise_then(lfs_write_target(target, expected), lfs_mk_cb("wt_after_guard", st), JsVal.of_undefined())
+    }
+    if op == "wt_after_guard" {
+        var existing = lfs_arg(args, 0)
+        st.set_str("existing", existing.share())
+        var owner = lfs_gp(st.share(), "st")
+        var max_diff = lfs_gp(lfs_gp(owner, "config"), "diffBasisMaxBytes").as_f64()
+        var content = lfs_gp(st.share(), "content").as_str()
+        if !is_nullable(existing) && lfs_utf8_byte_len(content) < max_diff {
+            var tkey = lfs_gp(lfs_gp(st.share(), "target"), "targetKey").as_str()
+            var sig = lfs_gp(st.share(), "signal")
+            return promise_then(read_text_for_diff(tkey, max_diff, sig), lfs_mk_cb("wt_after_before", st), JsVal.of_undefined())
+        }
+        st.set_str("before", JsVal.of_null())
+        return lfs_dispatch("wt_write", st, this_arg, List<JsVal>.new())
+    }
+    if op == "wt_after_before" {
+        st.set_str("before", lfs_arg(args, 0))
+        return lfs_dispatch("wt_write", st, this_arg, List<JsVal>.new())
+    }
+    if op == "wt_write" {
+        var target = lfs_gp(st.share(), "target")
+        var tkey = lfs_gp(target.share(), "targetKey").as_str()
+        var disp = lfs_gp(target, "displayPath").as_str()
+        var content = lfs_gp(st.share(), "content").as_str()
+        var existing = lfs_gp(st.share(), "existing")
+        var mode = JsVal.of_undefined()
+        if !is_nullable(existing) { mode = lfs_gp(existing, "mode") }
+        var expected = lfs_gp(st.share(), "expected")
+        var cia = !is_nullable(expected.share()) && expected.tag() == TAG_OBJECT && lfs_gp(expected, "kind").as_str() == "createIfAbsent"
+        var wopts = JsVal.of_object()
+        wopts.set_str("displayPath", JsVal.of_str(disp))
+        wopts.set_str("createIfAbsent", JsVal.of_bool(cia))
+        var owner = lfs_gp(st.share(), "st")
+        var internals = lfs_gp(owner, "internals")
+        var sig = lfs_gp(st.share(), "signal")
+        return promise_then(write_file_atomic(tkey, content, mode, sig, internals, wopts), lfs_mk_cb("wt_probe_after", st), JsVal.of_undefined())
+    }
+    if op == "wt_probe_after" {
+        var tkey = lfs_gp(lfs_gp(st.share(), "target"), "targetKey").as_str()
+        return promise_then(probe(tkey), lfs_mk_cb("wt_done", st), JsVal.of_undefined())
+    }
+    if op == "wt_done" {
+        var after = lfs_arg(args, 0)
+        var target = lfs_gp(st.share(), "target")
+        var existing = lfs_gp(st.share(), "existing")
+        var op_name = "create"
+        if !is_nullable(existing) { op_name = "update" }
+        var out = JsVal.of_object()
+        out.set_str("operation", JsVal.of_str(op_name))
+        out.set_str("version", JsVal.of_str(lfs_version_after_write(after, target)))
+        out.set_str("before", lfs_gp(st.share(), "before"))
+        out.set_str("after", JsVal.of_str(normalize_line_endings(lfs_gp(st, "content").as_str())))
+        return out
+    }
+    if op == "editText" {
+        var target = lfs_arg(args, 0)
+        var keys = JsVal.of_array()
+        keys.arr_push(lfs_gp(target.share(), "targetKey"))
+        var ost = JsVal.of_object()
+        ost.set_str("st", st.share())
+        ost.set_str("target", target)
+        ost.set_str("edit", lfs_arg(args, 1))
+        ost.set_str("expected", lfs_arg(args, 2))
+        ost.set_str("signal", lfs_arg(args, 3))
+        return lfs_with_locks(st, keys, lfs_mk_cb("do_edit_text", ost))
+    }
+    if op == "do_edit_text" {
+        return promise_then(lfs_require_file(lfs_gp(st.share(), "target"), lfs_gp(st.share(), "expected"), "edit"), lfs_mk_cb("et_guarded", st), JsVal.of_undefined())
+    }
+    if op == "et_guarded" {
+        st.set_str("existing", lfs_arg(args, 0))
+        var target = lfs_gp(st.share(), "target")
+        var tkey = lfs_gp(target.share(), "targetKey").as_str()
+        var disp = lfs_gp(target, "displayPath").as_str()
+        return promise_then(read_for_edit(tkey, disp, lfs_gp(st.share(), "signal")), lfs_mk_cb("et_read", st), JsVal.of_undefined())
+    }
+    if op == "et_read" {
+        var orig = lfs_arg(args, 0)
+        var target = lfs_gp(st.share(), "target")
+        var edit = lfs_gp(st.share(), "edit")
+        var orig_c = lfs_gp(orig.share(), "content").as_str()
+        var endings = lfs_gp(orig, "lineEndings").as_str()
+        var old_s = lfs_gp(edit.share(), "oldString").as_str()
+        var new_s = lfs_gp(edit.share(), "newString").as_str()
+        var rep_all = lfs_gp(edit, "replaceAll").tag() == TAG_BOOL && lfs_gp(edit, "replaceAll").as_bool()
+        var disp = lfs_gp(target.share(), "displayPath").as_str()
+        var edited_c = ""
+        try {
+            var edited = apply_literal_edit(orig_c.clone(), old_s, new_s, rep_all, disp.clone())
+            edited_c = lfs_gp(edited, "content").as_str()
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        st.set_str("before", JsVal.of_str(orig_c))
+        st.set_str("after", JsVal.of_str(edited_c.clone()))
+        var wopts = JsVal.of_object()
+        wopts.set_str("displayPath", JsVal.of_str(disp))
+        var existing = lfs_gp(st.share(), "existing")
+        var owner = lfs_gp(st.share(), "st")
+        var tkey = lfs_gp(target, "targetKey").as_str()
+        return promise_then(
+            write_file_atomic(tkey, restore_line_endings(edited_c, endings), lfs_gp(existing, "mode"), lfs_gp(st.share(), "signal"), lfs_gp(owner, "internals"), wopts),
+            lfs_mk_cb("et_probe_after", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "et_probe_after" {
+        var tkey = lfs_gp(lfs_gp(st.share(), "target"), "targetKey").as_str()
+        return promise_then(probe(tkey), lfs_mk_cb("et_done", st), JsVal.of_undefined())
+    }
+    if op == "et_done" {
+        var out = JsVal.of_object()
+        out.set_str("version", JsVal.of_str(lfs_version_after_write(lfs_arg(args, 0), lfs_gp(st.share(), "target"))))
+        out.set_str("before", lfs_gp(st.share(), "before"))
+        out.set_str("after", lfs_gp(st, "after"))
+        return out
+    }
+    if op == "patchText" {
+        var target = lfs_arg(args, 0)
+        var keys = JsVal.of_array()
+        keys.arr_push(lfs_gp(target.share(), "targetKey"))
+        var ost = JsVal.of_object()
+        ost.set_str("st", st.share())
+        ost.set_str("target", target)
+        ost.set_str("hunks", lfs_arg(args, 1))
+        ost.set_str("expected", lfs_arg(args, 2))
+        ost.set_str("signal", lfs_arg(args, 3))
+        return lfs_with_locks(st, keys, lfs_mk_cb("do_patch_text", ost))
+    }
+    if op == "do_patch_text" {
+        return promise_then(lfs_require_file(lfs_gp(st.share(), "target"), lfs_gp(st.share(), "expected"), "patch"), lfs_mk_cb("pt_guarded", st), JsVal.of_undefined())
+    }
+    if op == "pt_guarded" {
+        st.set_str("existing", lfs_arg(args, 0))
+        var target = lfs_gp(st.share(), "target")
+        var tkey = lfs_gp(target.share(), "targetKey").as_str()
+        var disp = lfs_gp(target, "displayPath").as_str()
+        return promise_then(read_for_edit(tkey, disp, lfs_gp(st.share(), "signal")), lfs_mk_cb("pt_read", st), JsVal.of_undefined())
+    }
+    if op == "pt_read" {
+        var orig = lfs_arg(args, 0)
+        var target = lfs_gp(st.share(), "target")
+        var orig_c = lfs_gp(orig.share(), "content").as_str()
+        var endings = lfs_gp(orig, "lineEndings").as_str()
+        var after_c = ""
+        try {
+            after_c = lfs_patch_content(target.share(), orig_c.clone(), lfs_gp(st.share(), "hunks"))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        st.set_str("before", JsVal.of_str(orig_c))
+        st.set_str("after", JsVal.of_str(after_c.clone()))
+        var wopts = JsVal.of_object()
+        wopts.set_str("displayPath", lfs_gp(target.share(), "displayPath"))
+        var existing = lfs_gp(st.share(), "existing")
+        var owner = lfs_gp(st.share(), "st")
+        var tkey = lfs_gp(target, "targetKey").as_str()
+        return promise_then(
+            write_file_atomic(tkey, restore_line_endings(after_c, endings), lfs_gp(existing, "mode"), lfs_gp(st.share(), "signal"), lfs_gp(owner, "internals"), wopts),
+            lfs_mk_cb("et_probe_after", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "deleteFile" {
+        var target = lfs_arg(args, 0)
+        var keys = JsVal.of_array()
+        keys.arr_push(lfs_gp(target.share(), "targetKey"))
+        var ost = JsVal.of_object()
+        ost.set_str("st", st.share())
+        ost.set_str("target", target)
+        ost.set_str("expected", lfs_arg(args, 1))
+        ost.set_str("signal", lfs_arg(args, 2))
+        return lfs_with_locks(st, keys, lfs_mk_cb("do_delete_file", ost))
+    }
+    if op == "do_delete_file" {
+        return promise_then(lfs_require_file(lfs_gp(st.share(), "target"), lfs_gp(st.share(), "expected"), "delete"), lfs_mk_cb("df_guarded", st), JsVal.of_undefined())
+    }
+    if op == "df_guarded" {
+        var owner = lfs_gp(st.share(), "st")
+        var max_diff = lfs_gp(lfs_gp(owner, "config"), "diffBasisMaxBytes").as_f64()
+        var tkey = lfs_gp(lfs_gp(st.share(), "target"), "targetKey").as_str()
+        return promise_then(read_text_for_diff(tkey, max_diff, lfs_gp(st.share(), "signal")), lfs_mk_cb("df_after_before", st), JsVal.of_undefined())
+    }
+    if op == "df_after_before" {
+        st.set_str("before", lfs_arg(args, 0))
+        var owner = lfs_gp(st.share(), "st")
+        var internals = lfs_gp(owner, "internals")
+        var hook = lfs_gp(internals.share(), "inspectBeforeMutation")
+        if hook.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(lfs_call_1(hook, internals, lfs_gp(st.share(), "target"))), lfs_mk_cb("df_commit", st), JsVal.of_undefined())
+        }
+        return lfs_dispatch("df_commit", st, this_arg, List<JsVal>.new())
+    }
+    if op == "df_commit" {
+        if lfs_is_aborted(lfs_gp(st.share(), "signal")) {
+            return promise_reject(fs_error_create("delete aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var target = lfs_gp(st.share(), "target")
+        var owner = lfs_gp(st.share(), "st")
+        return promise_then(
+            remove_file(lfs_gp(target.share(), "targetKey").as_str(), lfs_gp(target, "displayPath").as_str(), lfs_gp(owner, "internals")),
+            lfs_mk_cb("df_done", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "df_done" {
+        var out = JsVal.of_object()
+        out.set_str("before", lfs_gp(st, "before"))
+        return out
+    }
+    if op == "moveFile" {
+        var src = lfs_arg(args, 0)
+        var dst = lfs_arg(args, 1)
+        if lfs_gp(src.share(), "targetKey").as_str() == lfs_gp(dst.share(), "targetKey").as_str() {
+            var disp = lfs_gp(src, "displayPath").as_str()
+            return promise_reject(fs_error_create("cannot move \"" + disp + "\" to itself", "FS_SAME_TARGET", JsVal.of_undefined()))
+        }
+        var keys = JsVal.of_array()
+        keys.arr_push(lfs_gp(src.share(), "targetKey"))
+        keys.arr_push(lfs_gp(dst.share(), "targetKey"))
+        var ost = JsVal.of_object()
+        ost.set_str("st", st.share())
+        ost.set_str("source", src)
+        ost.set_str("destination", dst)
+        ost.set_str("options", lfs_arg(args, 2))
+        ost.set_str("signal", lfs_arg(args, 3))
+        return lfs_with_locks(st, keys, lfs_mk_cb("do_move_file", ost))
+    }
+    if op == "do_move_file" {
+        var src = lfs_gp(st.share(), "source")
+        var opts = lfs_gp(st.share(), "options")
+        return promise_then(lfs_require_file(src, lfs_gp(opts, "expectedSource"), "move"), lfs_mk_cb("mf_src_ok", st), JsVal.of_undefined())
+    }
+    if op == "mf_src_ok" {
+        st.set_str("sourceInfo", lfs_arg(args, 0))
+        var dst = lfs_gp(st.share(), "destination")
+        var opts = lfs_gp(st.share(), "options")
+        return promise_then(lfs_write_target(dst, lfs_gp(opts, "expectedDestination")), lfs_mk_cb("mf_dst_ok", st), JsVal.of_undefined())
+    }
+    if op == "mf_dst_ok" {
+        st.set_str("existing", lfs_arg(args, 0))
+        var src = lfs_gp(st.share(), "source")
+        return promise_then(read_for_edit(lfs_gp(src.share(), "targetKey").as_str(), lfs_gp(src, "displayPath").as_str(), lfs_gp(st.share(), "signal")), lfs_mk_cb("mf_read_ok", st), JsVal.of_undefined())
+    }
+    if op == "mf_read_ok" {
+        var orig = lfs_arg(args, 0)
+        var orig_c = lfs_gp(orig.share(), "content").as_str()
+        var endings = lfs_gp(orig, "lineEndings").as_str()
+        var opts = lfs_gp(st.share(), "options")
+        var hunks = lfs_gp(opts, "hunks")
+        var after_c = orig_c.clone()
+        if hunks.tag() != 0 && hunks.tag() != 1 {
+            try {
+                after_c = lfs_patch_content(lfs_gp(st.share(), "source"), orig_c.clone(), hunks)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+        }
+        var content = restore_line_endings(after_c.clone(), endings)
+        st.set_str("origContent", JsVal.of_str(orig_c))
+        st.set_str("after", JsVal.of_str(after_c))
+        st.set_str("content", JsVal.of_str(content.clone()))
+        var existing = lfs_gp(st.share(), "existing")
+        var owner = lfs_gp(st.share(), "st")
+        var max_diff = lfs_gp(lfs_gp(owner, "config"), "diffBasisMaxBytes").as_f64()
+        if !is_nullable(existing) && lfs_utf8_byte_len(content) < max_diff {
+            var dkey = lfs_gp(lfs_gp(st.share(), "destination"), "targetKey").as_str()
+            return promise_then(read_text_for_diff(dkey, max_diff, lfs_gp(st.share(), "signal")), lfs_mk_cb("mf_before_ok", st), JsVal.of_undefined())
+        }
+        st.set_str("before", JsVal.of_null())
+        return lfs_dispatch("mf_hook", st, this_arg, List<JsVal>.new())
+    }
+    if op == "mf_before_ok" {
+        st.set_str("before", lfs_arg(args, 0))
+        return lfs_dispatch("mf_hook", st, this_arg, List<JsVal>.new())
+    }
+    if op == "mf_hook" {
+        var owner = lfs_gp(st.share(), "st")
+        var internals = lfs_gp(owner, "internals")
+        var hook = lfs_gp(internals.share(), "inspectBeforeMutation")
+        if hook.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(lfs_call_1(hook, internals, lfs_gp(st.share(), "source"))), lfs_mk_cb("mf_write", st), JsVal.of_undefined())
+        }
+        return lfs_dispatch("mf_write", st, this_arg, List<JsVal>.new())
+    }
+    if op == "mf_write" {
+        if lfs_is_aborted(lfs_gp(st.share(), "signal")) {
+            return promise_reject(fs_error_create("move aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var dst = lfs_gp(st.share(), "destination")
+        var opts = lfs_gp(st.share(), "options")
+        var exp_d = lfs_gp(opts, "expectedDestination")
+        var cia = !is_nullable(exp_d.share()) && exp_d.tag() == TAG_OBJECT && lfs_gp(exp_d, "kind").as_str() == "createIfAbsent"
+        var wopts = JsVal.of_object()
+        wopts.set_str("displayPath", lfs_gp(dst.share(), "displayPath"))
+        wopts.set_str("createIfAbsent", JsVal.of_bool(cia))
+        wopts.set_str("existingDestination", JsVal.of_bool(!is_nullable(lfs_gp(st.share(), "existing"))))
+        var owner = lfs_gp(st.share(), "st")
+        return promise_then(
+            write_file_atomic(
+                lfs_gp(dst, "targetKey").as_str(),
+                lfs_gp(st.share(), "content").as_str(),
+                lfs_gp(lfs_gp(st.share(), "sourceInfo"), "mode"),
+                JsVal.of_undefined(),
+                lfs_gp(owner, "internals"),
+                wopts,
+            ),
+            lfs_mk_cb("mf_probe_dst", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "mf_probe_dst" {
+        var dkey = lfs_gp(lfs_gp(st.share(), "destination"), "targetKey").as_str()
+        return promise_then(probe(dkey), lfs_mk_cb("mf_remove_src", st), JsVal.of_undefined())
+    }
+    if op == "mf_remove_src" {
+        var dst_after = lfs_arg(args, 0)
+        var dst = lfs_gp(st.share(), "destination")
+        var existing = lfs_gp(st.share(), "existing")
+        var op_name = "create"
+        if !is_nullable(existing) { op_name = "update" }
+        var outcome = JsVal.of_object()
+        outcome.set_str("operation", JsVal.of_str(op_name))
+        outcome.set_str("version", JsVal.of_str(lfs_version_after_write(dst_after, dst)))
+        outcome.set_str("before", lfs_gp(st.share(), "before"))
+        outcome.set_str("after", lfs_gp(st.share(), "after"))
+        st.set_str("outcome", outcome)
+        var owner = lfs_gp(st.share(), "st")
+        var max_diff = lfs_gp(lfs_gp(owner.share(), "config"), "diffBasisMaxBytes").as_f64()
+        var orig_c = lfs_gp(st.share(), "origContent").as_str()
+        var src_before = JsVal.of_null()
+        if lfs_utf8_byte_len(orig_c) < max_diff {
+            src_before = JsVal.of_str(orig_c)
+        }
+        st.set_str("sourceBefore", src_before)
+        var src = lfs_gp(st.share(), "source")
+        return promise_then(
+            remove_file(lfs_gp(src.share(), "targetKey").as_str(), lfs_gp(src, "displayPath").as_str(), lfs_gp(owner, "internals")),
+            lfs_mk_cb("mf_done_ok", st.share()),
+            lfs_mk_cb("mf_rm_err", st),
+        )
+    }
+    if op == "mf_done_ok" {
+        var out = JsVal.of_object()
+        out.set_str("sourceBefore", lfs_gp(st.share(), "sourceBefore"))
+        out.set_str("destination", lfs_gp(st, "outcome"))
+        out.set_str("sourceDeleted", JsVal.of_bool(true))
+        return out
+    }
+    if op == "mf_rm_err" {
+        var err = lfs_arg(args, 0)
+        if !is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var sf = JsVal.of_object()
+        sf.set_str("code", lfs_gp(err.share(), "code"))
+        sf.set_str("message", lfs_gp(err, "message"))
+        var out = JsVal.of_object()
+        out.set_str("sourceBefore", lfs_gp(st.share(), "sourceBefore"))
+        out.set_str("destination", lfs_gp(st, "outcome"))
+        out.set_str("sourceDeleted", JsVal.of_bool(false))
+        out.set_str("sourceFailure", sf)
+        return out
+    }
+    if op == "watch" {
+        try {
+            var target = lfs_arg(args, 0)
+            var changed = lfs_arg(args, 1)
+            var sig = lfs_arg(args, 2)
+            lfs_throw_if_aborted(sig.share())
+            var p = fsio_resolve("/", lfs_gp(target.share(), "targetKey").as_str())
+            var wst = JsVal.of_object()
+            wst.set_str("path", JsVal.of_str(p))
+            wst.set_str("changed", changed)
+            wst.set_str("signal", sig.share())
+            return promise_then(probe(lfs_gp(target, "targetKey").as_str()), lfs_mk_cb("watch_statted", wst), JsVal.of_undefined())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "watch_statted" {
+        try {
+            var sig = lfs_gp(st.share(), "signal")
+            lfs_throw_if_aborted(sig.share())
+            var info = lfs_arg(args, 0)
+            var directory = !is_nullable(info.share()) && lfs_gp(info, "type").as_str() == "directory"
+            var p = lfs_gp(st.share(), "path").as_str()
+            var root = p.clone()
+            if !directory {
+                root = lfs_dirname_of(p.clone())
+            }
+            var factory = lfs_get_watcher_factory()
+            if factory.tag() != TAG_FUNC {
+                return promise_reject(fs_error_create("Filesystem watching is not configured in pure Auto runtime.", "FS_IO_ERROR", JsVal.of_undefined()))
+            }
+            var wopts = JsVal.of_object()
+            wopts.set_str("ignoreInitial", JsVal.of_bool(true))
+            wopts.set_str("depth", JsVal.of_int(0))
+            var watcher = lfs_call_2(factory, JsVal.of_undefined(), JsVal.of_str(root), wopts)
+            st.set_str("directory", JsVal.of_bool(directory))
+            st.set_str("watcher", watcher.share())
+            var on_fn = lfs_gp(watcher.share(), "on")
+            var _o1 = lfs_call_2(on_fn.share(), watcher.share(), JsVal.of_str("all"), lfs_mk_cb("watch_on_all", st.share()))
+            var _o2 = lfs_call_2(on_fn, watcher.share(), JsVal.of_str("error"), lfs_mk_cb("watch_on_err", st.share()))
+            var ready_fn = lfs_gp(watcher.share(), "waitReady")
+            if ready_fn.tag() == TAG_FUNC {
+                return promise_then(promise_resolve(lfs_call_1(ready_fn, watcher, sig)), lfs_mk_cb("watch_ready_ok", st.share()), lfs_mk_cb("watch_ready_err", st))
+            }
+            return lfs_mk_cb("watch_close", watcher)
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "watch_on_all" {
+        var directory = lfs_gp(st.share(), "directory").as_bool()
+        var p = lfs_gp(st.share(), "path").as_str()
+        var entry = lfs_arg(args, 1).as_str()
+        if directory || fsio_resolve("/", entry) == p {
+            var _c = lfs_call_0(lfs_gp(st, "changed"), JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "watch_on_err" {
+        var _c = lfs_call_1(lfs_gp(st, "changed"), JsVal.of_undefined(), lfs_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "watch_ready_ok" {
+        return lfs_mk_cb("watch_close", lfs_gp(st, "watcher"))
+    }
+    if op == "watch_ready_err" {
+        var err = lfs_arg(args, 0)
+        var watcher = lfs_gp(st, "watcher")
+        var close_fn = lfs_gp(watcher.share(), "close")
+        var est = JsVal.of_object()
+        est.set_str("err", err)
+        return promise_then(promise_resolve(lfs_call_0(close_fn, watcher)), lfs_mk_cb("reject_saved", est.share()), lfs_mk_cb("reject_saved", est))
+    }
+    if op == "watch_close" {
+        var close_fn = lfs_gp(st.share(), "close")
+        return promise_resolve(lfs_call_0(close_fn, st))
+    }
+    if op == "reject_saved" {
+        return promise_reject(lfs_gp(st, "err"))
+    }
+    return JsVal.of_undefined()
+}
+
+type LfsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return lfs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LfsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn lfs_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), LfsCb { op: op, st: st })
+}
+
+/// Plugin config schema (`LocalFileSystem.Config`).
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("cwd", schema_string().default_val(JsVal.of_str("/")).raw)
+    dict.set_str("diffBasisMaxBytes", schema_number().default_val(JsVal.of_int(DEFAULT_DIFF_BASIS_MAX_BYTES)).raw)
+    return schema_object(dict)
+}
+
+/// Shared prototype for `LocalFileSystem` (inherits `FileSystem.prototype`).
+pub fn js_local_file_system_proto() JsVal {
+    return lfs_gp(js_local_file_system_ctor(), "prototype")
+}
+
+/// JS constructor for `LocalFileSystem` (`export class LocalFileSystem extends FileSystem`).
+pub fn js_local_file_system_ctor() JsVal {
+    if _lfs_ctor_box.len() == 0 {
+        var parent_ctor = js_file_system_ctor()
+        var cb JsCallable = LfsCb { op: "svc_ctor", st: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("LocalFileSystem", parent_ctor, cb)
+        var _cf = define_data_descriptor(ctor.share(), JsKey.str("Config"), config_schema().raw, true, true, true)
+        _lfs_ctor_box.push(ctor.move)
+    }
+    return _lfs_ctor_box.get(0).share()
+}
+
+/// Construct a `LocalFileSystem` service bound to `ctx` (`new LocalFileSystem(ctx, config)`).
+pub fn create_local_file_system(ctx_js JsVal, config JsVal) JsVal {
+    var diff_max = lfs_gp(config.share(), "diffBasisMaxBytes")
+    if !lfs_is_safe_pos_int(diff_max.share()) || diff_max.as_f64() > MAX_DIFF_BASIS_BYTES {
+        throw_plain_error("Error", "fs-local: diffBasisMaxBytes must be a positive safe integer no greater than 536870888")
+        return JsVal.of_undefined()
+    }
+    var _c = js_local_file_system_ctor()
+    var root_id = 0
+    var refl = lfs_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl) {
+        var rv = lfs_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT { root_id = rv.as_int() }
+    }
+    var ctx = Context { js_val: ctx_js, root_id: root_id }
+    var inst = JsVal.of_object_with_proto(js_local_file_system_proto())
+    var self_obj = Service.construct(inst, ctx, JsVal.of_str("fs"))
+
+    var internals = JsVal.of_object()
+    var st = JsVal.of_object()
+    st.set_str("config", config.share())
+    st.set_str("internals", internals.share())
+    st.set_str("locks", JsVal.of_array())
+
+    self_obj.set_str("config", config)
+    self_obj.set_str("internals", internals)
+    self_obj.set_str("resolve", lfs_mk_cb("resolve", st.share()))
+    self_obj.set_str("processPath", lfs_mk_cb("processPath", st.share()))
+    self_obj.set_str("processPathFromHostPath", lfs_mk_cb("processPathFromHostPath", st.share()))
+    self_obj.set_str("fileUrl", lfs_mk_cb("fileUrl", st.share()))
+    self_obj.set_str("contains", lfs_mk_cb("contains", st.share()))
+    self_obj.set_str("stat", lfs_mk_cb("stat", st.share()))
+    self_obj.set_str("lstat", lfs_mk_cb("lstat", st.share()))
+    self_obj.set_str("readText", lfs_mk_cb("readText", st.share()))
+    self_obj.set_str("streamText", lfs_mk_cb("streamText", st.share()))
+    self_obj.set_str("readBytes", lfs_mk_cb("readBytes", st.share()))
+    self_obj.set_str("readByteRange", lfs_mk_cb("readByteRange", st.share()))
+    self_obj.set_str("listDir", lfs_mk_cb("listDir", st.share()))
+    self_obj.set_str("writeText", lfs_mk_cb("writeText", st.share()))
+    self_obj.set_str("editText", lfs_mk_cb("editText", st.share()))
+    self_obj.set_str("patchText", lfs_mk_cb("patchText", st.share()))
+    self_obj.set_str("deleteFile", lfs_mk_cb("deleteFile", st.share()))
+    self_obj.set_str("moveFile", lfs_mk_cb("moveFile", st.share()))
+    self_obj.set_str("watch", lfs_mk_cb("watch", st))
+    return self_obj
+}
