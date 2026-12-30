@@ -1,0 +1,376 @@
+// Differential spec for `@deepseek-ai/dsh-fs-local` Slice 1/2 (`win32` + `fsio`, PLAN-180).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs_local.fsio.apply_literal_edit
+use dsh_fs_local.fsio.create_memory_fs_host
+use dsh_fs_local.fsio.expand_home_prefix
+use dsh_fs_local.fsio.fsio_encode_utf8
+use dsh_fs_local.fsio.list_directory
+use dsh_fs_local.fsio.local_display_path
+use dsh_fs_local.fsio.normalize_line_endings
+use dsh_fs_local.fsio.probe
+use dsh_fs_local.fsio.probe_no_follow
+use dsh_fs_local.fsio.read_byte_window
+use dsh_fs_local.fsio.read_for_edit
+use dsh_fs_local.fsio.read_text_for_diff
+use dsh_fs_local.fsio.read_whole_bytes
+use dsh_fs_local.fsio.read_whole_text
+use dsh_fs_local.fsio.remove_file
+use dsh_fs_local.fsio.reset_fs_host
+use dsh_fs_local.fsio.resolve_local_target
+use dsh_fs_local.fsio.restore_line_endings
+use dsh_fs_local.fsio.set_fs_host
+use dsh_fs_local.fsio.stream_whole_text
+use dsh_fs_local.fsio.write_file_atomic
+use dsh_fs_local.win32.copy_file_dacl_win32
+use dsh_fs_local.win32.read_file_dacl_win32
+use dsh_fs_local.win32.replace_file_win32
+use dsh_timeout.index.create_abort_controller
+use cordis.index.proxy_apply
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn json_escape(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 34 { out = out + "\\\"" }
+        else if cp == 92 { out = out + "\\\\" }
+        else if cp == 10 { out = out + "\\n" }
+        else if cp == 13 { out = out + "\\r" }
+        else if cp == 9 { out = out + "\\t" }
+        else { out = out + char.from_codepoint(cp).to(Str) }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_str(s Str) Str {
+    return "\"" + json_escape(s) + "\""
+}
+
+fn json_bool(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn json_str_array(arr JsVal) Str {
+    var out = "["
+    var i = 0
+    while i < arr.arr_len() {
+        if i > 0 { out = out + "," }
+        out = out + json_str(arr.arr_get(i).as_str())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_int_array(arr JsVal) Str {
+    var out = "["
+    var i = 0
+    while i < arr.arr_len() {
+        if i > 0 { out = out + "," }
+        out = out + arr.arr_get(i).as_int().to(Str)
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn ends_with(s Str, suffix Str) bool {
+    if suffix.len() > s.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn err_code_of(err JsVal) Str {
+    var c = gp(err, "code")
+    if c.tag() == TAG_STR { return c.as_str() }
+    return "UNKNOWN"
+}
+
+fn await_settled(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    var out = JsVal.of_object()
+    out.set_str("state", JsVal.of_int(st))
+    if st == 1 {
+        out.set_str("value", promise_value(p))
+    } else if st == 2 {
+        out.set_str("reason", promise_reason(p))
+    }
+    return out
+}
+
+fn seed_dir(host JsVal, path Str) void {
+    var nodes = gp(host.share(), "nodes")
+    var e = JsVal.of_object()
+    e.set_str("kind", JsVal.of_str("directory"))
+    e.set_str("dev", JsVal.of_int(1))
+    e.set_str("ino", JsVal.of_int(10))
+    e.set_str("mode", JsVal.of_int(493))
+    e.set_str("mtimeNs", JsVal.of_float(3000.0d))
+    e.set_str("ctimeNs", JsVal.of_float(3000.0d))
+    nodes.set_str(path, e)
+}
+
+fn seed_file_bytes(host JsVal, path Str, ino int, bytes JsVal) void {
+    var nodes = gp(host, "nodes")
+    var e = JsVal.of_object()
+    e.set_str("kind", JsVal.of_str("file"))
+    e.set_str("dev", JsVal.of_int(1))
+    e.set_str("ino", JsVal.of_int(ino))
+    e.set_str("mode", JsVal.of_int(420))
+    e.set_str("bytes", bytes)
+    e.set_str("mtimeNs", JsVal.of_float(4000.0d))
+    e.set_str("ctimeNs", JsVal.of_float(4000.0d))
+    nodes.set_str(path, e)
+}
+
+fn make_target(disp Str, key Str) JsVal {
+    var t = JsVal.of_object()
+    t.set_str("displayPath", JsVal.of_str(disp))
+    t.set_str("targetKey", JsVal.of_str(key))
+    return t
+}
+
+fn case_1_win32_and_path_resolution() void {
+    var cid = "case_1_win32_and_path_resolution"
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", JsVal.of_str("/root"))
+    opts.set_str("homedir", JsVal.of_str("/home/alice"))
+    var host = create_memory_fs_host(opts)
+    seed_dir(host.share(), "/root")
+    seed_file_bytes(host.share(), "/root/hello.txt", 11, fsio_encode_utf8("hi"))
+    set_fs_host(host)
+
+    var res_ex = gp(await_settled(resolve_local_target("/root", "hello.txt")), "value")
+    var res_miss = gp(await_settled(resolve_local_target("/root", "sub/new.txt")), "value")
+    var empty_r = gp(await_settled(resolve_local_target("/root", "   ")), "reason")
+    var fad_r = gp(await_settled(resolve_local_target("/root", "hello.txt/child.txt")), "reason")
+    var p_info = gp(await_settled(probe(gp(res_ex.share(), "targetKey").as_str())), "value")
+    var p_miss = gp(await_settled(probe(gp(res_miss.share(), "targetKey").as_str())), "value")
+    var l_info = gp(await_settled(probe_no_follow(gp(res_ex.share(), "targetKey").as_str())), "value")
+
+    var line1 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":1"
+    line1 = line1 + ",\"win32Exported\":true"
+    line1 = line1 + ",\"homeLiteral\":" + json_str(expand_home_prefix("~user/docs"))
+    line1 = line1 + ",\"homeExpandedDiffers\":" + json_bool(expand_home_prefix("~/a") != "~/a")
+    line1 = line1 + ",\"displayAbsEquals\":" + json_bool(local_display_path("/root", "/root/hello.txt") == "/root/hello.txt")
+    line1 = line1 + ",\"existingStartsWithRoot\":" + json_bool(gp(res_ex, "displayPath").as_str() == "/root/hello.txt")
+    line1 = line1 + ",\"missingSuffixEndsOk\":" + json_bool(ends_with(gp(res_miss, "targetKey").as_str(), "sub/new.txt"))
+    line1 = line1 + ",\"emptyCode\":" + json_str(err_code_of(empty_r))
+    line1 = line1 + ",\"fileAsDirCode\":" + json_str(err_code_of(fad_r))
+    line1 = line1 + ",\"probeType\":" + json_str(gp(p_info.share(), "type").as_str())
+    line1 = line1 + ",\"probeSize\":" + gp(p_info, "size").as_int().to(Str)
+    line1 = line1 + ",\"probeMissingNull\":" + json_bool(is_nullable(p_miss))
+    line1 = line1 + ",\"lstatType\":" + json_str(gp(l_info, "type").as_str())
+    line1 = line1 + "}"
+    say(line1)
+
+    var line2 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":2"
+    line2 = line2 + ",\"normCrlf\":" + json_str(normalize_line_endings("a\r\nb\r\nc"))
+    line2 = line2 + ",\"normLoneCr\":" + json_str(normalize_line_endings("a\rb\r\nc"))
+    line2 = line2 + ",\"restoreLf\":" + json_str(restore_line_endings("a\nb", "LF"))
+    line2 = line2 + ",\"restoreCrlf\":" + json_str(restore_line_endings("a\r\nb\nc", "CRLF"))
+    line2 = line2 + "}"
+    say(line2)
+    reset_fs_host()
+    say("CASE_PASS|" + cid)
+}
+
+fn case_2_read_stream_and_list() void {
+    var cid = "case_2_read_stream_and_list"
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", JsVal.of_str("/root"))
+    var host = create_memory_fs_host(opts)
+    seed_dir(host.share(), "/root")
+    seed_dir(host.share(), "/root/dir")
+    seed_file_bytes(host.share(), "/root/dir/b.txt", 21, fsio_encode_utf8("bb"))
+    // "hello 世界" in UTF-8
+    var hello_u8 = fsio_encode_utf8("hello ")
+    hello_u8.arr_push(JsVal.of_int(0xE4))
+    hello_u8.arr_push(JsVal.of_int(0xB8))
+    hello_u8.arr_push(JsVal.of_int(0x96))
+    hello_u8.arr_push(JsVal.of_int(0xE7))
+    hello_u8.arr_push(JsVal.of_int(0x95))
+    hello_u8.arr_push(JsVal.of_int(0x8C))
+    seed_file_bytes(host.share(), "/root/dir/a.txt", 22, hello_u8)
+    var bin_u8 = JsVal.of_array()
+    bin_u8.arr_push(JsVal.of_int(0x41))
+    bin_u8.arr_push(JsVal.of_int(0x00))
+    bin_u8.arr_push(JsVal.of_int(0x42))
+    seed_file_bytes(host.share(), "/root/dir/bin.dat", 23, bin_u8)
+    var bad_u8 = JsVal.of_array()
+    bad_u8.arr_push(JsVal.of_int(0xFF))
+    bad_u8.arr_push(JsVal.of_int(0xFE))
+    seed_file_bytes(host.share(), "/root/dir/bad.txt", 24, bad_u8)
+    set_fs_host(host)
+
+    var dir_t = make_target("/root/dir", "/root/dir")
+    var listed = gp(await_settled(list_directory(dir_t.share(), JsVal.of_undefined())), "value")
+    var names = JsVal.of_array()
+    var types = JsVal.of_array()
+    var i = 0
+    while i < listed.arr_len() {
+        var e = listed.arr_get(i)
+        names.arr_push(gp(e.share(), "name"))
+        types.arr_push(gp(e, "type"))
+        i = i + 1
+    }
+    var ac = create_abort_controller()
+    var _ab = call_0(gp(ac.share(), "abort"), ac.share())
+    var list_abort_r = gp(await_settled(list_directory(dir_t, gp(ac, "signal"))), "reason")
+    var a_t = make_target("/root/dir/a.txt", "/root/dir/a.txt")
+    var bin_t = make_target("/root/dir/bin.dat", "/root/dir/bin.dat")
+    var bad_t = make_target("/root/dir/bad.txt", "/root/dir/bad.txt")
+    var list_file_r = gp(await_settled(list_directory(a_t.share(), JsVal.of_undefined())), "reason")
+
+    var line1 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":1"
+    line1 = line1 + ",\"listedNames\":" + json_str_array(names)
+    line1 = line1 + ",\"listedTypes\":" + json_str_array(types)
+    line1 = line1 + ",\"listAbortCode\":" + json_str(err_code_of(list_abort_r))
+    line1 = line1 + ",\"listFileCode\":" + json_str(err_code_of(list_file_r))
+    line1 = line1 + "}"
+    say(line1)
+
+    var whole = gp(await_settled(read_whole_text(a_t.share(), JsVal.of_undefined())), "value").as_str()
+    var bin_r = gp(await_settled(read_whole_text(bin_t.share(), JsVal.of_undefined())), "reason")
+    var bad_r = gp(await_settled(read_whole_text(bad_t, JsVal.of_undefined())), "reason")
+    var raw_b = gp(await_settled(read_whole_bytes(a_t.share(), JsVal.of_undefined(), 32.0d, JsVal.of_object())), "value")
+    var big_r = gp(await_settled(read_whole_bytes(a_t.share(), JsVal.of_undefined(), 4.0d, JsVal.of_object())), "reason")
+    var rng5 = JsVal.of_object()
+    rng5.set_str("offset", JsVal.of_int(0))
+    rng5.set_str("length", JsVal.of_int(5))
+    var win_b = gp(await_settled(read_byte_window(a_t.share(), rng5, JsVal.of_undefined())), "value")
+    var rng0 = JsVal.of_object()
+    rng0.set_str("offset", JsVal.of_int(0))
+    rng0.set_str("length", JsVal.of_int(0))
+    var empty_w = gp(await_settled(read_byte_window(a_t.share(), rng0, JsVal.of_undefined())), "value")
+
+    var it = gp(await_settled(stream_whole_text(a_t.share(), JsVal.of_undefined())), "value")
+    var streamed = ""
+    var done = false
+    while !done {
+        var step = gp(await_settled(call_0(gp(it.share(), "next"), it.share())), "value")
+        if gp(step.share(), "done").as_bool() {
+            done = true
+        } else {
+            streamed = streamed + gp(step, "value").as_str()
+        }
+    }
+
+    var diff_ok = gp(await_settled(read_text_for_diff("/root/dir/a.txt", 64.0d, JsVal.of_undefined())), "value").as_str()
+    var diff_big = gp(await_settled(read_text_for_diff("/root/dir/a.txt", 4.0d, JsVal.of_undefined())), "value")
+    var diff_bin = gp(await_settled(read_text_for_diff("/root/dir/bin.dat", 64.0d, JsVal.of_undefined())), "value")
+
+    var line2 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":2"
+    line2 = line2 + ",\"wholeText\":" + json_str(whole)
+    line2 = line2 + ",\"binTextCode\":" + json_str(err_code_of(bin_r))
+    line2 = line2 + ",\"badUtf8Code\":" + json_str(err_code_of(bad_r))
+    line2 = line2 + ",\"rawByteLen\":" + raw_b.arr_len().to(Str)
+    line2 = line2 + ",\"tooLargeCode\":" + json_str(err_code_of(big_r))
+    line2 = line2 + ",\"winBytes\":" + json_int_array(win_b)
+    line2 = line2 + ",\"emptyWinLen\":" + empty_w.arr_len().to(Str)
+    line2 = line2 + ",\"streamed\":" + json_str(streamed)
+    line2 = line2 + ",\"diffOk\":" + json_str(diff_ok)
+    line2 = line2 + ",\"diffBigIsNull\":" + json_bool(is_nullable(diff_big))
+    line2 = line2 + ",\"diffBinIsNull\":" + json_bool(is_nullable(diff_bin))
+    line2 = line2 + "}"
+    say(line2)
+    reset_fs_host()
+    say("CASE_PASS|" + cid)
+}
+
+fn try_edit_code(content Str, old_s Str, new_s Str, rep_all bool, disp Str) Str {
+    try {
+        var _r = apply_literal_edit(content, old_s, new_s, rep_all, disp)
+        return "NO_ERROR"
+    } catch m {
+        return err_code_of(take_thrown_val(m))
+    }
+}
+
+fn case_3_atomic_write_edit_and_remove() void {
+    var cid = "case_3_atomic_write_edit_and_remove"
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", JsVal.of_str("/root"))
+    var host = create_memory_fs_host(opts)
+    seed_dir(host.share(), "/root")
+    set_fs_host(host)
+
+    var f = "/root/sub/note.txt"
+    var wopts = JsVal.of_object()
+    wopts.set_str("displayPath", JsVal.of_str(f.clone()))
+    var _w1 = await_settled(write_file_atomic(f.clone(), "alpha\r\nbeta\r\nalpha", JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_object(), wopts))
+
+    var cia_opts = JsVal.of_object()
+    cia_opts.set_str("displayPath", JsVal.of_str(f.clone()))
+    cia_opts.set_str("createIfAbsent", JsVal.of_bool(true))
+    var cia_r = gp(await_settled(write_file_atomic(f.clone(), "overwrite", JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_object(), cia_opts)), "reason")
+
+    var for_edit = gp(await_settled(read_for_edit(f.clone(), f.clone(), JsVal.of_undefined())), "value")
+    var endings = gp(for_edit.share(), "lineEndings").as_str()
+    var norm_c = gp(for_edit, "content").as_str()
+    var edited = apply_literal_edit(norm_c.clone(), "alpha", "ALPHA", true, f.clone())
+
+    var line1 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":1"
+    line1 = line1 + ",\"ciaCode\":" + json_str(err_code_of(cia_r))
+    line1 = line1 + ",\"detectedEndings\":" + json_str(endings.clone())
+    line1 = line1 + ",\"normalizedContent\":" + json_str(norm_c)
+    line1 = line1 + ",\"editedContent\":" + json_str(gp(edited.share(), "content").as_str())
+    line1 = line1 + ",\"editedCount\":" + gp(edited.share(), "replacements").as_int().to(Str)
+    line1 = line1 + ",\"editMissingCode\":" + json_str(try_edit_code("abc", "zzz", "x", false, f.clone()))
+    line1 = line1 + ",\"editEmptyCode\":" + json_str(try_edit_code("abc", "", "x", false, f.clone()))
+    line1 = line1 + ",\"editAmbigCode\":" + json_str(try_edit_code("a a", "a", "b", false, f.clone()))
+    line1 = line1 + "}"
+    say(line1)
+
+    var written_back = restore_line_endings(gp(edited, "content").as_str(), endings)
+    var wopts2 = JsVal.of_object()
+    wopts2.set_str("displayPath", JsVal.of_str(f.clone()))
+    var _w2 = await_settled(write_file_atomic(f.clone(), written_back, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_object(), wopts2))
+    var round_trip = gp(await_settled(read_whole_text(make_target(f.clone(), f.clone()), JsVal.of_undefined())), "value").as_str()
+    var _rm1 = await_settled(remove_file(f.clone(), f.clone(), JsVal.of_object()))
+    var after_rm = gp(await_settled(probe(f.clone())), "value")
+    var rm_miss = gp(await_settled(remove_file(f.clone(), f.clone(), JsVal.of_object())), "reason")
+
+    var line2 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":2"
+    line2 = line2 + ",\"roundTripped\":" + json_str(round_trip)
+    line2 = line2 + ",\"afterRemoveNull\":" + json_bool(is_nullable(after_rm))
+    line2 = line2 + ",\"rmMissingCode\":" + json_str(err_code_of(rm_miss))
+    line2 = line2 + "}"
+    say(line2)
+    reset_fs_host()
+    say("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case_1_win32_and_path_resolution()
+    case_2_read_stream_and_list()
+    case_3_atomic_write_edit_and_remove()
+    say("ALL_SPEC_PASS|3")
+}

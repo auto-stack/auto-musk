@@ -1,0 +1,2626 @@
+// Pure Auto `@deepseek-ai/dsh-fs-local/fsio` mirrored from
+// `packages/fs/fs-local/src/fsio.ts`
+// (blob c6959128a48fd83b5fe87a1817482d08f895aff0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs`, `node:os`, `node:crypto` calls are abstracted via pure-Auto seam
+// `set_fs_host` / `reset_fs_host` (with deterministic `create_memory_fs_host` for specs),
+// disclosed in `fsio.toml` `[gaps]`.
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.index.fs_error_create
+use dsh_fs.index.fs_error_from_errno
+use dsh_fs.index.fs_target_key
+use dsh_fs.index.fs_version
+use dsh_fs.index.is_fs_error
+use win32.copy_file_dacl_win32
+use win32.replace_file_win32
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+const BINARY_SAMPLE_BYTES int = 8192
+const DIFF_BASIS_READ_CHUNK_BYTES int = 65536
+
+/// Test hook container mirroring `FsIoInternals`.
+pub type FsIoInternals {
+    pub raw JsVal
+}
+
+/// Resolved local path (`displayPath` + realpath `targetKey`).
+pub type LocalTarget {
+    pub display_path Str
+    pub target_key Str
+}
+
+/// Probed metadata (`version`, `mode`, `type`, `size`).
+pub type PathInfo {
+    pub version Str
+    pub mode int
+    pub kind Str
+    pub size f64
+}
+
+/// No-follow metadata (`version`, `mode`, `type`, `size`).
+pub type PathLinkInfo {
+    pub version Str
+    pub mode int
+    pub kind Str
+    pub size f64
+}
+
+/// Listed directory entry.
+pub type LocalDirEntry {
+    pub name Str
+    pub kind Str
+    pub target LocalTarget
+}
+
+/// Line ending style marker (`'LF' | 'CRLF'`).
+pub type LineEndings {
+    pub value Str
+}
+
+var _fsio_host_box List<JsVal> = List<JsVal>.new()
+
+/// Install the pure-Auto host filesystem seam used by `fsio`, `LocalFileSystem`, and `SandboxedFileSystem`.
+pub fn set_fs_host(host JsVal) void {
+    _fsio_host_box = List<JsVal>.new()
+    _fsio_host_box.push(host)
+}
+
+/// Clear the installed host filesystem seam.
+pub fn reset_fs_host() void {
+    _fsio_host_box = List<JsVal>.new()
+}
+
+/// Retrieve the currently installed host filesystem seam (`undefined` if unset).
+pub fn get_fs_host() JsVal {
+    if _fsio_host_box.len() > 0 {
+        return _fsio_host_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn fsio_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fsio_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn fsio_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn fsio_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fsio_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fsio_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fsio_call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fsio_host_platform() Str {
+    var h = get_fs_host()
+    var v = fsio_gp(h, "platform")
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return "linux"
+}
+
+fn fsio_host_homedir() Str {
+    var h = get_fs_host()
+    var v = fsio_gp(h.share(), "homedir")
+    if v.tag() == TAG_FUNC {
+        return fsio_call_0(v, h).as_str()
+    }
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return "/home/user"
+}
+
+fn fsio_host_cwd() Str {
+    var h = get_fs_host()
+    var v = fsio_gp(h.share(), "cwd")
+    if v.tag() == TAG_FUNC {
+        return fsio_call_0(v, h).as_str()
+    }
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return "/"
+}
+
+fn fsio_host_pid() int {
+    var h = get_fs_host()
+    var v = fsio_gp(h, "pid")
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return 1000
+}
+
+fn fsio_host_uuid() Str {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "randomUUID")
+    if f.tag() == TAG_FUNC {
+        return fsio_call_0(f, h).as_str()
+    }
+    return "00000000-0000-4000-8000-000000000001"
+}
+
+pub fn fsio_sep() Str {
+    if fsio_host_platform() == "win32" {
+        return "\\"
+    }
+    return "/"
+}
+
+fn fsio_is_ws_cp(cp int) bool {
+    return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 160 || cp == 0xFEFF
+}
+
+fn fsio_trim(s Str) Str {
+    var a = 0
+    var b = s.len()
+    while a < b && fsio_is_ws_cp(s.char_at(a).to_codepoint()) { a = a + 1 }
+    while b > a && fsio_is_ws_cp(s.char_at(b - 1).to_codepoint()) { b = b - 1 }
+    return s.slice(a, b).to(Str)
+}
+
+fn fsio_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn fsio_ends_with(s Str, suffix Str) bool {
+    if suffix.len() > s.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn fsio_index_of(hay Str, needle Str, start int) int {
+    if needle.len() == 0 { return start }
+    var i = start
+    while i + needle.len() <= hay.len() {
+        if hay.slice(i, i + needle.len()).to(Str) == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn fsio_replace_all(s Str, needle Str, repl Str) Str {
+    if needle.len() == 0 { return s }
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        if i + needle.len() <= s.len() && s.slice(i, i + needle.len()).to(Str) == needle {
+            out = out + repl
+            i = i + needle.len()
+        } else {
+            out = out + char.from_codepoint(s.char_at(i).to_codepoint()).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn fsio_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn fsio_is_win_drive_abs(p Str) bool {
+    return p.len() >= 3 && fsio_is_ascii_alpha(p.char_at(0).to_codepoint()) && p.char_at(1).to_codepoint() == 58 && (p.char_at(2).to_codepoint() == 92 || p.char_at(2).to_codepoint() == 47)
+}
+
+fn fsio_is_sep_cp(cp int, win bool) bool {
+    if cp == 47 { return true }
+    return win && cp == 92
+}
+
+/// Platform-aware `isAbsolute`.
+pub fn fsio_is_absolute(p Str) bool {
+    if p.len() == 0 { return false }
+    if fsio_host_platform() == "win32" {
+        return fsio_is_win_drive_abs(p.clone()) || fsio_starts_with(p.clone(), "\\\\") || fsio_starts_with(p.clone(), "//") || fsio_is_sep_cp(p.char_at(0).to_codepoint(), true)
+    }
+    return p.char_at(0).to_codepoint() == 47
+}
+
+fn fsio_normalize_posix_segs(raw Str) Str {
+    var segs = List<Str>.new()
+    var i = 0
+    while i < raw.len() {
+        while i < raw.len() && raw.char_at(i).to_codepoint() == 47 { i = i + 1 }
+        var start = i
+        while i < raw.len() && raw.char_at(i).to_codepoint() != 47 { i = i + 1 }
+        if i > start {
+            var seg = raw.slice(start, i).to(Str)
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs.len() > 0 {
+                    var next = List<Str>.new()
+                    var k = 0
+                    while k < segs.len() - 1 {
+                        next.push(segs.get(k).clone())
+                        k = k + 1
+                    }
+                    segs = next
+                }
+            } else {
+                segs.push(seg.move)
+            }
+        }
+    }
+    if segs.len() == 0 {
+        return "/"
+    }
+    var out = ""
+    var j = 0
+    while j < segs.len() {
+        out = out + "/" + segs.get(j).clone()
+        j = j + 1
+    }
+    return out
+}
+
+fn fsio_normalize_win_path(raw Str) Str {
+    var p = fsio_replace_all(raw, "/", "\\")
+    var root = ""
+    var rest = p.clone()
+    if p.len() >= 2 && fsio_is_ascii_alpha(p.char_at(0).to_codepoint()) && p.char_at(1).to_codepoint() == 58 {
+        root = p.slice(0, 2).to(Str) + "\\"
+        if p.len() > 2 && p.char_at(2).to_codepoint() == 92 {
+            rest = p.slice(3, p.len()).to(Str)
+        } else {
+            rest = p.slice(2, p.len()).to(Str)
+        }
+    } else if fsio_starts_with(p.clone(), "\\") {
+        root = "\\"
+        rest = p.slice(1, p.len()).to(Str)
+    }
+    var segs = List<Str>.new()
+    var i = 0
+    while i < rest.len() {
+        while i < rest.len() && rest.char_at(i).to_codepoint() == 92 { i = i + 1 }
+        var start = i
+        while i < rest.len() && rest.char_at(i).to_codepoint() != 92 { i = i + 1 }
+        if i > start {
+            var seg = rest.slice(start, i).to(Str)
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs.len() > 0 {
+                    var next = List<Str>.new()
+                    var k = 0
+                    while k < segs.len() - 1 {
+                        next.push(segs.get(k).clone())
+                        k = k + 1
+                    }
+                    segs = next
+                }
+            } else {
+                segs.push(seg.move)
+            }
+        }
+    }
+    if segs.len() == 0 {
+        return root
+    }
+    var out = root
+    var j = 0
+    while j < segs.len() {
+        if j > 0 { out = out + "\\" }
+        out = out + segs.get(j).clone()
+        j = j + 1
+    }
+    return out
+}
+
+/// Platform-aware `resolve(base, target)`.
+pub fn fsio_resolve(base Str, target Str) Str {
+    var win = fsio_host_platform() == "win32"
+    var sep_s = "/"
+    if win { sep_s = "\\" }
+    var combined = target.clone()
+    if !fsio_is_absolute(target.clone()) {
+        var b = base.clone()
+        if !fsio_is_absolute(b.clone()) {
+            b = fsio_host_cwd() + sep_s + b
+        }
+        combined = b + sep_s + target
+    }
+    if win {
+        return fsio_normalize_win_path(combined)
+    }
+    return fsio_normalize_posix_segs(combined)
+}
+
+/// Platform-aware `dirname`.
+pub fn fsio_dirname(p Str) Str {
+    var win = fsio_host_platform() == "win32"
+    if p.len() == 0 { return "." }
+    var end = p.len()
+    if win && p.len() >= 3 && fsio_is_win_drive_abs(p.clone()) {
+        while end > 3 && fsio_is_sep_cp(p.char_at(end - 1).to_codepoint(), true) { end = end - 1 }
+        if end == 3 { return p.slice(0, 3).to(Str) }
+        var i = end - 1
+        while i >= 3 && !fsio_is_sep_cp(p.char_at(i).to_codepoint(), true) { i = i - 1 }
+        if i < 3 { return p.slice(0, 3).to(Str) }
+        while i > 3 && fsio_is_sep_cp(p.char_at(i).to_codepoint(), true) { i = i - 1 }
+        return p.slice(0, i + 1).to(Str)
+    }
+    while end > 1 && fsio_is_sep_cp(p.char_at(end - 1).to_codepoint(), win) { end = end - 1 }
+    var idx = end - 1
+    while idx >= 0 && !fsio_is_sep_cp(p.char_at(idx).to_codepoint(), win) { idx = idx - 1 }
+    if idx < 0 { return "." }
+    if idx == 0 { return p.slice(0, 1).to(Str) }
+    while idx > 0 && fsio_is_sep_cp(p.char_at(idx).to_codepoint(), win) { idx = idx - 1 }
+    return p.slice(0, idx + 1).to(Str)
+}
+
+/// Platform-aware `basename`.
+pub fn fsio_basename(p Str) Str {
+    var win = fsio_host_platform() == "win32"
+    if p.len() == 0 { return "" }
+    var end = p.len()
+    while end > 0 && fsio_is_sep_cp(p.char_at(end - 1).to_codepoint(), win) { end = end - 1 }
+    if end == 0 { return "" }
+    var i = end - 1
+    while i >= 0 && !fsio_is_sep_cp(p.char_at(i).to_codepoint(), win) { i = i - 1 }
+    return p.slice(i + 1, end).to(Str)
+}
+
+/// Platform-aware `join(a, b)`.
+pub fn fsio_join(a Str, b Str) Str {
+    var sep_s = fsio_sep()
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    if fsio_ends_with(a.clone(), sep_s.clone()) || fsio_ends_with(a.clone(), "/") {
+        return a + b
+    }
+    return a + sep_s + b
+}
+
+fn fsio_join_many(base Str, parts JsVal) Str {
+    var out = base
+    var i = 0
+    while i < parts.arr_len() {
+        out = fsio_join(out, parts.arr_get(i).as_str())
+        i = i + 1
+    }
+    return out
+}
+
+fn fsio_has_dotdot_segment(raw Str) bool {
+    var win = fsio_host_platform() == "win32"
+    var i = 0
+    while i < raw.len() {
+        while i < raw.len() && fsio_is_sep_cp(raw.char_at(i).to_codepoint(), win) { i = i + 1 }
+        var start = i
+        while i < raw.len() && !fsio_is_sep_cp(raw.char_at(i).to_codepoint(), win) { i = i + 1 }
+        if i > start && raw.slice(start, i).to(Str) == ".." {
+            return true
+        }
+    }
+    return false
+}
+
+fn fsio_is_errno(err JsVal, code Str) bool {
+    if is_nullable(err.share()) || err.tag() != TAG_OBJECT {
+        return false
+    }
+    var c = fsio_gp(err, "code")
+    return c.tag() == TAG_STR && c.as_str() == code
+}
+
+fn fsio_is_enoent(err JsVal) bool {
+    return fsio_is_errno(err, "ENOENT")
+}
+
+fn fsio_is_eexist(err JsVal) bool {
+    return fsio_is_errno(err, "EEXIST")
+}
+
+fn fsio_is_enotdir(err JsVal) bool {
+    return fsio_is_errno(err, "ENOTDIR")
+}
+
+fn fsio_is_permission_err(err JsVal) bool {
+    return fsio_is_errno(err.share(), "EACCES") || fsio_is_errno(err, "EPERM")
+}
+
+fn fsio_is_abort_err(err JsVal) bool {
+    if is_nullable(err.share()) || err.tag() != TAG_OBJECT {
+        return false
+    }
+    var n = fsio_gp(err, "name")
+    return n.tag() == TAG_STR && n.as_str() == "AbortError"
+}
+
+fn fsio_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = fsio_gp(err.share(), "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+        var n = fsio_gp(err, "name")
+        if n.tag() == TAG_STR { return n.as_str() }
+    }
+    return "Error"
+}
+
+fn fsio_is_aborted(sig JsVal) bool {
+    if is_nullable(sig.share()) || sig.tag() != TAG_OBJECT {
+        return false
+    }
+    var ab = fsio_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn fsio_throw_if_aborted(sig JsVal, verb Str) void {
+    if fsio_is_aborted(sig) {
+        throw_js_val(fs_error_create(verb + " aborted", "FS_ABORTED", JsVal.of_undefined()))
+    }
+}
+
+fn fsio_make_errno_err(code Str, msg Str) JsVal {
+    var err = new_error_with_stack(msg, "Error: " + msg + "\n    at fsio (<native>:1:1)")
+    err.set_str("code", JsVal.of_str(code))
+    return err
+}
+
+fn fsio_num_to_str(v JsVal) Str {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(Str)
+    }
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        var iv = f.to(i64)
+        if iv.to(f64) == f {
+            return iv.to(Str)
+        }
+        return f.to(Str)
+    }
+    return "0"
+}
+
+fn fsio_version_of(info JsVal) Str {
+    var dev = fsio_num_to_str(fsio_gp(info.share(), "dev"))
+    var ino = fsio_num_to_str(fsio_gp(info.share(), "ino"))
+    var size = fsio_num_to_str(fsio_gp(info.share(), "size"))
+    var mtime = fsio_num_to_str(fsio_gp(info.share(), "mtimeNs"))
+    var ctime = fsio_num_to_str(fsio_gp(info, "ctimeNs"))
+    return fs_version(dev + ":" + ino + ":" + size + ":" + mtime + ":" + ctime)
+}
+
+fn fsio_info_flag(info JsVal, fn_name Str, prop_name Str) bool {
+    var f = fsio_gp(info.share(), fn_name)
+    if f.tag() == TAG_FUNC {
+        return fsio_call_0(f, info).as_bool()
+    }
+    var p = fsio_gp(info, prop_name)
+    return p.tag() == TAG_BOOL && p.as_bool()
+}
+
+fn fsio_path_type(info JsVal) Str {
+    if fsio_info_flag(info.share(), "isFile", "isFile") { return "file" }
+    if fsio_info_flag(info, "isDirectory", "isDirectory") { return "directory" }
+    return "other"
+}
+
+fn fsio_path_link_type(info JsVal) Str {
+    if fsio_info_flag(info.share(), "isSymbolicLink", "isSymbolicLink") { return "symlink" }
+    return fsio_path_type(info)
+}
+
+fn fsio_mode_low9(info JsVal) int {
+    var m = fsio_gp(info, "mode")
+    if m.tag() == TAG_INT {
+        var mv = m.as_int()
+        if mv < 0 { return 0 }
+        return mv % 512
+    }
+    if m.is_finite_number() {
+        var mv = m.as_f64().to(i64)
+        if mv < 0 { return 0 }
+        return (mv % 512).to(int)
+    }
+    return 0
+}
+
+fn fsio_to_path_info(info JsVal, follow_links bool) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("version", JsVal.of_str(fsio_version_of(info.share())))
+    out.set_str("mode", JsVal.of_int(fsio_mode_low9(info.share())))
+    var kind = fsio_path_type(info.share())
+    if !follow_links {
+        kind = fsio_path_link_type(info.share())
+    }
+    out.set_str("type", JsVal.of_str(kind))
+    var sz = fsio_gp(info, "size")
+    if sz.tag() == TAG_INT {
+        out.set_str("size", JsVal.of_int(sz.as_int()))
+    } else if sz.is_finite_number() {
+        out.set_str("size", JsVal.of_float(sz.as_f64()))
+    } else {
+        out.set_str("size", JsVal.of_int(0))
+    }
+    return out
+}
+
+// --- UTF-8 encode / decode helpers (pure Auto, integer arithmetic) ---
+
+fn fsio_bytes_has_zero(bytes JsVal, limit int) bool {
+    var n = bytes.arr_len()
+    if limit < n { n = limit }
+    var i = 0
+    while i < n {
+        if bytes.arr_get(i).as_int() == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn fsio_throw_not_text(verb Str, display_path Str) Str {
+    throw_js_val(fs_error_create("cannot " + verb + " \"" + display_path + "\": invalid UTF-8 text", "FS_NOT_TEXT", JsVal.of_undefined()))
+    return ""
+}
+
+fn fsio_decode_utf8_fatal(bytes JsVal, verb Str, display_path Str, stream bool, carry JsVal) Str {
+    var work = JsVal.of_array()
+    var c_idx = 0
+    while c_idx < carry.arr_len() {
+        work.arr_push(carry.arr_get(c_idx))
+        c_idx = c_idx + 1
+    }
+    var b_idx = 0
+    while b_idx < bytes.arr_len() {
+        work.arr_push(bytes.arr_get(b_idx))
+        b_idx = b_idx + 1
+    }
+    var next_carry = JsVal.of_array()
+    var n = work.arr_len()
+    var i = 0
+    var out = ""
+    while i < n {
+        var b0 = work.arr_get(i).as_int()
+        if b0 < 0x80 {
+            out = out + char.from_codepoint(b0).to(Str)
+            i = i + 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n {
+                if stream {
+                    next_carry.arr_push(JsVal.of_int(b0))
+                    break
+                }
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var b1 = work.arr_get(i + 1).as_int()
+            if b1 < 0x80 || b1 > 0xBF {
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var cp = ((b0 % 32) * 64) + (b1 % 64)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            var low = 0x80
+            var high = 0xBF
+            if b0 == 0xE0 { low = 0xA0 }
+            if b0 == 0xED { high = 0x9F }
+            if i + 1 >= n {
+                if stream {
+                    next_carry.arr_push(JsVal.of_int(b0))
+                    break
+                }
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var b1 = work.arr_get(i + 1).as_int()
+            if b1 < low || b1 > high {
+                return fsio_throw_not_text(verb, display_path)
+            }
+            if i + 2 >= n {
+                if stream {
+                    next_carry.arr_push(JsVal.of_int(b0))
+                    next_carry.arr_push(JsVal.of_int(b1))
+                    break
+                }
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var b2 = work.arr_get(i + 2).as_int()
+            if b2 < 0x80 || b2 > 0xBF {
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var cp = ((b0 % 16) * 4096) + ((b1 % 64) * 64) + (b2 % 64)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            var low = 0x80
+            var high = 0xBF
+            if b0 == 0xF0 { low = 0x90 }
+            if b0 == 0xF4 { high = 0x8F }
+            if i + 1 >= n {
+                if stream {
+                    next_carry.arr_push(JsVal.of_int(b0))
+                    break
+                }
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var b1 = work.arr_get(i + 1).as_int()
+            if b1 < low || b1 > high {
+                return fsio_throw_not_text(verb, display_path)
+            }
+            if i + 2 >= n {
+                if stream {
+                    next_carry.arr_push(JsVal.of_int(b0))
+                    next_carry.arr_push(JsVal.of_int(b1))
+                    break
+                }
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var b2 = work.arr_get(i + 2).as_int()
+            if b2 < 0x80 || b2 > 0xBF {
+                return fsio_throw_not_text(verb, display_path)
+            }
+            if i + 3 >= n {
+                if stream {
+                    next_carry.arr_push(JsVal.of_int(b0))
+                    next_carry.arr_push(JsVal.of_int(b1))
+                    next_carry.arr_push(JsVal.of_int(b2))
+                    break
+                }
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var b3 = work.arr_get(i + 3).as_int()
+            if b3 < 0x80 || b3 > 0xBF {
+                return fsio_throw_not_text(verb, display_path)
+            }
+            var cp = ((b0 % 8) * 262144) + ((b1 % 64) * 4096) + ((b2 % 64) * 64) + (b3 % 64)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 4
+        } else {
+            return fsio_throw_not_text(verb, display_path)
+        }
+    }
+    // Replace carry contents in-place
+    while carry.arr_len() > 0 {
+        carry.arr_splice_remove_one(0)
+    }
+    var k = 0
+    while k < next_carry.arr_len() {
+        carry.arr_push(next_carry.arr_get(k))
+        k = k + 1
+    }
+    return out
+}
+
+pub fn fsio_encode_utf8(s Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 0x80 {
+            out.arr_push(JsVal.of_int(cp))
+        } else if cp < 0x800 {
+            out.arr_push(JsVal.of_int(0xC0 + (cp / 64)))
+            out.arr_push(JsVal.of_int(0x80 + (cp % 64)))
+        } else if cp < 0x10000 {
+            out.arr_push(JsVal.of_int(0xE0 + (cp / 4096)))
+            out.arr_push(JsVal.of_int(0x80 + ((cp / 64) % 64)))
+            out.arr_push(JsVal.of_int(0x80 + (cp % 64)))
+        } else {
+            out.arr_push(JsVal.of_int(0xF0 + (cp / 262144)))
+            out.arr_push(JsVal.of_int(0x80 + ((cp / 4096) % 64)))
+            out.arr_push(JsVal.of_int(0x80 + ((cp / 64) % 64)))
+            out.arr_push(JsVal.of_int(0x80 + (cp % 64)))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// --- Pure exported helpers ---
+
+/// Replace a leading `~` with the host user's home directory.
+pub fn expand_home_prefix(path Str) Str {
+    if path == "~" || fsio_starts_with(path.clone(), "~/") || (fsio_host_platform() == "win32" && fsio_starts_with(path.clone(), "~\\")) {
+        return fsio_host_homedir() + path.slice(1, path.len()).to(Str)
+    }
+    return path
+}
+
+/// Anchor a path using native drive semantics and POSIX physical parent traversal.
+pub fn local_display_path(cwd Str, path Str) Str {
+    var win = fsio_host_platform() == "win32"
+    var sep_s = fsio_sep()
+    var abs_cwd = cwd.clone()
+    if !fsio_is_absolute(cwd.clone()) {
+        abs_cwd = fsio_host_cwd() + sep_s + cwd
+    }
+    var raw = path.clone()
+    if !fsio_is_absolute(path.clone()) {
+        raw = abs_cwd + sep_s + path
+    }
+    if win {
+        return fsio_resolve(cwd, path)
+    }
+    if fsio_has_dotdot_segment(raw.clone()) {
+        return raw
+    }
+    return fsio_resolve(cwd, path)
+}
+
+/// Collapse CRLF to LF (`normalizeLineEndings`).
+pub fn normalize_line_endings(content Str) Str {
+    return fsio_replace_all(content, "\r\n", "\n")
+}
+
+fn fsio_detect_line_endings(raw Str) Str {
+    var sample_len = raw.len()
+    if sample_len > 4096 { sample_len = 4096 }
+    var sample = raw.slice(0, sample_len).to(Str)
+    var crlf = 0
+    var lf = 0
+    var i = 0
+    while i < sample.len() {
+        var cp = sample.char_at(i).to_codepoint()
+        if cp == 13 && i + 1 < sample.len() && sample.char_at(i + 1).to_codepoint() == 10 {
+            crlf = crlf + 1
+            i = i + 2
+        } else if cp == 10 {
+            lf = lf + 1
+            i = i + 1
+        } else {
+            i = i + 1
+        }
+    }
+    if crlf > lf {
+        return "CRLF"
+    }
+    return "LF"
+}
+
+/// Restore LF-normalized content back to original line endings (`restoreLineEndings`).
+pub fn restore_line_endings(content Str, line_endings Str) Str {
+    if line_endings == "LF" {
+        return content
+    }
+    return fsio_replace_all(normalize_line_endings(content), "\n", "\r\n")
+}
+
+fn fsio_count_occurrences(content Str, needle Str) int {
+    var count = 0
+    var idx = 0
+    while true {
+        var found = fsio_index_of(content.clone(), needle.clone(), idx)
+        if found < 0 {
+            return count
+        }
+        count = count + 1
+        idx = found + needle.len()
+    }
+    return count
+}
+
+/// Apply a literal replacement to LF-normalized content (`applyLiteralEdit`).
+pub fn apply_literal_edit(content Str, old_string Str, new_string Str, replace_all bool, display_path Str) JsVal {
+    var old_norm = normalize_line_endings(old_string)
+    if old_norm.len() == 0 {
+        throw_js_val(fs_error_create("old_string must be a non-empty string", "FS_EDIT_NOT_FOUND", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var new_norm = normalize_line_endings(new_string)
+    var replacements = fsio_count_occurrences(content.clone(), old_norm.clone())
+    if replacements == 0 {
+        throw_js_val(fs_error_create("old_string was not found in \"" + display_path + "\"", "FS_EDIT_NOT_FOUND", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    if !replace_all && replacements > 1 {
+        throw_js_val(fs_error_create("old_string matched " + replacements.to(Str) + " times in \"" + display_path + "\"; provide a more specific old_string or set replace_all to true", "FS_AMBIGUOUS_EDIT", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("content", JsVal.of_str(fsio_replace_all(content, old_norm, new_norm)))
+    out.set_str("replacements", JsVal.of_int(replacements))
+    return out
+}
+
+// --- Async host FS wrappers ---
+
+fn fsio_host_realpath(p Str) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "realpath")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing realpath"))
+    }
+    return promise_resolve(fsio_call_1(f, h, JsVal.of_str(p)))
+}
+
+fn fsio_host_stat(p Str) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "stat")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing stat"))
+    }
+    return promise_resolve(fsio_call_1(f, h, JsVal.of_str(p)))
+}
+
+fn fsio_host_lstat(p Str) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "lstat")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing lstat"))
+    }
+    return promise_resolve(fsio_call_1(f, h, JsVal.of_str(p)))
+}
+
+fn fsio_host_readdir(p Str) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "readdir")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing readdir"))
+    }
+    return promise_resolve(fsio_call_1(f, h, JsVal.of_str(p)))
+}
+
+fn fsio_host_read_file(p Str, sig JsVal) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "readFile")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing readFile"))
+    }
+    return promise_resolve(fsio_call_2(f, h, JsVal.of_str(p), sig))
+}
+
+fn fsio_host_read_range(p Str, offset f64, end_inclusive f64, sig JsVal) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "readRange")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing readRange"))
+    }
+    return promise_resolve(fsio_call_4(f, h, JsVal.of_str(p), JsVal.of_float(offset), JsVal.of_float(end_inclusive), sig))
+}
+
+fn fsio_host_mkdir(p Str, opts JsVal) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "mkdir")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing mkdir"))
+    }
+    return promise_resolve(fsio_call_2(f, h, JsVal.of_str(p), opts))
+}
+
+fn fsio_host_chmod(p Str, mode int) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "chmod")
+    if f.tag() != TAG_FUNC {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return promise_resolve(fsio_call_2(f, h, JsVal.of_str(p), JsVal.of_int(mode)))
+}
+
+fn fsio_host_open(p Str, flags Str, mode int) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "open")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing open"))
+    }
+    return promise_resolve(fsio_call_3(f, h, JsVal.of_str(p), JsVal.of_str(flags), JsVal.of_int(mode)))
+}
+
+fn fsio_host_link(existing Str, next Str) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "link")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing link"))
+    }
+    return promise_resolve(fsio_call_2(f, h, JsVal.of_str(existing), JsVal.of_str(next)))
+}
+
+fn fsio_host_rename(src Str, dst Str) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "rename")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing rename"))
+    }
+    return promise_resolve(fsio_call_2(f, h, JsVal.of_str(src), JsVal.of_str(dst)))
+}
+
+fn fsio_host_rm(p Str, opts JsVal) JsVal {
+    var h = get_fs_host()
+    var f = fsio_gp(h.share(), "rm")
+    if f.tag() != TAG_FUNC {
+        return promise_reject(fsio_make_errno_err("EIO", "fs host missing rm"))
+    }
+    return promise_resolve(fsio_call_2(f, h, JsVal.of_str(p), opts))
+}
+
+fn fsio_write_io_error(path Str, err JsVal) JsVal {
+    if is_fs_error(err.share()) {
+        return err
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err.share())
+    if fsio_is_permission_err(err.share()) {
+        return fs_error_create("cannot write \"" + path + "\": permission denied", "FS_PERMISSION_DENIED", opts)
+    }
+    if err.tag() == TAG_OBJECT && fsio_gp(err.share(), "code").tag() == TAG_STR {
+        return fs_error_create("cannot write \"" + path + "\": " + fsio_err_msg(err), "FS_IO_ERROR", opts)
+    }
+    return err
+}
+
+fn fsio_resolve_walk_step(st JsVal) JsVal {
+    var ancestor = fsio_gp(st.share(), "ancestor").as_str()
+    return promise_then(
+        fsio_host_realpath(ancestor),
+        fsio_mk_cb("res_anc_ok", st.share()),
+        fsio_mk_cb("res_anc_err", st),
+    )
+}
+
+/// Resolve a path to `{ displayPath, targetKey }` (`resolveLocalTarget`).
+pub fn resolve_local_target(cwd Str, path Str) JsVal {
+    try {
+        if fsio_trim(path.clone()).len() == 0 {
+            return promise_reject(fs_error_create("file_path must be a non-empty string", "FS_NOT_FOUND", JsVal.of_undefined()))
+        }
+        var display_path = local_display_path(cwd, path)
+        var st = JsVal.of_object()
+        st.set_str("displayPath", JsVal.of_str(display_path.clone()))
+        return promise_then(
+            fsio_host_realpath(display_path),
+            fsio_mk_cb("res_direct_ok", st.share()),
+            fsio_mk_cb("res_direct_err", st),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Probe a path following symlinks (`probe`).
+pub fn probe(absolute_path Str) JsVal {
+    try {
+        return promise_then(
+            fsio_host_stat(absolute_path.clone()),
+            fsio_mk_cb("probe_ok", JsVal.of_bool(true)),
+            fsio_mk_cb("probe_err", JsVal.of_str(absolute_path)),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Probe a path without following the final symlink (`probeNoFollow`).
+pub fn probe_no_follow(absolute_path Str) JsVal {
+    try {
+        return promise_then(
+            fsio_host_lstat(absolute_path.clone()),
+            fsio_mk_cb("probe_ok", JsVal.of_bool(false)),
+            fsio_mk_cb("probe_err", JsVal.of_str(absolute_path)),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Lexicographic code-unit comparison (`a > b`) for Auto strings.
+pub fn fsio_str_gt(a Str, b Str) bool {
+    var la = a.len()
+    var lb = b.len()
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return la > lb
+}
+
+fn fsio_sort_strings(arr JsVal) void {
+    var n = arr.arr_len()
+    var i = 1
+    while i < n {
+        var cur = arr.arr_get(i)
+        var cur_s = cur.as_str()
+        var j = i - 1
+        while j >= 0 && fsio_str_gt(arr.arr_get(j).as_str(), cur_s.clone()) {
+            arr.arr_set(j + 1, arr.arr_get(j))
+            j = j - 1
+        }
+        arr.arr_set(j + 1, cur)
+        i = i + 1
+    }
+}
+
+fn fsio_list_next(st JsVal) JsVal {
+    var sig = fsio_gp(st.share(), "signal")
+    if fsio_is_aborted(sig) {
+        return promise_reject(fs_error_create("list aborted", "FS_ABORTED", JsVal.of_undefined()))
+    }
+    var names = fsio_gp(st.share(), "names")
+    var idx = fsio_gp(st.share(), "idx").as_int()
+    if idx >= names.arr_len() {
+        return promise_resolve(fsio_gp(st, "result"))
+    }
+    var name = names.arr_get(idx).as_str()
+    st.set_str("idx", JsVal.of_int(idx + 1))
+    st.set_str("curName", JsVal.of_str(name.clone()))
+    var target = fsio_gp(st.share(), "target")
+    var tkey = fsio_gp(target, "targetKey").as_str()
+    return promise_then(
+        resolve_local_target(tkey, name),
+        fsio_mk_cb("list_child_res_ok", st.share()),
+        fsio_mk_cb("list_child_err", st),
+    )
+}
+
+/// List direct children of a directory in sorted name order (`listDirectory`).
+pub fn list_directory(target JsVal, signal JsVal) JsVal {
+    try {
+        if fsio_is_aborted(signal.share()) {
+            return promise_reject(fs_error_create("list aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var st = JsVal.of_object()
+        st.set_str("target", target.share())
+        st.set_str("signal", signal)
+        return promise_then(
+            probe(fsio_gp(target, "targetKey").as_str()),
+            fsio_mk_cb("list_probe_ok", st.share()),
+            fsio_mk_cb("list_probe_err", st),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+fn fsio_stat_regular_file(target JsVal, verb Str, signal JsVal) JsVal {
+    if fsio_is_aborted(signal) {
+        return promise_reject(fs_error_create(verb + " aborted", "FS_ABORTED", JsVal.of_undefined()))
+    }
+    var st = JsVal.of_object()
+    st.set_str("target", target.share())
+    st.set_str("verb", JsVal.of_str(verb))
+    return promise_then(
+        fsio_host_stat(fsio_gp(target, "targetKey").as_str()),
+        fsio_mk_cb("stat_reg_ok", st.share()),
+        fsio_mk_cb("stat_reg_err", st),
+    )
+}
+
+/// Read a whole regular UTF-8 text file (`readWholeText`).
+pub fn read_whole_text(target JsVal, signal JsVal) JsVal {
+    try {
+        var st = JsVal.of_object()
+        st.set_str("target", target.share())
+        st.set_str("signal", signal.share())
+        return promise_then(
+            fsio_stat_regular_file(target, "read", signal),
+            fsio_mk_cb("rwt_stat_ok", st),
+            JsVal.of_undefined(),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Read a whole regular file as raw bytes up to `max_bytes` (`readWholeBytes`).
+pub fn read_whole_bytes(target JsVal, signal JsVal, max_bytes f64, internals JsVal) JsVal {
+    try {
+        var st = JsVal.of_object()
+        st.set_str("target", target.share())
+        st.set_str("signal", signal.share())
+        st.set_str("maxBytes", JsVal.of_float(max_bytes))
+        st.set_str("internals", internals)
+        return promise_then(
+            fsio_stat_regular_file(target, "read", signal),
+            fsio_mk_cb("rwb_stat_ok", st),
+            JsVal.of_undefined(),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Read `[offset, offset + length)` bytes from a regular file (`readByteWindow`).
+pub fn read_byte_window(target JsVal, range JsVal, signal JsVal) JsVal {
+    try {
+        var st = JsVal.of_object()
+        st.set_str("target", target.share())
+        st.set_str("range", range)
+        st.set_str("signal", signal.share())
+        return promise_then(
+            fsio_stat_regular_file(target, "read", signal),
+            fsio_mk_cb("rbw_stat_ok", st),
+            JsVal.of_undefined(),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Stream a regular UTF-8 text file as decoded chunks (`streamWholeText`).
+pub fn stream_whole_text(target JsVal, signal JsVal) JsVal {
+    try {
+        var st = JsVal.of_object()
+        st.set_str("target", target.share())
+        st.set_str("signal", signal.share())
+        return promise_then(
+            fsio_stat_regular_file(target, "read", signal),
+            fsio_mk_cb("swt_stat_ok", st),
+            JsVal.of_undefined(),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+fn fsio_throw_guarded_create_failure(st JsVal, err JsVal) JsVal {
+    var abs_path = fsio_gp(st.share(), "absPath").as_str()
+    var disp = fsio_gp(st.share(), "displayPath").as_str()
+    var internals = fsio_gp(st, "internals")
+    var inspect_fn = fsio_gp(internals, "inspectPublicationTarget")
+    var pst = JsVal.of_object()
+    pst.set_str("origErr", err)
+    pst.set_str("displayPath", JsVal.of_str(disp))
+    var probe_p = JsVal.of_undefined()
+    if inspect_fn.tag() == TAG_FUNC {
+        probe_p = promise_resolve(fsio_call_1(inspect_fn, internals, JsVal.of_str(abs_path)))
+    } else {
+        probe_p = fsio_host_lstat(abs_path)
+    }
+    return promise_then(probe_p, fsio_mk_cb("gcf_ok", pst.share()), fsio_mk_cb("gcf_err", pst))
+}
+
+fn fsio_cleanup_on_write_err(st JsVal, failure JsVal) JsVal {
+    var handle = fsio_gp(st.share(), "handle")
+    var staging_created = fsio_gp(st.share(), "stagingCreated").tag() == TAG_BOOL && fsio_gp(st.share(), "stagingCreated").as_bool()
+    var disp = fsio_gp(st.share(), "displayPath").as_str()
+    var final_fail = failure.share()
+    if fsio_is_abort_err(failure.share()) {
+        final_fail = fs_error_create("write aborted", "FS_ABORTED", JsVal.of_undefined())
+    } else {
+        final_fail = fsio_write_io_error(disp, failure)
+    }
+    st.set_str("pendingFailure", final_fail.share())
+    if handle.tag() == TAG_OBJECT {
+        var close_fn = fsio_gp(handle.share(), "close")
+        st.set_str("handle", JsVal.of_undefined())
+        if close_fn.tag() == TAG_FUNC {
+            return promise_then(
+                promise_resolve(fsio_call_0(close_fn, handle)),
+                fsio_mk_cb("wfa_after_close_err", st.share()),
+                fsio_mk_cb("wfa_close_failed", st),
+            )
+        }
+    }
+    if !staging_created {
+        return promise_reject(final_fail)
+    }
+    var rm_fn = fsio_gp(st.share(), "removeStagingDir")
+    var sdir = fsio_gp(st.share(), "stagingDir").as_str()
+    return promise_then(
+        promise_resolve(fsio_call_1(rm_fn, JsVal.of_undefined(), JsVal.of_str(sdir))),
+        fsio_mk_cb("wfa_rethrow_orig", st.share()),
+        fsio_mk_cb("wfa_cleanup_failed", st),
+    )
+}
+
+/// Atomically write/replace a file through a private staging directory (`writeFileAtomic`).
+pub fn write_file_atomic(absolute_path Str, content Str, mode JsVal, signal JsVal, internals JsVal, options JsVal) JsVal {
+    try {
+        var disp = absolute_path.clone()
+        var disp_opt = fsio_gp(options.share(), "displayPath")
+        if disp_opt.tag() == TAG_STR { disp = disp_opt.as_str() }
+        var create_if_absent = fsio_gp(options.share(), "createIfAbsent").tag() == TAG_BOOL && fsio_gp(options.share(), "createIfAbsent").as_bool()
+        var existing_dest_opt = fsio_gp(options, "existingDestination")
+        var existing_dest = mode.tag() != TAG_UNDEFINED && mode.tag() != TAG_NULL
+        if existing_dest_opt.tag() == TAG_BOOL {
+            existing_dest = existing_dest_opt.as_bool()
+        }
+        if fsio_is_aborted(signal.share()) {
+            return promise_reject(fs_error_create("write aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var dir = fsio_dirname(absolute_path.clone())
+        var base = fsio_basename(absolute_path.clone())
+
+        var td_fn = fsio_gp(internals.share(), "tempDirName")
+        var sdir_name = "." + base + "." + fsio_host_pid().to(Str) + "." + fsio_host_uuid() + ".tmpdir"
+        if td_fn.tag() == TAG_FUNC {
+            sdir_name = fsio_call_1(td_fn, internals.share(), JsVal.of_str(absolute_path.clone())).as_str()
+        }
+        var staging_dir = fsio_join(dir.clone(), sdir_name)
+
+        var tn_fn = fsio_gp(internals.share(), "tempName")
+        var tname = base + ".tmp"
+        if tn_fn.tag() == TAG_FUNC {
+            tname = fsio_call_1(tn_fn, internals.share(), JsVal.of_str(absolute_path.clone())).as_str()
+        }
+        var temp_path = fsio_join(staging_dir.clone(), tname)
+
+        var platform = fsio_host_platform()
+        var plat_opt = fsio_gp(internals.share(), "platform")
+        if plat_opt.tag() == TAG_STR { platform = plat_opt.as_str() }
+
+        var rm_fn = fsio_gp(internals.share(), "removeStagingDir")
+        if rm_fn.tag() != TAG_FUNC {
+            rm_fn = fsio_mk_cb("default_rm_staging", JsVal.of_undefined())
+        }
+
+        var st = JsVal.of_object()
+        st.set_str("absPath", JsVal.of_str(absolute_path))
+        st.set_str("displayPath", JsVal.of_str(disp))
+        st.set_str("content", JsVal.of_str(content))
+        st.set_str("mode", mode)
+        st.set_str("signal", signal)
+        st.set_str("internals", internals)
+        st.set_str("createIfAbsent", JsVal.of_bool(create_if_absent))
+        st.set_str("existingDestination", JsVal.of_bool(existing_dest))
+        st.set_str("stagingDir", JsVal.of_str(staging_dir))
+        st.set_str("tempPath", JsVal.of_str(temp_path))
+        st.set_str("platform", JsVal.of_str(platform))
+        st.set_str("removeStagingDir", rm_fn)
+        st.set_str("stagingCreated", JsVal.of_bool(false))
+        st.set_str("handle", JsVal.of_undefined())
+
+        var mk_opts = JsVal.of_object()
+        mk_opts.set_str("recursive", JsVal.of_bool(true))
+        return promise_then(
+            fsio_host_mkdir(dir, mk_opts),
+            fsio_mk_cb("wfa_mkdir_parent_ok", st.share()),
+            fsio_mk_cb("wfa_mkdir_parent_err", st),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Remove one resolved file without recursive traversal (`removeFile`).
+pub fn remove_file(absolute_path Str, display_path Str, internals JsVal) JsVal {
+    try {
+        var rm_fn = fsio_gp(internals.share(), "removeFile")
+        var p = JsVal.of_undefined()
+        if rm_fn.tag() == TAG_FUNC {
+            p = promise_resolve(fsio_call_1(rm_fn, internals, JsVal.of_str(absolute_path)))
+        } else {
+            p = fsio_host_rm(absolute_path, JsVal.of_object())
+        }
+        return promise_then(p, JsVal.of_undefined(), fsio_mk_cb("rm_err", JsVal.of_str(display_path)))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Read and decode a file for editing with LF normalization and line-ending detection (`readForEdit`).
+pub fn read_for_edit(absolute_path Str, display_path Str, signal JsVal) JsVal {
+    try {
+        if fsio_is_aborted(signal.share()) {
+            return promise_reject(fs_error_create("edit aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var st = JsVal.of_object()
+        st.set_str("displayPath", JsVal.of_str(display_path))
+        st.set_str("signal", signal.share())
+        return promise_then(
+            fsio_host_read_file(absolute_path, signal),
+            fsio_mk_cb("rfe_ok", st.share()),
+            fsio_mk_cb("rfe_err", st),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+/// Best-effort bounded overwrite diff basis (`readTextForDiff`).
+pub fn read_text_for_diff(absolute_path Str, max_bytes f64, signal JsVal) JsVal {
+    try {
+        if fsio_is_aborted(signal.share()) {
+            return promise_reject(fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var st = JsVal.of_object()
+        st.set_str("absPath", JsVal.of_str(absolute_path.clone()))
+        st.set_str("maxBytes", JsVal.of_float(max_bytes))
+        st.set_str("signal", signal)
+        return promise_then(
+            fsio_host_open(absolute_path, "r", 420),
+            fsio_mk_cb("rtd_open_ok", st.share()),
+            fsio_mk_cb("rtd_soft_err", st),
+        )
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+// --- Callback dispatcher ---
+
+fn fsio_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "default_rm_staging" {
+        var opts = JsVal.of_object()
+        opts.set_str("recursive", JsVal.of_bool(true))
+        opts.set_str("force", JsVal.of_bool(true))
+        return fsio_host_rm(fsio_arg(args, 0).as_str(), opts)
+    }
+    if op == "res_direct_ok" {
+        var out = JsVal.of_object()
+        out.set_str("displayPath", fsio_gp(st, "displayPath"))
+        out.set_str("targetKey", JsVal.of_str(fs_target_key(fsio_arg(args, 0).as_str())))
+        return out
+    }
+    if op == "res_direct_err" {
+        var err = fsio_arg(args, 0)
+        var disp = fsio_gp(st.share(), "displayPath").as_str()
+        if fsio_is_enotdir(err.share()) {
+            return promise_reject(fs_error_create("cannot resolve \"" + disp + "\": a parent path segment is not a directory", "FS_NOT_FOUND", JsVal.of_undefined()))
+        }
+        if !fsio_is_enoent(err.share()) {
+            return promise_reject(fs_error_from_errno("resolve", disp, err))
+        }
+        var missing = JsVal.of_array()
+        missing.arr_push(JsVal.of_str(fsio_basename(disp.clone())))
+        st.set_str("missing", missing)
+        st.set_str("ancestor", JsVal.of_str(fsio_dirname(disp)))
+        return fsio_resolve_walk_step(st)
+    }
+    if op == "res_anc_ok" {
+        var real_anc = fsio_arg(args, 0).as_str()
+        var disp = fsio_gp(st.share(), "displayPath").as_str()
+        var missing = fsio_gp(st.share(), "missing")
+        var i = 0
+        while i < missing.arr_len() {
+            if missing.arr_get(i).as_str() == ".." {
+                return promise_reject(fs_error_create("cannot resolve \"" + disp + "\": parent traversal crosses a missing directory", "FS_NOT_FOUND", JsVal.of_undefined()))
+            }
+            i = i + 1
+        }
+        if fsio_host_platform() == "win32" {
+            st.set_str("realAncestor", JsVal.of_str(real_anc.clone()))
+            return promise_then(fsio_host_stat(real_anc), fsio_mk_cb("res_anc_win_stat", st.share()), fsio_mk_cb("res_anc_err", st))
+        }
+        var out = JsVal.of_object()
+        out.set_str("displayPath", JsVal.of_str(disp))
+        out.set_str("targetKey", JsVal.of_str(fs_target_key(fsio_join_many(real_anc, missing))))
+        return out
+    }
+    if op == "res_anc_win_stat" {
+        var info = fsio_arg(args, 0)
+        var disp = fsio_gp(st.share(), "displayPath").as_str()
+        if fsio_path_type(info) != "directory" {
+            return promise_reject(fs_error_create("cannot resolve \"" + disp + "\": a parent path segment is not a directory", "FS_NOT_FOUND", JsVal.of_undefined()))
+        }
+        var real_anc = fsio_gp(st.share(), "realAncestor").as_str()
+        var missing = fsio_gp(st, "missing")
+        var out = JsVal.of_object()
+        out.set_str("displayPath", JsVal.of_str(disp))
+        out.set_str("targetKey", JsVal.of_str(fs_target_key(fsio_join_many(real_anc, missing))))
+        return out
+    }
+    if op == "res_anc_err" {
+        var err = fsio_arg(args, 0)
+        if is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var disp = fsio_gp(st.share(), "displayPath").as_str()
+        if !fsio_is_enoent(err.share()) {
+            return promise_reject(fs_error_from_errno("resolve", disp, err))
+        }
+        var anc = fsio_gp(st.share(), "ancestor").as_str()
+        var parent = fsio_dirname(anc.clone())
+        if parent == anc {
+            var out = JsVal.of_object()
+            out.set_str("displayPath", JsVal.of_str(disp.clone()))
+            out.set_str("targetKey", JsVal.of_str(fs_target_key(disp)))
+            return out
+        }
+        var missing = fsio_gp(st.share(), "missing")
+        var next_m = JsVal.of_array()
+        next_m.arr_push(JsVal.of_str(fsio_basename(anc)))
+        var i = 0
+        while i < missing.arr_len() {
+            next_m.arr_push(missing.arr_get(i))
+            i = i + 1
+        }
+        st.set_str("missing", next_m)
+        st.set_str("ancestor", JsVal.of_str(parent))
+        return fsio_resolve_walk_step(st)
+    }
+    if op == "probe_ok" {
+        return fsio_to_path_info(fsio_arg(args, 0), st.as_bool())
+    }
+    if op == "probe_err" {
+        var err = fsio_arg(args, 0)
+        if fsio_is_enoent(err.share()) || fsio_is_enotdir(err.share()) {
+            return JsVal.of_null()
+        }
+        return promise_reject(fs_error_from_errno("stat", st.as_str(), err))
+    }
+    if op == "list_probe_err" {
+        var disp = fsio_gp(fsio_gp(st, "target"), "displayPath").as_str()
+        return promise_reject(fs_error_from_errno("list", disp, fsio_arg(args, 0)))
+    }
+    if op == "list_probe_ok" {
+        var info = fsio_arg(args, 0)
+        var target = fsio_gp(st.share(), "target")
+        var disp = fsio_gp(target.share(), "displayPath").as_str()
+        if is_nullable(info.share()) {
+            return promise_reject(fs_error_create("cannot list \"" + disp + "\": not found", "FS_NOT_FOUND", JsVal.of_undefined()))
+        }
+        if fsio_gp(info, "type").as_str() != "directory" {
+            return promise_reject(fs_error_create("cannot list \"" + disp + "\": not a directory", "FS_NOT_DIRECTORY", JsVal.of_undefined()))
+        }
+        return promise_then(
+            fsio_host_readdir(fsio_gp(target, "targetKey").as_str()),
+            fsio_mk_cb("list_dir_ok", st.share()),
+            fsio_mk_cb("list_probe_err", st),
+        )
+    }
+    if op == "list_dir_ok" {
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            return promise_reject(fs_error_create("list aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var raw_entries = fsio_arg(args, 0)
+        var names = JsVal.of_array()
+        var i = 0
+        while i < raw_entries.arr_len() {
+            var item = raw_entries.arr_get(i)
+            if item.tag() == TAG_STR {
+                names.arr_push(item)
+            } else {
+                names.arr_push(fsio_gp(item, "name"))
+            }
+            i = i + 1
+        }
+        fsio_sort_strings(names.share())
+        st.set_str("names", names)
+        st.set_str("idx", JsVal.of_int(0))
+        st.set_str("result", JsVal.of_array())
+        return fsio_list_next(st)
+    }
+    if op == "list_child_res_ok" {
+        var identity = fsio_arg(args, 0)
+        var target = fsio_gp(st.share(), "target")
+        var name = fsio_gp(st.share(), "curName").as_str()
+        var child_target = JsVal.of_object()
+        child_target.set_str("displayPath", JsVal.of_str(local_display_path(fsio_gp(target, "displayPath").as_str(), name)))
+        child_target.set_str("targetKey", fsio_gp(identity, "targetKey"))
+        st.set_str("curChildTarget", child_target.share())
+        return promise_then(
+            probe(fsio_gp(child_target, "targetKey").as_str()),
+            fsio_mk_cb("list_child_probe_ok", st.share()),
+            fsio_mk_cb("list_child_err", st),
+        )
+    }
+    if op == "list_child_probe_ok" {
+        var child_info = fsio_arg(args, 0)
+        var child_target = fsio_gp(st.share(), "curChildTarget")
+        var name = fsio_gp(st.share(), "curName")
+        var entry = JsVal.of_object()
+        entry.set_str("name", name)
+        entry.set_str("target", child_target)
+        if is_nullable(child_info.share()) {
+            entry.set_str("type", JsVal.of_str("other"))
+        } else {
+            var kind = fsio_gp(child_info.share(), "type").as_str()
+            entry.set_str("type", JsVal.of_str(kind.clone()))
+            entry.set_str("version", fsio_gp(child_info.share(), "version"))
+            if kind == "file" {
+                entry.set_str("size", fsio_gp(child_info, "size"))
+            }
+        }
+        var result = fsio_gp(st.share(), "result")
+        result.arr_push(entry)
+        return fsio_list_next(st)
+    }
+    if op == "list_child_err" {
+        var target = fsio_gp(st.share(), "target")
+        var name = fsio_gp(st, "curName").as_str()
+        var child_disp = local_display_path(fsio_gp(target, "displayPath").as_str(), name)
+        return promise_reject(fs_error_from_errno("list", child_disp, fsio_arg(args, 0)))
+    }
+    if op == "stat_reg_ok" {
+        var info = fsio_arg(args, 0)
+        var target = fsio_gp(st.share(), "target")
+        var verb = fsio_gp(st, "verb").as_str()
+        if fsio_path_type(info.share()) != "file" {
+            return promise_reject(fs_error_create("cannot " + verb + " \"" + fsio_gp(target, "displayPath").as_str() + "\": not a regular file", "FS_NOT_REGULAR_FILE", JsVal.of_undefined()))
+        }
+        return info
+    }
+    if op == "stat_reg_err" {
+        var target = fsio_gp(st.share(), "target")
+        var verb = fsio_gp(st, "verb").as_str()
+        return promise_reject(fs_error_from_errno(verb, fsio_gp(target, "displayPath").as_str(), fsio_arg(args, 0)))
+    }
+    if op == "rwt_stat_ok" {
+        var target = fsio_gp(st.share(), "target")
+        var sig = fsio_gp(st.share(), "signal")
+        return promise_then(
+            fsio_host_read_file(fsio_gp(target, "targetKey").as_str(), sig),
+            fsio_mk_cb("rwt_read_ok", st.share()),
+            fsio_mk_cb("rwt_read_err", st),
+        )
+    }
+    if op == "rwt_read_err" {
+        var err = fsio_arg(args, 0)
+        if fsio_is_abort_err(err.share()) {
+            return promise_reject(fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var disp = fsio_gp(fsio_gp(st, "target"), "displayPath").as_str()
+        return promise_reject(fs_error_from_errno("read", disp, err))
+    }
+    if op == "rwt_read_ok" {
+        var raw = fsio_arg(args, 0)
+        var sig = fsio_gp(st.share(), "signal")
+        var disp = fsio_gp(fsio_gp(st, "target"), "displayPath").as_str()
+        if fsio_is_aborted(sig) {
+            return promise_reject(fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        if fsio_bytes_has_zero(raw.share(), BINARY_SAMPLE_BYTES) {
+            return promise_reject(fs_error_create("cannot read \"" + disp + "\": binary file", "FS_NOT_TEXT", JsVal.of_undefined()))
+        }
+        try {
+            return JsVal.of_str(fsio_decode_utf8_fatal(raw, "read", disp, false, JsVal.of_array()))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "rwb_stat_ok" {
+        var info = fsio_arg(args, 0)
+        var target = fsio_gp(st.share(), "target")
+        var max_b = fsio_gp(st.share(), "maxBytes").as_f64()
+        var sz = fsio_gp(info, "size").as_f64()
+        if sz > max_b {
+            var disp = fsio_gp(target, "displayPath").as_str()
+            var sz_s = sz.to(i64).to(Str)
+            var mb_s = max_b.to(i64).to(Str)
+            return promise_reject(fs_error_create("cannot read \"" + disp + "\": " + sz_s + " bytes exceeds the " + mb_s + "-byte limit", "FS_TOO_LARGE", JsVal.of_undefined()))
+        }
+        var internals = fsio_gp(st.share(), "internals")
+        var hook = fsio_gp(internals.share(), "inspectReadBytesAfterStat")
+        if hook.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(fsio_call_1(hook, internals, target)), fsio_mk_cb("rwb_after_hook", st), JsVal.of_undefined())
+        }
+        return fsio_dispatch("rwb_after_hook", st, _this, List<JsVal>.new())
+    }
+    if op == "rwb_after_hook" {
+        var target = fsio_gp(st.share(), "target")
+        var sig = fsio_gp(st.share(), "signal")
+        var max_b = fsio_gp(st.share(), "maxBytes").as_f64()
+        return promise_then(
+            fsio_host_read_range(fsio_gp(target, "targetKey").as_str(), 0.0d, max_b, sig),
+            fsio_mk_cb("rwb_read_ok", st.share()),
+            fsio_mk_cb("rwt_read_err", st),
+        )
+    }
+    if op == "rwb_read_ok" {
+        var raw = fsio_arg(args, 0)
+        var max_b = fsio_gp(st.share(), "maxBytes").as_f64()
+        if raw.arr_len().to(f64) > max_b {
+            var disp = fsio_gp(fsio_gp(st, "target"), "displayPath").as_str()
+            var mb_s = max_b.to(i64).to(Str)
+            return promise_reject(fs_error_create("cannot read \"" + disp + "\": content exceeds the " + mb_s + "-byte limit", "FS_TOO_LARGE", JsVal.of_undefined()))
+        }
+        return raw
+    }
+    if op == "rbw_stat_ok" {
+        var range = fsio_gp(st.share(), "range")
+        var off = fsio_gp(range.share(), "offset").as_f64()
+        var len = fsio_gp(range, "length").as_f64()
+        if len == 0.0d {
+            return JsVal.of_array()
+        }
+        var target = fsio_gp(st.share(), "target")
+        var sig = fsio_gp(st.share(), "signal")
+        return promise_then(
+            fsio_host_read_range(fsio_gp(target, "targetKey").as_str(), off, off + len - 1.0d, sig),
+            JsVal.of_undefined(),
+            fsio_mk_cb("rwt_read_err", st),
+        )
+    }
+    if op == "swt_stat_ok" {
+        var target = fsio_gp(st.share(), "target")
+        var sig = fsio_gp(st.share(), "signal")
+        var h = get_fs_host()
+        var chunks_fn = fsio_gp(h.share(), "readStreamChunks")
+        var ist = JsVal.of_object()
+        ist.set_str("displayPath", fsio_gp(target.share(), "displayPath"))
+        ist.set_str("signal", sig.share())
+        ist.set_str("sampled", JsVal.of_int(0))
+        ist.set_str("carry", JsVal.of_array())
+        ist.set_str("idx", JsVal.of_int(0))
+        ist.set_str("flushed", JsVal.of_bool(false))
+        if chunks_fn.tag() == TAG_FUNC {
+            var chunks = fsio_call_2(chunks_fn, h, fsio_gp(target, "targetKey"), sig)
+            ist.set_str("chunks", chunks)
+            var it = JsVal.of_object()
+            it.set_str("next", fsio_mk_cb("swt_next", ist))
+            return it
+        }
+        return promise_then(
+            fsio_host_read_file(fsio_gp(target, "targetKey").as_str(), sig),
+            fsio_mk_cb("swt_single_ready", ist),
+            fsio_mk_cb("rwt_read_err", st),
+        )
+    }
+    if op == "swt_single_ready" {
+        var chunks = JsVal.of_array()
+        chunks.arr_push(fsio_arg(args, 0))
+        st.set_str("chunks", chunks)
+        var it = JsVal.of_object()
+        it.set_str("next", fsio_mk_cb("swt_next", st))
+        return it
+    }
+    if op == "swt_next" {
+        var sig = fsio_gp(st.share(), "signal")
+        var disp = fsio_gp(st.share(), "displayPath").as_str()
+        if fsio_is_aborted(sig) {
+            return promise_reject(fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var chunks = fsio_gp(st.share(), "chunks")
+        var idx = fsio_gp(st.share(), "idx").as_int()
+        var carry = fsio_gp(st.share(), "carry")
+        var flushed = fsio_gp(st.share(), "flushed").as_bool()
+        if idx < chunks.arr_len() {
+            var chunk = chunks.arr_get(idx)
+            st.set_str("idx", JsVal.of_int(idx + 1))
+            var sampled = fsio_gp(st.share(), "sampled").as_int()
+            if sampled < BINARY_SAMPLE_BYTES {
+                var rem = BINARY_SAMPLE_BYTES - sampled
+                var clen = chunk.arr_len()
+                if rem < clen { clen = rem }
+                if fsio_bytes_has_zero(chunk.share(), clen) {
+                    return promise_reject(fs_error_create("cannot read \"" + disp + "\": binary file", "FS_NOT_TEXT", JsVal.of_undefined()))
+                }
+                st.set_str("sampled", JsVal.of_int(sampled + clen))
+            }
+            try {
+                var text = fsio_decode_utf8_fatal(chunk, "read", disp, true, carry)
+                var out = JsVal.of_object()
+                out.set_str("done", JsVal.of_bool(false))
+                out.set_str("value", JsVal.of_str(text))
+                return promise_resolve(out)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+        }
+        if !flushed {
+            st.set_str("flushed", JsVal.of_bool(true))
+            try {
+                var tail = fsio_decode_utf8_fatal(JsVal.of_array(), "read", disp, false, carry)
+                var out = JsVal.of_object()
+                out.set_str("done", JsVal.of_bool(false))
+                out.set_str("value", JsVal.of_str(tail))
+                return promise_resolve(out)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+        }
+        var done_out = JsVal.of_object()
+        done_out.set_str("done", JsVal.of_bool(true))
+        done_out.set_str("value", JsVal.of_undefined())
+        return promise_resolve(done_out)
+    }
+    if op == "wfa_mkdir_parent_err" {
+        return promise_reject(fsio_write_io_error(fsio_gp(st, "displayPath").as_str(), fsio_arg(args, 0)))
+    }
+    if op == "wfa_mkdir_parent_ok" {
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            return promise_reject(fs_error_create("write aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var sdir = fsio_gp(st.share(), "stagingDir").as_str()
+        var opts = JsVal.of_object()
+        opts.set_str("mode", JsVal.of_int(448))
+        return promise_then(
+            fsio_host_mkdir(sdir, opts),
+            fsio_mk_cb("wfa_mkdir_stage_ok", st.share()),
+            fsio_mk_cb("wfa_err", st),
+        )
+    }
+    if op == "wfa_mkdir_stage_ok" {
+        st.set_str("stagingCreated", JsVal.of_bool(true))
+        var sdir = fsio_gp(st.share(), "stagingDir").as_str()
+        return promise_then(
+            fsio_host_chmod(sdir, 448),
+            fsio_mk_cb("wfa_chmod_stage_ok", st.share()),
+            fsio_mk_cb("wfa_err", st),
+        )
+    }
+    if op == "wfa_chmod_stage_ok" {
+        var tpath = fsio_gp(st.share(), "tempPath").as_str()
+        return promise_then(
+            fsio_host_open(tpath, "wx", 384),
+            fsio_mk_cb("wfa_open_ok", st.share()),
+            fsio_mk_cb("wfa_err", st),
+        )
+    }
+    if op == "wfa_open_ok" {
+        var handle = fsio_arg(args, 0)
+        st.set_str("handle", handle.share())
+        var cf = fsio_gp(handle.share(), "chmod")
+        if cf.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(fsio_call_1(cf, handle, JsVal.of_int(384))), fsio_mk_cb("wfa_dacl_step", st.share()), fsio_mk_cb("wfa_err", st))
+        }
+        return fsio_dispatch("wfa_dacl_step", st, _this, List<JsVal>.new())
+    }
+    if op == "wfa_dacl_step" {
+        var plat = fsio_gp(st.share(), "platform").as_str()
+        var existing_dest = fsio_gp(st.share(), "existingDestination").as_bool()
+        if plat == "win32" && existing_dest {
+            var internals = fsio_gp(st.share(), "internals")
+            var copy_fn = fsio_gp(internals.share(), "copyFileDacl")
+            var abs_p = fsio_gp(st.share(), "absPath").as_str()
+            var tmp_p = fsio_gp(st.share(), "tempPath").as_str()
+            var p = JsVal.of_undefined()
+            if copy_fn.tag() == TAG_FUNC {
+                p = promise_resolve(fsio_call_2(copy_fn, internals, JsVal.of_str(abs_p), JsVal.of_str(tmp_p)))
+            } else {
+                p = copy_file_dacl_win32(abs_p, tmp_p)
+            }
+            return promise_then(p, fsio_mk_cb("wfa_write_step", st.share()), fsio_mk_cb("wfa_err", st))
+        }
+        return fsio_dispatch("wfa_write_step", st, _this, List<JsVal>.new())
+    }
+    if op == "wfa_write_step" {
+        var handle = fsio_gp(st.share(), "handle")
+        var content = fsio_gp(st.share(), "content")
+        var wf = fsio_gp(handle.share(), "writeFile")
+        var opts = JsVal.of_object()
+        opts.set_str("encoding", JsVal.of_str("utf8"))
+        var sig = fsio_gp(st.share(), "signal")
+        if !is_nullable(sig.share()) { opts.set_str("signal", sig) }
+        return promise_then(promise_resolve(fsio_call_2(wf, handle, content, opts)), fsio_mk_cb("wfa_sync_step", st.share()), fsio_mk_cb("wfa_err", st))
+    }
+    if op == "wfa_sync_step" {
+        var handle = fsio_gp(st.share(), "handle")
+        var sf = fsio_gp(handle.share(), "sync")
+        if sf.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(fsio_call_0(sf, handle)), fsio_mk_cb("wfa_inspect_step", st.share()), fsio_mk_cb("wfa_err", st))
+        }
+        return fsio_dispatch("wfa_inspect_step", st, _this, List<JsVal>.new())
+    }
+    if op == "wfa_inspect_step" {
+        var internals = fsio_gp(st.share(), "internals")
+        var insp = fsio_gp(internals.share(), "inspectTemp")
+        if insp.tag() == TAG_FUNC {
+            var info = JsVal.of_object()
+            info.set_str("stagingDir", fsio_gp(st.share(), "stagingDir"))
+            info.set_str("tempPath", fsio_gp(st.share(), "tempPath"))
+            return promise_then(promise_resolve(fsio_call_1(insp, internals, info)), fsio_mk_cb("wfa_mode_step", st.share()), fsio_mk_cb("wfa_err", st))
+        }
+        return fsio_dispatch("wfa_mode_step", st, _this, List<JsVal>.new())
+    }
+    if op == "wfa_mode_step" {
+        var mode = fsio_gp(st.share(), "mode")
+        var handle = fsio_gp(st.share(), "handle")
+        var cf = fsio_gp(handle.share(), "chmod")
+        if !is_nullable(mode.share()) && cf.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(fsio_call_1(cf, handle, mode)), fsio_mk_cb("wfa_close_step", st.share()), fsio_mk_cb("wfa_err", st))
+        }
+        return fsio_dispatch("wfa_close_step", st, _this, List<JsVal>.new())
+    }
+    if op == "wfa_close_step" {
+        var handle = fsio_gp(st.share(), "handle")
+        st.set_str("handle", JsVal.of_undefined())
+        var cf = fsio_gp(handle.share(), "close")
+        if cf.tag() == TAG_FUNC {
+            return promise_then(promise_resolve(fsio_call_0(cf, handle)), fsio_mk_cb("wfa_publish_step", st.share()), fsio_mk_cb("wfa_err", st))
+        }
+        return fsio_dispatch("wfa_publish_step", st, _this, List<JsVal>.new())
+    }
+    if op == "wfa_publish_step" {
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            return fsio_cleanup_on_write_err(st, fs_error_create("write aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var cia = fsio_gp(st.share(), "createIfAbsent").as_bool()
+        var abs_p = fsio_gp(st.share(), "absPath").as_str()
+        var tmp_p = fsio_gp(st.share(), "tempPath").as_str()
+        var plat = fsio_gp(st.share(), "platform").as_str()
+        var existing_dest = fsio_gp(st.share(), "existingDestination").as_bool()
+        var internals = fsio_gp(st.share(), "internals")
+        if cia {
+            var lf = fsio_gp(internals.share(), "linkFile")
+            var p = JsVal.of_undefined()
+            if lf.tag() == TAG_FUNC {
+                p = promise_resolve(fsio_call_2(lf, internals, JsVal.of_str(tmp_p), JsVal.of_str(abs_p)))
+            } else {
+                p = fsio_host_link(tmp_p, abs_p)
+            }
+            return promise_then(p, fsio_mk_cb("wfa_commit_cleanup", st.share()), fsio_mk_cb("wfa_link_err", st))
+        }
+        if plat == "win32" && existing_dest {
+            var rf = fsio_gp(internals.share(), "replaceFile")
+            var p = JsVal.of_undefined()
+            if rf.tag() == TAG_FUNC {
+                p = promise_resolve(fsio_call_2(rf, internals, JsVal.of_str(abs_p), JsVal.of_str(tmp_p)))
+            } else {
+                p = replace_file_win32(abs_p, tmp_p)
+            }
+            return promise_then(p, fsio_mk_cb("wfa_commit_cleanup", st.share()), fsio_mk_cb("wfa_replace_err", st))
+        }
+        return promise_then(fsio_host_rename(tmp_p, abs_p), fsio_mk_cb("wfa_commit_cleanup", st.share()), fsio_mk_cb("wfa_err", st))
+    }
+    if op == "wfa_link_err" {
+        return promise_then(fsio_throw_guarded_create_failure(st.share(), fsio_arg(args, 0)), JsVal.of_undefined(), fsio_mk_cb("wfa_err", st))
+    }
+    if op == "wfa_replace_err" {
+        var err = fsio_arg(args, 0)
+        if !fsio_is_enoent(err.share()) {
+            return fsio_cleanup_on_write_err(st, err)
+        }
+        var abs_p = fsio_gp(st.share(), "absPath").as_str()
+        var tmp_p = fsio_gp(st.share(), "tempPath").as_str()
+        return promise_then(fsio_host_rename(tmp_p, abs_p), fsio_mk_cb("wfa_commit_cleanup", st.share()), fsio_mk_cb("wfa_err", st))
+    }
+    if op == "wfa_commit_cleanup" {
+        var rm_fn = fsio_gp(st.share(), "removeStagingDir")
+        var sdir = fsio_gp(st, "stagingDir").as_str()
+        return promise_then(
+            promise_resolve(fsio_call_1(rm_fn, JsVal.of_undefined(), JsVal.of_str(sdir))),
+            fsio_mk_cb("wfa_done_ok", JsVal.of_undefined()),
+            fsio_mk_cb("wfa_done_ok", JsVal.of_undefined()),
+        )
+    }
+    if op == "wfa_done_ok" {
+        return JsVal.of_undefined()
+    }
+    if op == "wfa_err" {
+        return fsio_cleanup_on_write_err(st, fsio_arg(args, 0))
+    }
+    if op == "wfa_after_close_err" {
+        var rm_fn = fsio_gp(st.share(), "removeStagingDir")
+        var sdir = fsio_gp(st.share(), "stagingDir").as_str()
+        return promise_then(
+            promise_resolve(fsio_call_1(rm_fn, JsVal.of_undefined(), JsVal.of_str(sdir))),
+            fsio_mk_cb("wfa_rethrow_orig", st.share()),
+            fsio_mk_cb("wfa_cleanup_failed", st),
+        )
+    }
+    if op == "wfa_close_failed" {
+        var orig = fsio_gp(st.share(), "pendingFailure")
+        var disp = fsio_gp(st.share(), "displayPath").as_str()
+        var opts = JsVal.of_object()
+        opts.set_str("cause", orig.share())
+        var combined = fs_error_create("write failed (" + fsio_err_msg(orig) + ") and temp close failed (" + fsio_err_msg(fsio_arg(args, 0)) + ")", "FS_NOT_FOUND", opts)
+        st.set_str("pendingFailure", combined)
+        var _d = disp
+        var rm_fn = fsio_gp(st.share(), "removeStagingDir")
+        var sdir = fsio_gp(st.share(), "stagingDir").as_str()
+        return promise_then(
+            promise_resolve(fsio_call_1(rm_fn, JsVal.of_undefined(), JsVal.of_str(sdir))),
+            fsio_mk_cb("wfa_rethrow_orig", st.share()),
+            fsio_mk_cb("wfa_cleanup_failed", st),
+        )
+    }
+    if op == "wfa_rethrow_orig" {
+        return promise_reject(fsio_gp(st, "pendingFailure"))
+    }
+    if op == "wfa_cleanup_failed" {
+        var orig = fsio_gp(st, "pendingFailure")
+        var opts = JsVal.of_object()
+        opts.set_str("cause", orig.share())
+        return promise_reject(fs_error_create("write failed (" + fsio_err_msg(orig) + ") and temp cleanup failed (" + fsio_err_msg(fsio_arg(args, 0)) + ")", "FS_NOT_FOUND", opts))
+    }
+    if op == "gcf_ok" {
+        var existing = fsio_arg(args, 0)
+        var orig = fsio_gp(st.share(), "origErr")
+        var disp = fsio_gp(st, "displayPath").as_str()
+        var opts = JsVal.of_object()
+        opts.set_str("cause", orig)
+        if fsio_path_type(existing) != "file" {
+            return promise_reject(fs_error_create("cannot write \"" + disp + "\": not a regular file", "FS_NOT_REGULAR_FILE", opts))
+        }
+        return promise_reject(fs_error_create("cannot overwrite existing \"" + disp + "\" without reading it first", "FS_NOT_OBSERVED", opts))
+    }
+    if op == "gcf_err" {
+        var meta_err = fsio_arg(args, 0)
+        var orig = fsio_gp(st.share(), "origErr")
+        var disp = fsio_gp(st, "displayPath").as_str()
+        if !fsio_is_enoent(meta_err.share()) && !fsio_is_enotdir(meta_err.share()) {
+            var mopts = JsVal.of_object()
+            mopts.set_str("cause", meta_err.share())
+            return promise_reject(fs_error_create("cannot write \"" + disp + "\": " + fsio_err_msg(meta_err), "FS_IO_ERROR", mopts))
+        }
+        var oopts = JsVal.of_object()
+        oopts.set_str("cause", orig.share())
+        if fsio_is_eexist(orig.share()) {
+            return promise_reject(fs_error_create("cannot overwrite existing \"" + disp + "\" without reading it first", "FS_NOT_OBSERVED", oopts))
+        }
+        return promise_reject(fs_error_create("cannot write \"" + disp + "\": " + fsio_err_msg(orig), "FS_IO_ERROR", oopts))
+    }
+    if op == "rm_err" {
+        var err = fsio_arg(args, 0)
+        var disp = st.as_str()
+        var code = "FS_IO_ERROR"
+        if fsio_is_permission_err(err.share()) { code = "FS_PERMISSION_DENIED" }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        return promise_reject(fs_error_create("cannot delete \"" + disp + "\": " + fsio_err_msg(err), code, opts))
+    }
+    if op == "rfe_err" {
+        var err = fsio_arg(args, 0)
+        if fsio_is_abort_err(err.share()) {
+            return promise_reject(fs_error_create("edit aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        return promise_reject(fs_error_from_errno("edit", fsio_gp(st, "displayPath").as_str(), err))
+    }
+    if op == "rfe_ok" {
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            return promise_reject(fs_error_create("edit aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var buf = fsio_arg(args, 0)
+        var disp = fsio_gp(st, "displayPath").as_str()
+        if fsio_bytes_has_zero(buf.share(), buf.arr_len()) {
+            return promise_reject(fs_error_create("cannot edit \"" + disp + "\": binary file", "FS_NOT_TEXT", JsVal.of_undefined()))
+        }
+        try {
+            var raw = fsio_decode_utf8_fatal(buf, "edit", disp, false, JsVal.of_array())
+            var out = JsVal.of_object()
+            out.set_str("content", JsVal.of_str(normalize_line_endings(raw.clone())))
+            out.set_str("lineEndings", JsVal.of_str(fsio_detect_line_endings(raw)))
+            return out
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "rtd_soft_err" {
+        var err = fsio_arg(args, 0)
+        if is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        if err.tag() == TAG_OBJECT && fsio_gp(err.share(), "code").tag() == TAG_STR {
+            return JsVal.of_null()
+        }
+        return promise_reject(err)
+    }
+    if op == "rtd_open_ok" {
+        var handle = fsio_arg(args, 0)
+        st.set_str("handle", handle.share())
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            st.set_str("pendingErr", fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+            return promise_then(promise_resolve(fsio_call_0(fsio_gp(handle.share(), "close"), handle)), fsio_mk_cb("rtd_close_reject", st), fsio_mk_cb("rtd_close_reject", st))
+        }
+        var stat_fn = fsio_gp(handle.share(), "stat")
+        return promise_then(promise_resolve(fsio_call_0(stat_fn, handle)), fsio_mk_cb("rtd_stat_ok", st.share()), fsio_mk_cb("rtd_close_soft", st))
+    }
+    if op == "rtd_close_reject" {
+        return promise_reject(fsio_gp(st, "pendingErr"))
+    }
+    if op == "rtd_close_soft" {
+        var err = fsio_arg(args, 0)
+        var handle = fsio_gp(st.share(), "handle")
+        st.set_str("pendingErr", err)
+        var close_fn = fsio_gp(handle.share(), "close")
+        return promise_then(promise_resolve(fsio_call_0(close_fn, handle)), fsio_mk_cb("rtd_after_soft_close", st.share()), fsio_mk_cb("rtd_after_soft_close", st))
+    }
+    if op == "rtd_after_soft_close" {
+        var err = fsio_gp(st, "pendingErr")
+        if is_fs_error(err.share()) { return promise_reject(err) }
+        if err.tag() == TAG_OBJECT && fsio_gp(err.share(), "code").tag() == TAG_STR { return JsVal.of_null() }
+        return promise_reject(err)
+    }
+    if op == "rtd_stat_ok" {
+        var info = fsio_arg(args, 0)
+        var handle = fsio_gp(st.share(), "handle")
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            st.set_str("pendingErr", fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+            return promise_then(promise_resolve(fsio_call_0(fsio_gp(handle.share(), "close"), handle)), fsio_mk_cb("rtd_close_reject", st), fsio_mk_cb("rtd_close_reject", st))
+        }
+        var max_b = fsio_gp(st.share(), "maxBytes").as_f64()
+        var sz = fsio_gp(info.share(), "size").as_f64()
+        if fsio_path_type(info) != "file" || sz >= max_b {
+            return promise_then(promise_resolve(fsio_call_0(fsio_gp(handle.share(), "close"), handle)), fsio_mk_cb("rtd_return_null", JsVal.of_undefined()), fsio_mk_cb("rtd_return_null", JsVal.of_undefined()))
+        }
+        st.set_str("openedSize", JsVal.of_float(sz))
+        st.set_str("buf", JsVal.of_array())
+        return fsio_dispatch("rtd_read_step", st, _this, List<JsVal>.new())
+    }
+    if op == "rtd_return_null" {
+        return JsVal.of_null()
+    }
+    if op == "rtd_read_step" {
+        var handle = fsio_gp(st.share(), "handle")
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            st.set_str("pendingErr", fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+            return promise_then(promise_resolve(fsio_call_0(fsio_gp(handle.share(), "close"), handle)), fsio_mk_cb("rtd_close_reject", st), fsio_mk_cb("rtd_close_reject", st))
+        }
+        var buf = fsio_gp(st.share(), "buf")
+        var opened = fsio_gp(st.share(), "openedSize").as_f64()
+        var target_len = opened + 1.0d
+        var rem = target_len - buf.arr_len().to(f64)
+        if rem <= 0.0d {
+            return promise_then(promise_resolve(fsio_call_0(fsio_gp(handle.share(), "close"), handle)), fsio_mk_cb("rtd_finish", st.share()), fsio_mk_cb("rtd_close_soft", st))
+        }
+        var chunk_len = rem.to(int)
+        if chunk_len > DIFF_BASIS_READ_CHUNK_BYTES { chunk_len = DIFF_BASIS_READ_CHUNK_BYTES }
+        var read_fn = fsio_gp(handle.share(), "read")
+        return promise_then(promise_resolve(fsio_call_2(read_fn, handle, JsVal.of_int(buf.arr_len()), JsVal.of_int(chunk_len))), fsio_mk_cb("rtd_read_chunk_ok", st.share()), fsio_mk_cb("rtd_close_soft", st))
+    }
+    if op == "rtd_read_chunk_ok" {
+        var res = fsio_arg(args, 0)
+        var bytes = fsio_gp(res, "bytes")
+        var buf = fsio_gp(st.share(), "buf")
+        if bytes.tag() == TAG_ARRAY && bytes.arr_len() > 0 {
+            var i = 0
+            while i < bytes.arr_len() {
+                buf.arr_push(bytes.arr_get(i))
+                i = i + 1
+            }
+            return fsio_dispatch("rtd_read_step", st, _this, List<JsVal>.new())
+        }
+        var handle = fsio_gp(st.share(), "handle")
+        return promise_then(promise_resolve(fsio_call_0(fsio_gp(handle.share(), "close"), handle)), fsio_mk_cb("rtd_finish", st.share()), fsio_mk_cb("rtd_close_soft", st))
+    }
+    if op == "rtd_finish" {
+        if fsio_is_aborted(fsio_gp(st.share(), "signal")) {
+            return promise_reject(fs_error_create("read aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        var buf = fsio_gp(st.share(), "buf")
+        var opened = fsio_gp(st, "openedSize").as_f64()
+        if buf.arr_len().to(f64) != opened {
+            return JsVal.of_null()
+        }
+        if fsio_bytes_has_zero(buf.share(), buf.arr_len()) {
+            return JsVal.of_null()
+        }
+        try {
+            return JsVal.of_str(normalize_line_endings(fsio_decode_utf8_fatal(buf, "read", "", false, JsVal.of_array())))
+        } catch _m {
+            return JsVal.of_null()
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+type FsioCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return fsio_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FsioCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn fsio_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), FsioCb { op: op, st: st })
+}
+
+// --- Reusable deterministic in-memory host FS seam for specs & tests ---
+
+fn mem_err(code Str, msg Str) JsVal {
+    return fsio_make_errno_err(code, msg)
+}
+
+fn mem_get_entry(nodes JsVal, p Str) JsVal {
+    var keys = nodes.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == p {
+            return fsio_gp(nodes, p)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn mem_has(nodes JsVal, p Str) bool {
+    return mem_get_entry(nodes, p).tag() == TAG_OBJECT
+}
+
+fn mem_set_entry(nodes JsVal, p Str, entry JsVal) void {
+    nodes.set_str(p, entry)
+}
+
+fn mem_delete_entry(nodes JsVal, p Str) void {
+    nodes.set_str(p, JsVal.of_undefined())
+}
+
+fn mem_make_stat(entry JsVal) JsVal {
+    var kind = fsio_gp(entry.share(), "kind").as_str()
+    var info = JsVal.of_object()
+    info.set_str("dev", fsio_gp(entry.share(), "dev"))
+    info.set_str("ino", fsio_gp(entry.share(), "ino"))
+    info.set_str("mode", fsio_gp(entry.share(), "mode"))
+    info.set_str("mtimeNs", fsio_gp(entry.share(), "mtimeNs"))
+    info.set_str("ctimeNs", fsio_gp(entry.share(), "ctimeNs"))
+    var bytes = fsio_gp(entry.share(), "bytes")
+    if bytes.tag() == TAG_ARRAY {
+        info.set_str("size", JsVal.of_int(bytes.arr_len()))
+    } else {
+        info.set_str("size", JsVal.of_int(0))
+    }
+    info.set_str("isFile", JsVal.of_bool(kind == "file"))
+    info.set_str("isDirectory", JsVal.of_bool(kind == "directory"))
+    info.set_str("isSymbolicLink", JsVal.of_bool(kind == "symlink"))
+    return info
+}
+
+fn mem_next_ino(state JsVal) int {
+    var n = fsio_gp(state.share(), "nextIno").as_int()
+    state.set_str("nextIno", JsVal.of_int(n + 1))
+    return n
+}
+
+fn mem_next_tick(state JsVal) f64 {
+    var n = fsio_gp(state.share(), "nextTick").as_f64()
+    state.set_str("nextTick", JsVal.of_float(n + 1000.0d))
+    return n
+}
+
+fn mem_resolve_link(nodes JsVal, p Str, follow_last bool, depth int) JsVal {
+    if depth > 16 {
+        return promise_reject(mem_err("ELOOP", "too many levels of symbolic links"))
+    }
+    // Check ancestors for symlinks or non-directory segments
+    var norm = p.clone()
+    if !fsio_is_absolute(norm.clone()) {
+        norm = fsio_resolve(fsio_host_cwd(), norm)
+    }
+    var direct = mem_get_entry(nodes.share(), norm.clone())
+    if direct.tag() == TAG_OBJECT {
+        if follow_last && fsio_gp(direct.share(), "kind").as_str() == "symlink" {
+            var target = fsio_gp(direct, "target").as_str()
+            var next_p = target.clone()
+            if !fsio_is_absolute(target.clone()) {
+                next_p = fsio_resolve(fsio_dirname(norm), target)
+            }
+            return mem_resolve_link(nodes, next_p, true, depth + 1)
+        }
+        return promise_resolve(JsVal.of_str(norm))
+    }
+    // Walk up to detect ENOTDIR (regular file ancestor) or symlink ancestor
+    var cur = fsio_dirname(norm.clone())
+    var tail = fsio_basename(norm.clone())
+    var safety = 0
+    while safety < 64 {
+        safety = safety + 1
+        var e = mem_get_entry(nodes.share(), cur.clone())
+        if e.tag() == TAG_OBJECT {
+            var k = fsio_gp(e.share(), "kind").as_str()
+            if k == "file" {
+                return promise_reject(mem_err("ENOTDIR", "not a directory: " + cur))
+            }
+            if k == "symlink" {
+                var target = fsio_gp(e, "target").as_str()
+                var base_dir = target.clone()
+                if !fsio_is_absolute(target.clone()) {
+                    base_dir = fsio_resolve(fsio_dirname(cur), target)
+                }
+                return mem_resolve_link(nodes, fsio_join(base_dir, tail), follow_last, depth + 1)
+            }
+            break
+        }
+        var par = fsio_dirname(cur.clone())
+        if par == cur { break }
+        tail = fsio_join(fsio_basename(cur), tail)
+        cur = par
+    }
+    return promise_reject(mem_err("ENOENT", "no such file or directory: " + norm))
+}
+
+fn mem_ensure_dir(state JsVal, nodes JsVal, dir Str) void {
+    if mem_has(nodes.share(), dir.clone()) { return }
+    var par = fsio_dirname(dir.clone())
+    if par != dir {
+        mem_ensure_dir(state.share(), nodes.share(), par)
+    }
+    var e = JsVal.of_object()
+    e.set_str("kind", JsVal.of_str("directory"))
+    e.set_str("dev", JsVal.of_int(1))
+    e.set_str("ino", JsVal.of_int(mem_next_ino(state.share())))
+    e.set_str("mode", JsVal.of_int(493))
+    e.set_str("mtimeNs", JsVal.of_float(mem_next_tick(state.share())))
+    e.set_str("ctimeNs", JsVal.of_float(mem_next_tick(state)))
+    mem_set_entry(nodes, dir, e)
+}
+
+fn mem_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    var nodes = fsio_gp(st.share(), "nodes")
+    if op == "homedir" { return fsio_gp(st, "homedir") }
+    if op == "cwd" { return fsio_gp(st, "cwd") }
+    if op == "randomUUID" {
+        var n = fsio_gp(st.share(), "nextUuid").as_int()
+        st.set_str("nextUuid", JsVal.of_int(n + 1))
+        return JsVal.of_str("00000000-0000-4000-8000-" + n.to(Str))
+    }
+    if op == "realpath" {
+        return mem_resolve_link(nodes, fsio_arg(args, 0).as_str(), true, 0)
+    }
+    if op == "stat" {
+        var p = fsio_arg(args, 0).as_str()
+        return promise_then(mem_resolve_link(nodes.share(), p, true, 0), mem_mk_cb("stat_resolved", st), JsVal.of_undefined())
+    }
+    if op == "stat_resolved" {
+        var rp = fsio_arg(args, 0).as_str()
+        var e = mem_get_entry(nodes, rp.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "no such file or directory: " + rp)) }
+        return promise_resolve(mem_make_stat(e))
+    }
+    if op == "lstat" {
+        var p = fsio_arg(args, 0).as_str()
+        var e = mem_get_entry(nodes.share(), p.clone())
+        if e.tag() != TAG_OBJECT {
+            // Check ENOTDIR ancestor
+            var par = fsio_dirname(p.clone())
+            if par != p {
+                var pe = mem_get_entry(nodes, par)
+                if pe.tag() == TAG_OBJECT && fsio_gp(pe, "kind").as_str() == "file" {
+                    return promise_reject(mem_err("ENOTDIR", "not a directory: " + p))
+                }
+            }
+            return promise_reject(mem_err("ENOENT", "no such file or directory: " + p))
+        }
+        return promise_resolve(mem_make_stat(e))
+    }
+    if op == "readdir" {
+        var dir = fsio_arg(args, 0).as_str()
+        var e = mem_get_entry(nodes.share(), dir.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "no such directory: " + dir)) }
+        if fsio_gp(e, "kind").as_str() != "directory" { return promise_reject(mem_err("ENOTDIR", "not a directory: " + dir)) }
+        var prefix = dir.clone()
+        if !fsio_ends_with(prefix.clone(), fsio_sep()) { prefix = prefix + fsio_sep() }
+        var keys = nodes.own_enumerable_string_keys()
+        var out = JsVal.of_array()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            if fsio_starts_with(k.clone(), prefix.clone()) && k.len() > prefix.len() {
+                var val = mem_get_entry(nodes.share(), k.clone())
+                if val.tag() == TAG_OBJECT {
+                    var rest = k.slice(prefix.len(), k.len()).to(Str)
+                    if fsio_index_of(rest.clone(), "/", 0) < 0 && fsio_index_of(rest.clone(), "\\", 0) < 0 {
+                        out.arr_push(JsVal.of_str(rest))
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return promise_resolve(out)
+    }
+    if op == "mkdir" {
+        var p = fsio_arg(args, 0).as_str()
+        var opts = fsio_arg(args, 1)
+        var recursive = fsio_gp(opts, "recursive").tag() == TAG_BOOL && fsio_gp(opts, "recursive").as_bool()
+        if mem_has(nodes.share(), p.clone()) {
+            if recursive { return promise_resolve(JsVal.of_undefined()) }
+            return promise_reject(mem_err("EEXIST", "file already exists: " + p))
+        }
+        if recursive {
+            mem_ensure_dir(st, nodes, p)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var par = fsio_dirname(p.clone())
+        if !mem_has(nodes.share(), par) {
+            return promise_reject(mem_err("ENOENT", "parent missing: " + p))
+        }
+        var e = JsVal.of_object()
+        e.set_str("kind", JsVal.of_str("directory"))
+        e.set_str("dev", JsVal.of_int(1))
+        e.set_str("ino", JsVal.of_int(mem_next_ino(st.share())))
+        e.set_str("mode", JsVal.of_int(493))
+        e.set_str("mtimeNs", JsVal.of_float(mem_next_tick(st.share())))
+        e.set_str("ctimeNs", JsVal.of_float(mem_next_tick(st)))
+        mem_set_entry(nodes, p, e)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "chmod" {
+        var p = fsio_arg(args, 0).as_str()
+        var mode = fsio_arg(args, 1).as_int()
+        var e = mem_get_entry(nodes, p.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "missing: " + p)) }
+        e.set_str("mode", JsVal.of_int(mode))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "readFile" {
+        var p = fsio_arg(args, 0).as_str()
+        var sig = fsio_arg(args, 1)
+        if fsio_is_aborted(sig) {
+            var ae = new_error_with_stack("aborted", "AbortError: aborted")
+            ae.set_str("name", JsVal.of_str("AbortError"))
+            return promise_reject(ae)
+        }
+        var e = mem_get_entry(nodes, p.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "missing: " + p)) }
+        if fsio_gp(e.share(), "kind").as_str() != "file" { return promise_reject(mem_err("EISDIR", "is a directory: " + p)) }
+        var bytes = fsio_gp(e, "bytes")
+        var copy = JsVal.of_array()
+        var i = 0
+        while i < bytes.arr_len() {
+            copy.arr_push(bytes.arr_get(i))
+            i = i + 1
+        }
+        return promise_resolve(copy)
+    }
+    if op == "readRange" {
+        var p = fsio_arg(args, 0).as_str()
+        var off = fsio_arg(args, 1).as_f64().to(int)
+        var end_inc = fsio_arg(args, 2).as_f64().to(int)
+        var sig = fsio_arg(args, 3)
+        if fsio_is_aborted(sig) {
+            var ae = new_error_with_stack("aborted", "AbortError: aborted")
+            ae.set_str("name", JsVal.of_str("AbortError"))
+            return promise_reject(ae)
+        }
+        var e = mem_get_entry(nodes, p.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "missing: " + p)) }
+        var bytes = fsio_gp(e, "bytes")
+        var out = JsVal.of_array()
+        var i = off
+        if i < 0 { i = 0 }
+        var lim = end_inc + 1
+        if bytes.arr_len() < lim { lim = bytes.arr_len() }
+        while i < lim {
+            out.arr_push(bytes.arr_get(i))
+            i = i + 1
+        }
+        return promise_resolve(out)
+    }
+    if op == "open" {
+        var p = fsio_arg(args, 0).as_str()
+        var flags = fsio_arg(args, 1).as_str()
+        var mode = fsio_arg(args, 2).as_int()
+        if flags == "r" {
+            var e = mem_get_entry(nodes, p.clone())
+            if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "missing: " + p)) }
+            var hst = JsVal.of_object()
+            hst.set_str("state", st)
+            hst.set_str("path", JsVal.of_str(p))
+            hst.set_str("entry", e)
+            var h = JsVal.of_object()
+            h.set_str("stat", mem_mk_cb("fh_stat", hst.share()))
+            h.set_str("read", mem_mk_cb("fh_read", hst.share()))
+            h.set_str("close", mem_mk_cb("fh_close", hst))
+            return promise_resolve(h)
+        }
+        if flags == "wx" {
+            if mem_has(nodes.share(), p.clone()) { return promise_reject(mem_err("EEXIST", "exists: " + p)) }
+            var e = JsVal.of_object()
+            e.set_str("kind", JsVal.of_str("file"))
+            e.set_str("dev", JsVal.of_int(1))
+            e.set_str("ino", JsVal.of_int(mem_next_ino(st.share())))
+            e.set_str("mode", JsVal.of_int(mode))
+            e.set_str("bytes", JsVal.of_array())
+            e.set_str("mtimeNs", JsVal.of_float(mem_next_tick(st.share())))
+            e.set_str("ctimeNs", JsVal.of_float(mem_next_tick(st.share())))
+            mem_set_entry(nodes, p.clone(), e.share())
+            var hst = JsVal.of_object()
+            hst.set_str("state", st)
+            hst.set_str("path", JsVal.of_str(p))
+            hst.set_str("entry", e)
+            var h = JsVal.of_object()
+            h.set_str("chmod", mem_mk_cb("fh_chmod", hst.share()))
+            h.set_str("writeFile", mem_mk_cb("fh_write", hst.share()))
+            h.set_str("sync", mem_mk_cb("fh_close", hst.share()))
+            h.set_str("close", mem_mk_cb("fh_close", hst))
+            return promise_resolve(h)
+        }
+        return promise_reject(mem_err("EINVAL", "unsupported flags: " + flags))
+    }
+    if op == "fh_stat" { return promise_resolve(mem_make_stat(fsio_gp(st, "entry"))) }
+    if op == "fh_read" {
+        var off = fsio_arg(args, 0).as_int()
+        var len = fsio_arg(args, 1).as_int()
+        var bytes = fsio_gp(fsio_gp(st, "entry"), "bytes")
+        var out = JsVal.of_array()
+        var i = off
+        var lim = off + len
+        if bytes.arr_len() < lim { lim = bytes.arr_len() }
+        while i < lim {
+            out.arr_push(bytes.arr_get(i))
+            i = i + 1
+        }
+        var res = JsVal.of_object()
+        res.set_str("bytes", out.share())
+        res.set_str("bytesRead", JsVal.of_int(out.arr_len()))
+        return promise_resolve(res)
+    }
+    if op == "fh_chmod" {
+        fsio_gp(st, "entry").set_str("mode", fsio_arg(args, 0))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "fh_write" {
+        var content = fsio_arg(args, 0).as_str()
+        var opts = fsio_arg(args, 1)
+        if fsio_is_aborted(fsio_gp(opts, "signal")) {
+            var ae = new_error_with_stack("aborted", "AbortError: aborted")
+            ae.set_str("name", JsVal.of_str("AbortError"))
+            return promise_reject(ae)
+        }
+        var e = fsio_gp(st.share(), "entry")
+        e.set_str("bytes", fsio_encode_utf8(content))
+        var parent_st = fsio_gp(st, "state")
+        e.set_str("mtimeNs", JsVal.of_float(mem_next_tick(parent_st.share())))
+        e.set_str("ctimeNs", JsVal.of_float(mem_next_tick(parent_st)))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "fh_close" { return promise_resolve(JsVal.of_undefined()) }
+    if op == "link" {
+        var src = fsio_arg(args, 0).as_str()
+        var dst = fsio_arg(args, 1).as_str()
+        if mem_has(nodes.share(), dst.clone()) { return promise_reject(mem_err("EEXIST", "exists: " + dst)) }
+        var e = mem_get_entry(nodes.share(), src.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "missing: " + src)) }
+        mem_set_entry(nodes, dst, e)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "rename" {
+        var src = fsio_arg(args, 0).as_str()
+        var dst = fsio_arg(args, 1).as_str()
+        var e = mem_get_entry(nodes.share(), src.clone())
+        if e.tag() != TAG_OBJECT { return promise_reject(mem_err("ENOENT", "missing: " + src)) }
+        mem_set_entry(nodes.share(), dst, e)
+        mem_delete_entry(nodes, src)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "rm" {
+        var p = fsio_arg(args, 0).as_str()
+        var opts = fsio_arg(args, 1)
+        var recursive = fsio_gp(opts.share(), "recursive").tag() == TAG_BOOL && fsio_gp(opts.share(), "recursive").as_bool()
+        var force = fsio_gp(opts, "force").tag() == TAG_BOOL && fsio_gp(opts, "force").as_bool()
+        var e = mem_get_entry(nodes.share(), p.clone())
+        if e.tag() != TAG_OBJECT {
+            if force { return promise_resolve(JsVal.of_undefined()) }
+            return promise_reject(mem_err("ENOENT", "missing: " + p))
+        }
+        if fsio_gp(e, "kind").as_str() == "directory" && !recursive {
+            return promise_reject(mem_err("EISDIR", "is a directory: " + p))
+        }
+        mem_delete_entry(nodes.share(), p.clone())
+        if recursive {
+            var prefix = p.clone()
+            if !fsio_ends_with(prefix.clone(), fsio_sep()) { prefix = prefix + fsio_sep() }
+            var keys = nodes.own_enumerable_string_keys()
+            var i = 0
+            while i < keys.len() {
+                var k = keys.get(i).clone()
+                if fsio_starts_with(k.clone(), prefix.clone()) {
+                    mem_delete_entry(nodes.share(), k)
+                }
+                i = i + 1
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type MemCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mem_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MemCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mem_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), MemCb { op: op, st: st })
+}
+
+/// Create a deterministic in-memory host FS seam (`set_fs_host(host)`).
+pub fn create_memory_fs_host(opts JsVal) JsVal {
+    var platform = "linux"
+    var homedir = "/home/user"
+    var cwd = "/ws"
+    var pid = 1000
+    var pv = fsio_gp(opts.share(), "platform")
+    if pv.tag() == TAG_STR { platform = pv.as_str() }
+    var hv = fsio_gp(opts.share(), "homedir")
+    if hv.tag() == TAG_STR { homedir = hv.as_str() }
+    var cv = fsio_gp(opts.share(), "cwd")
+    if cv.tag() == TAG_STR { cwd = cv.as_str() }
+    var iv = fsio_gp(opts, "pid")
+    if iv.tag() == TAG_INT { pid = iv.as_int() }
+
+    var nodes = JsVal.of_object()
+    var root = "/"
+    if platform == "win32" { root = "C:\\" }
+    var root_e = JsVal.of_object()
+    root_e.set_str("kind", JsVal.of_str("directory"))
+    root_e.set_str("dev", JsVal.of_int(1))
+    root_e.set_str("ino", JsVal.of_int(1))
+    root_e.set_str("mode", JsVal.of_int(493))
+    root_e.set_str("mtimeNs", JsVal.of_float(1000.0d))
+    root_e.set_str("ctimeNs", JsVal.of_float(1000.0d))
+    mem_set_entry(nodes.share(), root, root_e)
+
+    var st = JsVal.of_object()
+    st.set_str("nodes", nodes)
+    st.set_str("homedir", JsVal.of_str(homedir))
+    st.set_str("cwd", JsVal.of_str(cwd))
+    st.set_str("nextIno", JsVal.of_int(2))
+    st.set_str("nextTick", JsVal.of_float(2000.0d))
+    st.set_str("nextUuid", JsVal.of_int(1))
+
+    var host = JsVal.of_object()
+    host.set_str("platform", JsVal.of_str(platform))
+    host.set_str("pid", JsVal.of_int(pid))
+    host.set_str("nodes", fsio_gp(st.share(), "nodes"))
+    host.set_str("state", st.share())
+    host.set_str("homedir", mem_mk_cb("homedir", st.share()))
+    host.set_str("cwd", mem_mk_cb("cwd", st.share()))
+    host.set_str("randomUUID", mem_mk_cb("randomUUID", st.share()))
+    host.set_str("realpath", mem_mk_cb("realpath", st.share()))
+    host.set_str("stat", mem_mk_cb("stat", st.share()))
+    host.set_str("lstat", mem_mk_cb("lstat", st.share()))
+    host.set_str("readdir", mem_mk_cb("readdir", st.share()))
+    host.set_str("mkdir", mem_mk_cb("mkdir", st.share()))
+    host.set_str("chmod", mem_mk_cb("chmod", st.share()))
+    host.set_str("readFile", mem_mk_cb("readFile", st.share()))
+    host.set_str("readRange", mem_mk_cb("readRange", st.share()))
+    host.set_str("open", mem_mk_cb("open", st.share()))
+    host.set_str("link", mem_mk_cb("link", st.share()))
+    host.set_str("rename", mem_mk_cb("rename", st.share()))
+    host.set_str("rm", mem_mk_cb("rm", st))
+    return host
+}

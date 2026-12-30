@@ -1,0 +1,45 @@
+import {
+  applyLiteralEdit,
+  expandHomePrefix,
+  listDirectory,
+  localDisplayPath,
+  normalizeLineEndings,
+  probe,
+  probeNoFollow,
+  readByteWindow,
+  readForEdit,
+  readTextForDiff,
+  readWholeBytes,
+  readWholeText,
+  removeFile,
+  resolveLocalTarget,
+  restoreLineEndings,
+  streamWholeText,
+  writeFileAtomic,
+} from './rc/packages/fs/fs-local/src/fsio.ts'
+import type { FsIoInternals, LineEndings, LocalDirEntry, LocalTarget, PathInfo, PathLinkInfo } from './rc/packages/fs/fs-local/src/fsio.ts'
+import { copyFileDaclWin32, readFileDaclWin32, replaceFileWin32 } from './rc/packages/fs/fs-local/src/win32.ts'
+
+export const _fns = [
+  expandHomePrefix,
+  localDisplayPath,
+  resolveLocalTarget,
+  probe,
+  probeNoFollow,
+  listDirectory,
+  readWholeText,
+  readWholeBytes,
+  readByteWindow,
+  streamWholeText,
+  writeFileAtomic,
+  removeFile,
+  readForEdit,
+  readTextForDiff,
+  applyLiteralEdit,
+  normalizeLineEndings,
+  restoreLineEndings,
+  readFileDaclWin32,
+  copyFileDaclWin32,
+  replaceFileWin32,
+]
+export type _Check = [FsIoInternals, LocalTarget, PathInfo, PathLinkInfo, LocalDirEntry, LineEndings]
