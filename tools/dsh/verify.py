@@ -10496,7 +10496,7 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         expected_case_steps=(
             ("case_1_errors_and_image_error", (1, 2)),
             ("case_2_diff_and_meta_helpers", (1, 2)),
-            ("case_3_target_mutation_and_sandbox", (1, 2)),
+            ("case_3_target_mutation_and_sandbox", (1, 2, 3)),
         ),
     ),
     "201": PlanSpec(

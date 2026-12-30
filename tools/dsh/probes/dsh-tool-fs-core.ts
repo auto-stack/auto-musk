@@ -139,6 +139,17 @@ async function case3TargetMutationAndSandbox(): Promise<void> {
     deniedHasSandbox: denied.message.includes('[sandbox: workspace-write]'),
     passCode: pass.code,
   })
+  const unsandboxed = new FsSandboxController({
+    fs: { sandboxMode: undefined },
+    get: () => undefined,
+  } as never)
+  const emptySpErr = await captureAsyncErr(() => unsandboxed.resolvePolicy('write', { sandbox_permissions: '', justification: 'need' }, { signal: ac.signal } as never))
+  const unavailErr = await captureAsyncErr(() => unsandboxed.resolvePolicy('write', { sandbox_permissions: 'danger-full-access', justification: 'need' }, { signal: ac.signal } as never))
+  emit(cid, 3, {
+    emptySpName: emptySpErr.name,
+    unavailName: unavailErr.name,
+    unavailHasNoSandbox: unavailErr.message.includes('not available in this composition'),
+  })
   console.log(`CASE_PASS|${cid}`)
 }
 
