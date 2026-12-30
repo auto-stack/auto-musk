@@ -1,0 +1,488 @@
+// Pure Auto `@deepseek-ai/dsh-workspace-changes` content-addressed file capture mirrored from
+// `packages/deliverables/workspace-changes/src/capture.ts`
+// (blob d3ee2dda5dd2a80c6f566281985ccb7837766693) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:crypto` SHA-1 is implemented in pure Auto (FIPS 180-4 with 16-bit `(hi, lo)`
+// half-words to avoid signed 32-bit overflow and bitwise operators). Filesystem calls
+// go through `paths.get_wc_fs_host()` (disclosed in `capture.toml` `[gaps]`).
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use paths.get_wc_fs_host
+use paths.wp_join
+
+const BINARY_PROBE_BYTES int = 8000
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const HEX_LOWER Str = "0123456789abcdef"
+
+// ============================================================================
+// Pure-Auto FIPS 180-4 SHA-1 (u16 [hi, lo] pairs — zero i32 overflow)
+// ============================================================================
+
+fn s1_pow2(e int) int {
+    var r = 1
+    var i = 0
+    while i < e {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn s1_u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn s1_u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn s1_u16_or(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 || (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn s1_u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn s1_rotl_hi(hi int, lo int, n int) int {
+    var p = s1_pow2(n)
+    var q = s1_pow2(16 - n)
+    return ((hi % q) * p) + (lo / q)
+}
+
+fn s1_rotl_lo(hi int, lo int, n int) int {
+    var p = s1_pow2(n)
+    var q = s1_pow2(16 - n)
+    return ((lo % q) * p) + (hi / q)
+}
+
+fn s1_rotr2_hi(hi int, lo int) int {
+    return (hi / 4) + ((lo % 4) * 16384)
+}
+
+fn s1_rotr2_lo(hi int, lo int) int {
+    return (lo / 4) + ((hi % 4) * 16384)
+}
+
+fn s1_add_lo(lo_sum int) int {
+    return lo_sum % 65536
+}
+
+fn s1_add_hi(hi_sum int, lo_sum int) int {
+    return (hi_sum + (lo_sum / 65536)) % 65536
+}
+
+fn s1_u16_hex(v int) Str {
+    var x = v % 65536
+    var n0 = (x / 4096) % 16
+    var n1 = (x / 256) % 16
+    var n2 = (x / 16) % 16
+    var n3 = x % 16
+    return HEX_LOWER.slice(n0, n0 + 1).to(Str) + HEX_LOWER.slice(n1, n1 + 1).to(Str) + HEX_LOWER.slice(n2, n2 + 1).to(Str) + HEX_LOWER.slice(n3, n3 + 1).to(Str)
+}
+
+/// Compute lowercase 40-char FIPS 180-4 SHA-1 digest of a byte list (0..255 ints).
+pub fn sha1_bytes_hex(raw List<int>) Str {
+    var msg = List<int>.new()
+    var i = 0
+    while i < raw.len() {
+        msg.push(raw.get(i) % 256)
+        i = i + 1
+    }
+    var bit_len = msg.len() * 8
+    msg.push(128)
+    while (msg.len() % 64) != 56 {
+        msg.push(0)
+    }
+    // Append 64-bit big-endian bit length (supports up to 536MB safely in i32? Guard high word).
+    msg.push(0)
+    msg.push(0)
+    msg.push(0)
+    msg.push(0)
+    msg.push((bit_len / 16777216) % 256)
+    msg.push((bit_len / 65536) % 256)
+    msg.push((bit_len / 256) % 256)
+    msg.push(bit_len % 256)
+
+    var h0_hi = 0x6745
+    var h0_lo = 0x2301
+    var h1_hi = 0xEFCD
+    var h1_lo = 0xAB89
+    var h2_hi = 0x98BA
+    var h2_lo = 0xDCFE
+    var h3_hi = 0x1032
+    var h3_lo = 0x5476
+    var h4_hi = 0xC3D2
+    var h4_lo = 0xE1F0
+
+    var offset = 0
+    while offset < msg.len() {
+        var w_hi = List<int>.new()
+        var w_lo = List<int>.new()
+        var t = 0
+        while t < 16 {
+            var base = offset + t * 4
+            w_hi.push(msg.get(base) * 256 + msg.get(base + 1))
+            w_lo.push(msg.get(base + 2) * 256 + msg.get(base + 3))
+            t = t + 1
+        }
+        while t < 80 {
+            var x_hi = s1_u16_xor(s1_u16_xor(w_hi.get(t - 3), w_hi.get(t - 8)), s1_u16_xor(w_hi.get(t - 14), w_hi.get(t - 16)))
+            var x_lo = s1_u16_xor(s1_u16_xor(w_lo.get(t - 3), w_lo.get(t - 8)), s1_u16_xor(w_lo.get(t - 14), w_lo.get(t - 16)))
+            w_hi.push(s1_rotl_hi(x_hi, x_lo, 1))
+            w_lo.push(s1_rotl_lo(x_hi, x_lo, 1))
+            t = t + 1
+        }
+        var a_hi = h0_hi
+        var a_lo = h0_lo
+        var b_hi = h1_hi
+        var b_lo = h1_lo
+        var c_hi = h2_hi
+        var c_lo = h2_lo
+        var d_hi = h3_hi
+        var d_lo = h3_lo
+        var e_hi = h4_hi
+        var e_lo = h4_lo
+
+        t = 0
+        while t < 80 {
+            var f_hi = 0
+            var f_lo = 0
+            var k_hi = 0
+            var k_lo = 0
+            if t < 20 {
+                f_hi = s1_u16_or(s1_u16_and(b_hi, c_hi), s1_u16_and(s1_u16_not(b_hi), d_hi))
+                f_lo = s1_u16_or(s1_u16_and(b_lo, c_lo), s1_u16_and(s1_u16_not(b_lo), d_lo))
+                k_hi = 0x5A82
+                k_lo = 0x7999
+            } else if t < 40 {
+                f_hi = s1_u16_xor(s1_u16_xor(b_hi, c_hi), d_hi)
+                f_lo = s1_u16_xor(s1_u16_xor(b_lo, c_lo), d_lo)
+                k_hi = 0x6ED9
+                k_lo = 0xEBA1
+            } else if t < 60 {
+                f_hi = s1_u16_or(s1_u16_or(s1_u16_and(b_hi, c_hi), s1_u16_and(b_hi, d_hi)), s1_u16_and(c_hi, d_hi))
+                f_lo = s1_u16_or(s1_u16_or(s1_u16_and(b_lo, c_lo), s1_u16_and(b_lo, d_lo)), s1_u16_and(c_lo, d_lo))
+                k_hi = 0x8F1B
+                k_lo = 0xBCDC
+            } else {
+                f_hi = s1_u16_xor(s1_u16_xor(b_hi, c_hi), d_hi)
+                f_lo = s1_u16_xor(s1_u16_xor(b_lo, c_lo), d_lo)
+                k_hi = 0xCA62
+                k_lo = 0xC1D6
+            }
+            var r5_hi = s1_rotl_hi(a_hi, a_lo, 5)
+            var r5_lo = s1_rotl_lo(a_hi, a_lo, 5)
+            var sum_lo = r5_lo + f_lo + e_lo + k_lo + w_lo.get(t)
+            var sum_hi = r5_hi + f_hi + e_hi + k_hi + w_hi.get(t)
+            var tmp_lo = s1_add_lo(sum_lo)
+            var tmp_hi = s1_add_hi(sum_hi, sum_lo)
+            e_hi = d_hi
+            e_lo = d_lo
+            d_hi = c_hi
+            d_lo = c_lo
+            var old_b_hi = b_hi
+            var old_b_lo = b_lo
+            c_hi = s1_rotr2_hi(old_b_hi, old_b_lo)
+            c_lo = s1_rotr2_lo(old_b_hi, old_b_lo)
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = tmp_hi
+            a_lo = tmp_lo
+            t = t + 1
+        }
+        var l0 = h0_lo + a_lo
+        h0_hi = s1_add_hi(h0_hi + a_hi, l0)
+        h0_lo = s1_add_lo(l0)
+        var l1 = h1_lo + b_lo
+        h1_hi = s1_add_hi(h1_hi + b_hi, l1)
+        h1_lo = s1_add_lo(l1)
+        var l2 = h2_lo + c_lo
+        h2_hi = s1_add_hi(h2_hi + c_hi, l2)
+        h2_lo = s1_add_lo(l2)
+        var l3 = h3_lo + d_lo
+        h3_hi = s1_add_hi(h3_hi + d_hi, l3)
+        h3_lo = s1_add_lo(l3)
+        var l4 = h4_lo + e_lo
+        h4_hi = s1_add_hi(h4_hi + e_hi, l4)
+        h4_lo = s1_add_lo(l4)
+        offset = offset + 64
+    }
+    return s1_u16_hex(h0_hi) + s1_u16_hex(h0_lo) + s1_u16_hex(h1_hi) + s1_u16_hex(h1_lo) + s1_u16_hex(h2_hi) + s1_u16_hex(h2_lo) + s1_u16_hex(h3_hi) + s1_u16_hex(h3_lo) + s1_u16_hex(h4_hi) + s1_u16_hex(h4_lo)
+}
+
+fn cap_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cap_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cap_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn cap_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn cap_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn cap_err_code(err JsVal) Str {
+    var c = cap_gp(err, "code")
+    if c.tag() == TAG_STR {
+        return c.as_str()
+    }
+    return ""
+}
+
+fn cap_has_nul_in_probe(bytes JsVal) bool {
+    var limit = bytes.arr_len()
+    if limit > BINARY_PROBE_BYTES {
+        limit = BINARY_PROBE_BYTES
+    }
+    var i = 0
+    while i < limit {
+        if bytes.arr_get(i).as_int() == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn cap_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "open_ok" {
+        var handle = cap_arg(args, 0)
+        st.set_str("handle", handle.share())
+        var stat_fn = cap_gp(handle.share(), "stat")
+        return promise_then(
+            promise_resolve(cap_call_0(stat_fn, handle)),
+            cap_mk_cb("stat_ok", st.share()),
+            cap_mk_cb("close_and_reject", st),
+        )
+    }
+    if op == "open_err" {
+        var err = cap_arg(args, 0)
+        if cap_err_code(err.share()) == "ENOENT" {
+            var res = JsVal.of_object()
+            res.set_str("kind", JsVal.of_str("absent"))
+            return res
+        }
+        return promise_reject(err)
+    }
+    if op == "stat_ok" {
+        var info = cap_arg(args, 0)
+        var is_file_v = cap_gp(info.share(), "isFile")
+        var is_f = false
+        if is_file_v.tag() == TAG_FUNC {
+            is_f = cap_call_0(is_file_v, info).as_bool()
+        } else if is_file_v.tag() == TAG_BOOL {
+            is_f = is_file_v.as_bool()
+        }
+        if !is_f {
+            var h_nf = cap_gp(st, "handle")
+            var cf_nf = cap_gp(h_nf.share(), "close")
+            return promise_then(promise_resolve(cap_call_0(cf_nf, h_nf)), cap_mk_cb("ret_undef", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        var h_r = cap_gp(st.share(), "handle")
+        var max_b = cap_gp(st.share(), "maxBytes").as_int()
+        var read_fn = cap_gp(h_r.share(), "readBytes")
+        return promise_then(
+            promise_resolve(cap_call_2(read_fn, h_r, JsVal.of_int(0), JsVal.of_int(max_b + 1))),
+            cap_mk_cb("read_ok", st.share()),
+            cap_mk_cb("close_and_reject", st),
+        )
+    }
+    if op == "read_ok" {
+        var bytes = cap_arg(args, 0)
+        st.set_str("bytes", bytes)
+        var h_c = cap_gp(st.share(), "handle")
+        var cf = cap_gp(h_c.share(), "close")
+        return promise_then(promise_resolve(cap_call_0(cf, h_c)), cap_mk_cb("after_close", st), JsVal.of_undefined())
+    }
+    if op == "after_close" {
+        var bytes = cap_gp(st.share(), "bytes")
+        var max_b = cap_gp(st.share(), "maxBytes").as_int()
+        if bytes.arr_len() > max_b {
+            var ov = JsVal.of_object()
+            ov.set_str("kind", JsVal.of_str("oversized"))
+            return ov
+        }
+        var raw = List<int>.new()
+        var i = 0
+        while i < bytes.arr_len() {
+            raw.push(bytes.arr_get(i).as_int())
+            i = i + 1
+        }
+        var digest = sha1_bytes_hex(raw)
+        var dir = cap_gp(st.share(), "directory").as_str()
+        var file = wp_join(dir.clone(), digest)
+        var is_bin = cap_has_nul_in_probe(bytes.share())
+        st.set_str("file", JsVal.of_str(file))
+        st.set_str("binary", JsVal.of_bool(is_bin))
+        var host = get_wc_fs_host()
+        var mkdir_opts = JsVal.of_object()
+        mkdir_opts.set_str("recursive", JsVal.of_bool(true))
+        return promise_then(
+            promise_resolve(cap_call_2(cap_gp(host.share(), "mkdir"), host, JsVal.of_str(dir), mkdir_opts)),
+            cap_mk_cb("mkdir_ok", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "mkdir_ok" {
+        var host = get_wc_fs_host()
+        var file = cap_gp(st.share(), "file").as_str()
+        var bytes = cap_gp(st.share(), "bytes")
+        var wopts = JsVal.of_object()
+        wopts.set_str("flag", JsVal.of_str("wx"))
+        return promise_then(
+            promise_resolve(cap_call_3(cap_gp(host.share(), "writeFile"), host, JsVal.of_str(file), bytes, wopts)),
+            cap_mk_cb("write_ok", st.share()),
+            cap_mk_cb("write_err", st),
+        )
+    }
+    if op == "write_err" {
+        var err = cap_arg(args, 0)
+        if cap_err_code(err.share()) != "EEXIST" {
+            return promise_reject(err)
+        }
+        return cap_dispatch("write_ok", st, _this, List<JsVal>.new())
+    }
+    if op == "write_ok" {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("file"))
+        out.set_str("file", cap_gp(st.share(), "file"))
+        out.set_str("binary", cap_gp(st, "binary"))
+        return out
+    }
+    if op == "ret_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "close_and_reject" {
+        var err = cap_arg(args, 0)
+        var h_e = cap_gp(st, "handle")
+        var cf_e = cap_gp(h_e.share(), "close")
+        var est = JsVal.of_object()
+        est.set_str("err", err)
+        return promise_then(promise_resolve(cap_call_0(cf_e, h_e)), cap_mk_cb("rethrow_err", est.share()), cap_mk_cb("rethrow_err", est))
+    }
+    if op == "rethrow_err" {
+        return promise_reject(cap_gp(st, "err"))
+    }
+    return JsVal.of_undefined()
+}
+
+type CapCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cap_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CapCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn cap_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CapCb { op: op, st: st })
+}
+
+/// Store the current content of one path content-addressed by SHA-1 (`captureFile`).
+pub fn capture_file(absolute Str, directory Str, max_bytes int) JsVal {
+    var host = get_wc_fs_host()
+    var st = JsVal.of_object()
+    st.set_str("directory", JsVal.of_str(directory))
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    var open_fn = cap_gp(host.share(), "open")
+    return promise_then(
+        promise_resolve(cap_call_2(open_fn, host, JsVal.of_str(absolute), JsVal.of_str("r"))),
+        cap_mk_cb("open_ok", st.share()),
+        cap_mk_cb("open_err", st),
+    )
+}
+
+/// Whether two captures are known to hold the same content (`sameCapture`).
+pub fn same_capture(a JsVal, b JsVal) bool {
+    var ka = cap_gp(a.share(), "kind").as_str()
+    var kb = cap_gp(b.share(), "kind").as_str()
+    if ka == "absent" || kb == "absent" {
+        return ka == kb
+    }
+    return ka == "file" && kb == "file" && cap_gp(a, "file").as_str() == cap_gp(b, "file").as_str()
+}

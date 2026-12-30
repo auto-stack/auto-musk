@@ -1,0 +1,109 @@
+// Pure Auto `@deepseek-ai/dsh-workspace-changes` numstat parser mirrored from
+// `packages/deliverables/workspace-changes/src/numstat.ts`
+// (blob 7021a810aa3be6bb904ef2e3ee0ab0a4767b9bcd) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.throw_plain_error
+use cosmokit.index.JsVal
+
+/// One `--numstat` record (`NumstatEntry`).
+pub type NumstatEntry {
+    pub raw JsVal
+}
+
+fn ns_index_of_byte(s Str, cp_target int, start int) int {
+    var i = start
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == cp_target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ns_split_nul(output Str) JsVal {
+    var out = JsVal.of_array()
+    var start = 0
+    var i = 0
+    var n = output.len()
+    while i < n {
+        if output.char_at(i).to_codepoint() == 0 {
+            out.arr_push(JsVal.of_str(output.slice(start, i).to(Str)))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.arr_push(JsVal.of_str(output.slice(start, n).to(Str)))
+    return out
+}
+
+fn ns_parse_nonneg_int(s Str) int {
+    var n = 0
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            return 0
+        }
+        n = n * 10 + (cp - 48)
+        i = i + 1
+    }
+    return n
+}
+
+/// Parse NUL-terminated `git diff-tree -r -M -z --numstat` output (`parseNumstat`).
+pub fn parse_numstat(output Str) JsVal {
+    var queue = ns_split_nul(output)
+    var qlen = queue.arr_len()
+    if qlen == 0 || queue.arr_get(qlen - 1).as_str() != "" {
+        throw_plain_error("Error", "numstat output is not NUL-terminated")
+        return JsVal.of_array()
+    }
+    var count = qlen - 1
+    var entries = JsVal.of_array()
+    var idx = 0
+    while idx < count {
+        var record = queue.arr_get(idx).as_str()
+        idx = idx + 1
+        var first = ns_index_of_byte(record.clone(), 9, 0)
+        var second = -1
+        if first >= 0 {
+            second = ns_index_of_byte(record.clone(), 9, first + 1)
+        }
+        if second < 0 {
+            throw_plain_error("Error", "malformed numstat record: " + record)
+            return JsVal.of_array()
+        }
+        var added_s = record.slice(0, first).to(Str)
+        var deleted_s = record.slice(first + 1, second).to(Str)
+        var target = record.slice(second + 1, record.len()).to(Str)
+        var has_old = false
+        var old_path = ""
+        if target == "" {
+            if idx + 1 >= count {
+                throw_plain_error("Error", "malformed numstat rename record")
+                return JsVal.of_array()
+            }
+            old_path = queue.arr_get(idx).as_str()
+            target = queue.arr_get(idx + 1).as_str()
+            idx = idx + 2
+            has_old = true
+        }
+        var is_binary = added_s == "-"
+        var item = JsVal.of_object()
+        item.set_str("path", JsVal.of_str(target))
+        if has_old {
+            item.set_str("oldPath", JsVal.of_str(old_path))
+        }
+        if is_binary {
+            item.set_str("added", JsVal.of_int(0))
+            item.set_str("deleted", JsVal.of_int(0))
+        } else {
+            item.set_str("added", JsVal.of_int(ns_parse_nonneg_int(added_s)))
+            item.set_str("deleted", JsVal.of_int(ns_parse_nonneg_int(deleted_s)))
+        }
+        item.set_str("binary", JsVal.of_bool(is_binary))
+        entries.arr_push(item)
+    }
+    return entries
+}

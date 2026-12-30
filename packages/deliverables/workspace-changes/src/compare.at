@@ -1,0 +1,336 @@
+// Pure Auto `@deepseek-ai/dsh-workspace-changes` line diff comparison mirrored from
+// `packages/deliverables/workspace-changes/src/compare.ts`
+// (blob 8600e2f01df805878469c74374c4782cb992da24) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `diff`'s `structuredPatch` is implemented in pure Auto using Myers O((N+M)D) line diff
+// with `CONTEXT_LINES = 3` and a deterministic step budget derived from `timeoutMs`
+// (disclosed in `compare.toml` `[gaps]`).
+
+use cosmokit.index.JsVal
+use types.make_diff_hunk
+
+const CONTEXT_LINES int = 3
+const MAX_WORK_PER_MS int = 4000
+
+fn cmp_ends_with_nl(text Str) bool {
+    if text.len() == 0 {
+        return false
+    }
+    return text.char_at(text.len() - 1).to_codepoint() == 10
+}
+
+fn cmp_terminated(text Str) Str {
+    if text == "" || cmp_ends_with_nl(text.clone()) {
+        return text
+    }
+    return text + "\n"
+}
+
+fn cmp_lines(text Str) JsVal {
+    var out = JsVal.of_array()
+    if text == "" {
+        return out
+    }
+    var trimmed = text.slice(0, text.len() - 1).to(Str)
+    var start = 0
+    var i = 0
+    var n = trimmed.len()
+    while i < n {
+        if trimmed.char_at(i).to_codepoint() == 10 {
+            out.arr_push(JsVal.of_str(trimmed.slice(start, i).to(Str)))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.arr_push(JsVal.of_str(trimmed.slice(start, n).to(Str)))
+    return out
+}
+
+fn cmp_coarse_result(old_lines JsVal, new_lines JsVal) JsVal {
+    var body = JsVal.of_array()
+    var i = 0
+    while i < old_lines.arr_len() {
+        body.arr_push(JsVal.of_str("-" + old_lines.arr_get(i).as_str()))
+        i = i + 1
+    }
+    var j = 0
+    while j < new_lines.arr_len() {
+        body.arr_push(JsVal.of_str("+" + new_lines.arr_get(j).as_str()))
+        j = j + 1
+    }
+    var hunks = JsVal.of_array()
+    hunks.arr_push(make_diff_hunk(1, old_lines.arr_len(), 1, new_lines.arr_len(), body))
+    var res = JsVal.of_object()
+    res.set_str("hunks", hunks)
+    res.set_str("coarse", JsVal.of_bool(true))
+    res.set_str("added", JsVal.of_int(new_lines.arr_len()))
+    res.set_str("deleted", JsVal.of_int(old_lines.arr_len()))
+    return res
+}
+
+/// Build unified edit ops (each entry: `{ kind: 0(eq)|1(del)|2(ins), line: Str }`)
+/// via Myers algorithm with a deterministic work budget; returns `undefined` on budget overrun.
+fn cmp_myers_ops(old_lines JsVal, new_lines JsVal, work_limit int) JsVal {
+    var n = old_lines.arr_len()
+    var m = new_lines.arr_len()
+    var max_d = n + m
+    var offset = max_d
+    var v_len = 2 * max_d + 1
+    var v = List<int>.new()
+    var z = 0
+    while z < v_len {
+        v.push(0)
+        z = z + 1
+    }
+    var trace = List<int>.new()
+    var trace_off = List<int>.new()
+    var work = 0
+    var d = 0
+    var found = false
+    var final_d = 0
+    while d <= max_d && !found {
+        // Snapshot v[offset - d .. offset + d] for backtracking
+        trace_off.push(trace.len())
+        var s = offset - d
+        while s <= offset + d {
+            trace.push(v.get(s))
+            s = s + 1
+        }
+        var k = 0 - d
+        while k <= d {
+            work = work + 1
+            if work > work_limit {
+                return JsVal.of_undefined()
+            }
+            var x = 0
+            if k == (0 - d) || (k != d && v.get(offset + k - 1) < v.get(offset + k + 1)) {
+                x = v.get(offset + k + 1)
+            } else {
+                x = v.get(offset + k - 1) + 1
+            }
+            var y = x - k
+            while x < n && y < m && old_lines.arr_get(x).as_str() == new_lines.arr_get(y).as_str() {
+                work = work + 1
+                if work > work_limit {
+                    return JsVal.of_undefined()
+                }
+                x = x + 1
+                y = y + 1
+            }
+            v.set(offset + k, x)
+            if x >= n && y >= m {
+                found = true
+                final_d = d
+                k = d + 1
+            } else {
+                k = k + 2
+            }
+        }
+        d = d + 1
+    }
+    if !found {
+        return JsVal.of_undefined()
+    }
+    // Backtrack from (n, m) through snapshots in reverse order.
+    var rev_ops = JsVal.of_array()
+    var bx = n
+    var by = m
+    var bd = final_d
+    while bd >= 0 {
+        var base_b = trace_off.get(bd)
+        var k_b = bx - by
+        var prev_k = 0
+        if bd > 0 {
+            var left_v = 0
+            var right_v = 0
+            if k_b != (0 - bd) {
+                left_v = trace.get(base_b + (k_b - 1) + bd)
+            }
+            if k_b != bd {
+                right_v = trace.get(base_b + (k_b + 1) + bd)
+            }
+            if k_b == (0 - bd) || (k_b != bd && left_v < right_v) {
+                prev_k = k_b + 1
+            } else {
+                prev_k = k_b - 1
+            }
+            var prev_x = trace.get(base_b + prev_k + bd)
+            var prev_y = prev_x - prev_k
+            while bx > prev_x && by > prev_y {
+                bx = bx - 1
+                by = by - 1
+                var eq = JsVal.of_object()
+                eq.set_str("kind", JsVal.of_int(0))
+                eq.set_str("line", old_lines.arr_get(bx))
+                rev_ops.arr_push(eq)
+            }
+            if bx == prev_x {
+                by = by - 1
+                var ins = JsVal.of_object()
+                ins.set_str("kind", JsVal.of_int(2))
+                ins.set_str("line", new_lines.arr_get(by))
+                rev_ops.arr_push(ins)
+            } else {
+                bx = bx - 1
+                var del = JsVal.of_object()
+                del.set_str("kind", JsVal.of_int(1))
+                del.set_str("line", old_lines.arr_get(bx))
+                rev_ops.arr_push(del)
+            }
+        } else {
+            while bx > 0 && by > 0 {
+                bx = bx - 1
+                by = by - 1
+                var eq0 = JsVal.of_object()
+                eq0.set_str("kind", JsVal.of_int(0))
+                eq0.set_str("line", old_lines.arr_get(bx))
+                rev_ops.arr_push(eq0)
+            }
+        }
+        bd = bd - 1
+    }
+    var ops = JsVal.of_array()
+    var ri = rev_ops.arr_len() - 1
+    while ri >= 0 {
+        ops.arr_push(rev_ops.arr_get(ri))
+        ri = ri - 1
+    }
+    return ops
+}
+
+/// Group edit operations into unified-diff hunks with `CONTEXT_LINES = 3`.
+fn cmp_build_hunks(ops JsVal) JsVal {
+    var total = ops.arr_len()
+    var hunks = JsVal.of_array()
+    // Precompute old/new 1-based line numbers before each op.
+    var old_pos = List<int>.new()
+    var new_pos = List<int>.new()
+    var cur_old = 1
+    var cur_new = 1
+    var p = 0
+    while p < total {
+        old_pos.push(cur_old)
+        new_pos.push(cur_new)
+        var kind = ops.arr_get(p).get_str("kind").as_int()
+        if kind == 0 {
+            cur_old = cur_old + 1
+            cur_new = cur_new + 1
+        } else if kind == 1 {
+            cur_old = cur_old + 1
+        } else {
+            cur_new = cur_new + 1
+        }
+        p = p + 1
+    }
+    var i = 0
+    while i < total {
+        if ops.arr_get(i).get_str("kind").as_int() == 0 {
+            i = i + 1
+        } else {
+            var h_start = i - CONTEXT_LINES
+            if h_start < 0 {
+                h_start = 0
+            }
+            var last_change = i
+            var j = i + 1
+            while j < total {
+                if ops.arr_get(j).get_str("kind").as_int() != 0 {
+                    if j - last_change <= 2 * CONTEXT_LINES + 1 {
+                        last_change = j
+                    } else {
+                        j = total
+                    }
+                }
+                j = j + 1
+            }
+            var h_end = last_change + CONTEXT_LINES + 1
+            if h_end > total {
+                h_end = total
+            }
+            var body = JsVal.of_array()
+            var old_cnt = 0
+            var new_cnt = 0
+            var k = h_start
+            while k < h_end {
+                var item = ops.arr_get(k)
+                var okind = item.get_str("kind").as_int()
+                var line = item.get_str("line").as_str()
+                if okind == 0 {
+                    body.arr_push(JsVal.of_str(" " + line))
+                    old_cnt = old_cnt + 1
+                    new_cnt = new_cnt + 1
+                } else if okind == 1 {
+                    body.arr_push(JsVal.of_str("-" + line))
+                    old_cnt = old_cnt + 1
+                } else {
+                    body.arr_push(JsVal.of_str("+" + line))
+                    new_cnt = new_cnt + 1
+                }
+                k = k + 1
+            }
+            var os = old_pos.get(h_start)
+            var ns = new_pos.get(h_start)
+            if old_cnt == 0 {
+                os = 1
+            }
+            if new_cnt == 0 {
+                ns = 1
+            }
+            hunks.arr_push(make_diff_hunk(os, old_cnt, ns, new_cnt, body))
+            i = h_end
+        }
+    }
+    return hunks
+}
+
+/// Compare two texts line by line (`compareText`).
+/// `before`/`after` may be `null`/`undefined` (missing file) or a string.
+pub fn compare_text(before JsVal, after JsVal, timeout_ms int) JsVal {
+    var b_str = ""
+    var a_str = ""
+    if before.tag() == 4 {
+        b_str = before.as_str()
+    }
+    if after.tag() == 4 {
+        a_str = after.as_str()
+    }
+    var old_text = cmp_terminated(b_str)
+    var new_text = cmp_terminated(a_str)
+    var old_lines = cmp_lines(old_text)
+    var new_lines = cmp_lines(new_text)
+    var work_limit = 0
+    if timeout_ms > 0 {
+        work_limit = timeout_ms * MAX_WORK_PER_MS
+    }
+    var ops = cmp_myers_ops(old_lines.share(), new_lines.share(), work_limit)
+    if ops.tag() == 0 {
+        return cmp_coarse_result(old_lines, new_lines)
+    }
+    var hunks = cmp_build_hunks(ops)
+    var added = 0
+    var deleted = 0
+    var hi = 0
+    while hi < hunks.arr_len() {
+        var lines = hunks.arr_get(hi).get_str("lines")
+        var li = 0
+        while li < lines.arr_len() {
+            var ln = lines.arr_get(li).as_str()
+            if ln.len() > 0 {
+                var c0 = ln.char_at(0).to_codepoint()
+                if c0 == 43 {
+                    added = added + 1
+                } else if c0 == 45 {
+                    deleted = deleted + 1
+                }
+            }
+            li = li + 1
+        }
+        hi = hi + 1
+    }
+    var res = JsVal.of_object()
+    res.set_str("hunks", hunks)
+    res.set_str("coarse", JsVal.of_bool(false))
+    res.set_str("added", JsVal.of_int(added))
+    res.set_str("deleted", JsVal.of_int(deleted))
+    return res
+}

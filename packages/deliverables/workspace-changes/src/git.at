@@ -1,0 +1,724 @@
+// Pure Auto `@deepseek-ai/dsh-workspace-changes` Git runner mirrored from
+// `packages/deliverables/workspace-changes/src/git.ts`
+// (blob 3766a2f082d9a88c072e0d1d767bd138771a5e32) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_timeout.index.create_abort_controller
+use numstat.parse_numstat
+use paths.canonical_path
+use paths.get_wc_fs_host
+use paths.is_inside
+use paths.to_posix
+use paths.wp_join
+use paths.wp_relative
+use paths.wp_resolve
+
+const TERMINATE_GRACE_MS int = 2000
+const STDERR_TAIL_BYTES int = 16384
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn gt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn gt_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn gt_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn gt_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn gt_copy_own(dst JsVal, src JsVal) void {
+    if is_nullable(src.share()) || src.tag() != TAG_OBJECT {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), gt_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn gt_trim(s Str) Str {
+    var a = 0
+    var b = s.len()
+    while a < b {
+        var cp = s.char_at(a).to_codepoint()
+        if cp == 9 || cp == 10 || cp == 13 || cp == 32 {
+            a = a + 1
+        } else {
+            break
+        }
+    }
+    while b > a {
+        var cp2 = s.char_at(b - 1).to_codepoint()
+        if cp2 == 9 || cp2 == 10 || cp2 == 13 || cp2 == 32 {
+            b = b - 1
+        } else {
+            break
+        }
+    }
+    return s.slice(a, b).to(Str)
+}
+
+fn gt_split_cp(s Str, target_cp int) JsVal {
+    var out = JsVal.of_array()
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == target_cp {
+            out.arr_push(JsVal.of_str(s.slice(start, i).to(Str)))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.arr_push(JsVal.of_str(s.slice(start, s.len()).to(Str)))
+    return out
+}
+
+fn gt_join_cp(arr JsVal, sep Str) Str {
+    var out = ""
+    var i = 0
+    while i < arr.arr_len() {
+        if i > 0 {
+            out = out + sep
+        }
+        out = out + arr.arr_get(i).as_str()
+        i = i + 1
+    }
+    return out
+}
+
+fn gt_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn gt_contains(hay Str, needle Str) bool {
+    if needle.len() == 0 {
+        return true
+    }
+    var i = 0
+    while i + needle.len() <= hay.len() {
+        if hay.slice(i, i + needle.len()).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn gt_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn gt_index_of_cp(s Str, target_cp int) int {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn gt_parse_ls_tree_blob(entry Str) JsVal {
+    // Format: `<mode> <type> <oid> <size>\t<path>`
+    var sp1 = gt_index_of_cp(entry.clone(), 32)
+    if sp1 <= 0 {
+        return JsVal.of_null()
+    }
+    var rest1 = entry.slice(sp1 + 1, entry.len()).to(Str)
+    var sp2 = gt_index_of_cp(rest1.clone(), 32)
+    if sp2 <= 0 {
+        return JsVal.of_null()
+    }
+    var obj_type = rest1.slice(0, sp2).to(Str)
+    if obj_type != "blob" {
+        return JsVal.of_null()
+    }
+    var rest2 = rest1.slice(sp2 + 1, rest1.len()).to(Str)
+    var sp3 = gt_index_of_cp(rest2.clone(), 32)
+    if sp3 <= 0 {
+        return JsVal.of_null()
+    }
+    var oid = rest2.slice(0, sp3).to(Str)
+    var rest3 = rest2.slice(sp3 + 1, rest2.len()).to(Str)
+    var tab_i = gt_index_of_cp(rest3.clone(), 9)
+    if tab_i <= 0 {
+        return JsVal.of_null()
+    }
+    var size_s = gt_trim(rest3.slice(0, tab_i).to(Str))
+    var size_n = 0
+    var i = 0
+    while i < size_s.len() {
+        var cp = size_s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            return JsVal.of_null()
+        }
+        size_n = size_n * 10 + (cp - 48)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("oid", JsVal.of_str(oid))
+    out.set_str("size", JsVal.of_int(size_n))
+    return out
+}
+
+fn gt_ok(result JsVal, what Str) JsVal {
+    var code = gt_gp(result.share(), "exitCode")
+    if code.tag() != TAG_INT || code.as_int() != 0 {
+        throw_plain_error("Error", what + " failed: " + gt_trim(gt_gp(result, "stderr").as_str()))
+        return JsVal.of_undefined()
+    }
+    return result
+}
+
+fn gt_is_missing(err JsVal) bool {
+    var c = gt_gp(err, "code")
+    return c.tag() == TAG_STR && c.as_str() == "ENOENT"
+}
+
+fn gt_run(runner JsVal, args JsVal, options JsVal) JsVal {
+    var sub = gt_gp(runner.share(), "subprocess")
+    var exe = gt_gp(runner.share(), "executable").as_str()
+    var limits = gt_gp(runner, "limits")
+    var timeout_ms = gt_gp(limits.share(), "timeoutMs").as_int()
+    var max_out = gt_gp(options.share(), "maxBytes")
+    if is_nullable(max_out.share()) {
+        max_out = gt_gp(limits, "outputMaxBytes")
+    }
+    var argv = JsVal.of_array()
+    argv.arr_push(JsVal.of_str(exe))
+    var i = 0
+    while i < args.arr_len() {
+        argv.arr_push(args.arr_get(i))
+        i = i + 1
+    }
+    var stdin_opt = gt_gp(options.share(), "stdin")
+    var stdin_d = JsVal.of_str("ignore")
+    if !is_nullable(stdin_opt.share()) {
+        stdin_d = JsVal.of_object()
+        stdin_d.set_str("data", stdin_opt)
+    }
+    var out_col = JsVal.of_object()
+    out_col.set_str("maxBytes", max_out)
+    var err_col = JsVal.of_object()
+    err_col.set_str("maxBytes", JsVal.of_int(STDERR_TAIL_BYTES))
+    var stdio = JsVal.of_object()
+    stdio.set_str("stdin", stdin_d)
+    stdio.set_str("stdout", out_col)
+    stdio.set_str("stderr", err_col)
+
+    var env = JsVal.of_object()
+    env.set_str("GIT_CONFIG_COUNT", JsVal.of_str("0"))
+    env.set_str("GIT_TERMINAL_PROMPT", JsVal.of_str("0"))
+    env.set_str("GIT_OPTIONAL_LOCKS", JsVal.of_str("0"))
+    env.set_str("LC_ALL", JsVal.of_str("C"))
+    gt_copy_own(env.share(), gt_gp(options.share(), "env"))
+
+    var sig = gt_gp(options.share(), "signal")
+    if is_nullable(sig.share()) {
+        sig = gt_gp(create_abort_controller(), "signal")
+    }
+    var sp = JsVal.of_object()
+    sp.set_str("argv", argv)
+    sp.set_str("cwd", gt_gp(options, "cwd"))
+    sp.set_str("stdio", stdio)
+    sp.set_str("graceMs", JsVal.of_int(TERMINATE_GRACE_MS))
+    sp.set_str("signal", sig.share())
+    sp.set_str("env", env)
+
+    var handle = gt_call_1(gt_gp(sub.share(), "spawn"), sub, sp)
+    var st = JsVal.of_object()
+    st.set_str("handle", handle.share())
+    st.set_str("signal", sig)
+    st.set_str("args", args)
+    st.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+    return promise_then(gt_gp(handle, "done"), gt_mk_cb("run_done", st), JsVal.of_undefined())
+}
+
+fn gt_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "runner_run" {
+        return gt_run(this_arg, gt_arg(args, 0), gt_arg(args, 1))
+    }
+    if op == "run_done" {
+        var outcome = gt_arg(args, 0)
+        var sig = gt_gp(st.share(), "signal")
+        var ab = gt_gp(sig, "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            var a_str = gt_join_cp(gt_gp(st, "args"), " ")
+            return promise_reject(gt_make_err("git " + a_str + " was aborted"))
+        }
+        var handle = gt_gp(st, "handle")
+        var col = gt_gp(handle, "collected")
+        var stdout_r = gt_gp(col.share(), "stdout")
+        var stderr_r = gt_gp(col, "stderr")
+        var out_rd = JsVal.of_object()
+        out_rd.set_str("text", JsVal.of_str(""))
+        out_rd.set_str("lossy", JsVal.of_bool(false))
+        if !is_nullable(stdout_r.share()) {
+            out_rd = gt_call_1(gt_gp(stdout_r.share(), "readFrom"), stdout_r, JsVal.of_int(0))
+        }
+        var err_text = ""
+        if !is_nullable(stderr_r.share()) {
+            var erd = gt_call_1(gt_gp(stderr_r.share(), "readFrom"), stderr_r, JsVal.of_int(0))
+            err_text = gt_gp(erd, "text").as_str()
+        }
+        var res = JsVal.of_object()
+        res.set_str("exitCode", gt_gp(outcome, "exitCode"))
+        res.set_str("stdout", gt_gp(out_rd.share(), "text"))
+        res.set_str("stderr", JsVal.of_str(err_text))
+        res.set_str("truncated", gt_gp(out_rd, "lossy"))
+        return res
+    }
+    if op == "loc_rev" {
+        var found = gt_arg(args, 0)
+        var code = gt_gp(found.share(), "exitCode")
+        var err_s = gt_lower(gt_gp(found.share(), "stderr").as_str())
+        if code.tag() == TAG_INT && code.as_int() == 128 && gt_contains(err_s, "not a git repository") {
+            return JsVal.of_null()
+        }
+        try {
+            var checked = gt_ok(found, "git rev-parse")
+            var cwd = gt_gp(st.share(), "cwd").as_str()
+            var lines = gt_split_cp(gt_gp(checked, "stdout").as_str(), 10)
+            st.set_str("root", JsVal.of_str(wp_resolve(cwd.clone(), lines.arr_get(0).as_str())))
+            st.set_str("gitDir", JsVal.of_str(wp_resolve(cwd.clone(), lines.arr_get(1).as_str())))
+            st.set_str("repoObjects", JsVal.of_str(wp_resolve(cwd, lines.arr_get(2).as_str())))
+            var scratch_fn = gt_gp(st.share(), "scratch")
+            return promise_then(promise_resolve(gt_call_0(scratch_fn, JsVal.of_undefined())), gt_mk_cb("loc_scratch", st), JsVal.of_undefined())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "loc_scratch" {
+        return promise_then(canonical_path(gt_arg(args, 0).as_str()), gt_mk_cb("loc_canon", st), JsVal.of_undefined())
+    }
+    if op == "loc_canon" {
+        var dir = gt_arg(args, 0).as_str()
+        var objects = wp_join(dir.clone(), "objects")
+        st.set_str("directory", JsVal.of_str(dir))
+        st.set_str("objects", JsVal.of_str(objects.clone()))
+        var host = get_wc_fs_host()
+        var mk_opts = JsVal.of_object()
+        mk_opts.set_str("recursive", JsVal.of_bool(true))
+        return promise_then(promise_resolve(gt_call_2(gt_gp(host.share(), "mkdir"), host, JsVal.of_str(objects), mk_opts)), gt_mk_cb("loc_done", st), JsVal.of_undefined())
+    }
+    if op == "loc_done" {
+        var root = gt_gp(st.share(), "root").as_str()
+        var dir = gt_gp(st.share(), "directory").as_str()
+        var excludes = JsVal.of_array()
+        if is_inside(root.clone(), dir.clone()) {
+            excludes.arr_push(JsVal.of_str(to_posix(wp_relative(root.clone(), dir.clone()))))
+        }
+        var env = JsVal.of_object()
+        env.set_str("GIT_OBJECT_DIRECTORY", gt_gp(st.share(), "objects"))
+        env.set_str("GIT_ALTERNATE_OBJECT_DIRECTORIES", gt_gp(st.share(), "repoObjects"))
+        var ws = JsVal.of_object()
+        ws.set_str("root", JsVal.of_str(root))
+        ws.set_str("gitDir", gt_gp(st, "gitDir"))
+        ws.set_str("scratch", JsVal.of_str(dir))
+        ws.set_str("env", env)
+        ws.set_str("excludes", excludes)
+        return ws
+    }
+    if op == "snap_mkd" {
+        var scratch = gt_arg(args, 0).as_str()
+        var index_path = wp_join(scratch.clone(), "index")
+        st.set_str("scratchDir", JsVal.of_str(scratch))
+        st.set_str("index", JsVal.of_str(index_path.clone()))
+        var host = get_wc_fs_host()
+        var src_idx = wp_join(gt_gp(gt_gp(st.share(), "workspace"), "gitDir").as_str(), "index")
+        return promise_then(
+            promise_resolve(gt_call_2(gt_gp(host.share(), "copyFile"), host, JsVal.of_str(src_idx), JsVal.of_str(index_path))),
+            gt_mk_cb("snap_add", st.share()),
+            gt_mk_cb("snap_copy_err", st),
+        )
+    }
+    if op == "snap_copy_err" {
+        var err = gt_arg(args, 0)
+        if !gt_is_missing(err.share()) {
+            return gt_cleanup_scratch_reject(st, err)
+        }
+        return gt_dispatch("snap_add", st, this_arg, List<JsVal>.new())
+    }
+    if op == "snap_add" {
+        var ws = gt_gp(st.share(), "workspace")
+        var env = JsVal.of_object()
+        gt_copy_own(env.share(), gt_gp(ws.share(), "env"))
+        env.set_str("GIT_INDEX_FILE", gt_gp(st.share(), "index"))
+        st.set_str("snapEnv", env.share())
+        var add_args = JsVal.of_array()
+        add_args.arr_push(JsVal.of_str("add"))
+        add_args.arr_push(JsVal.of_str("--all"))
+        add_args.arr_push(JsVal.of_str("--ignore-errors"))
+        var excl = gt_gp(ws.share(), "excludes")
+        if excl.arr_len() > 0 {
+            add_args.arr_push(JsVal.of_str("--"))
+            add_args.arr_push(JsVal.of_str("."))
+            var i = 0
+            while i < excl.arr_len() {
+                add_args.arr_push(JsVal.of_str(":(exclude)" + excl.arr_get(i).as_str()))
+                i = i + 1
+            }
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cwd", gt_gp(ws, "root"))
+        opts.set_str("env", env)
+        opts.set_str("signal", gt_gp(st.share(), "signal"))
+        var git = gt_gp(st.share(), "git")
+        return promise_then(
+            gt_call_2(gt_gp(git.share(), "run"), git, add_args, opts),
+            gt_mk_cb("snap_added", st.share()),
+            gt_mk_cb("snap_err", st),
+        )
+    }
+    if op == "snap_added" {
+        var added = gt_arg(args, 0)
+        var code = gt_gp(added.share(), "exitCode")
+        if code.tag() != TAG_INT || code.as_int() != 1 {
+            try {
+                var ws_r = gt_gp(gt_gp(st.share(), "workspace"), "root").as_str()
+                var _ok = gt_ok(added, "git add in " + ws_r)
+            } catch m {
+                return gt_cleanup_scratch_reject(st, take_thrown_val(m))
+            }
+        }
+        var wt_args = JsVal.of_array()
+        wt_args.arr_push(JsVal.of_str("write-tree"))
+        var opts = JsVal.of_object()
+        opts.set_str("cwd", gt_gp(gt_gp(st.share(), "workspace"), "root"))
+        opts.set_str("env", gt_gp(st.share(), "snapEnv"))
+        opts.set_str("signal", gt_gp(st.share(), "signal"))
+        var git = gt_gp(st.share(), "git")
+        return promise_then(
+            gt_call_2(gt_gp(git.share(), "run"), git, wt_args, opts),
+            gt_mk_cb("snap_wt_ok", st.share()),
+            gt_mk_cb("snap_err", st),
+        )
+    }
+    if op == "snap_wt_ok" {
+        var res = gt_arg(args, 0)
+        var tree = ""
+        try {
+            tree = gt_trim(gt_gp(gt_ok(res, "git write-tree"), "stdout").as_str())
+        } catch m {
+            return gt_cleanup_scratch_reject(st, take_thrown_val(m))
+        }
+        var est = JsVal.of_object()
+        est.set_str("val", JsVal.of_str(tree))
+        return promise_then(gt_rm_scratch(gt_gp(st, "scratchDir").as_str()), gt_mk_cb("ret_saved", est), JsVal.of_undefined())
+    }
+    if op == "snap_err" {
+        return gt_cleanup_scratch_reject(st, gt_arg(args, 0))
+    }
+    if op == "ret_saved" {
+        return gt_gp(st, "val")
+    }
+    if op == "rej_saved" {
+        return promise_reject(gt_gp(st, "err"))
+    }
+    if op == "tree_blob_done" {
+        try {
+            var res = gt_ok(gt_arg(args, 0), "git ls-tree")
+            var parts = gt_split_cp(gt_gp(res, "stdout").as_str(), 0)
+            return gt_parse_ls_tree_blob(parts.arr_get(0).as_str())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "blob_text_done" {
+        try {
+            var res = gt_ok(gt_arg(args, 0), "git cat-file")
+            if gt_gp(res.share(), "truncated").as_bool() {
+                var oid = gt_gp(st.share(), "oid").as_str()
+                var mb = gt_gp(st, "maxBytes").as_int()
+                throw_plain_error("Error", "blob " + oid + " exceeds " + mb.to(Str) + " bytes")
+            }
+            return gt_gp(res, "stdout")
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "diff_trees_done" {
+        try {
+            var res = gt_ok(gt_arg(args, 0), "git diff-tree")
+            if gt_gp(res.share(), "truncated").as_bool() {
+                throw_plain_error("Error", "git diff-tree output exceeded the configured cap")
+            }
+            return parse_numstat(gt_gp(res, "stdout").as_str())
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "gitlinks_done" {
+        try {
+            var res = gt_ok(gt_arg(args, 0), "git ls-files")
+            var parts = gt_split_cp(gt_gp(res, "stdout").as_str(), 0)
+            var out = JsVal.of_array()
+            var i = 0
+            while i < parts.arr_len() {
+                var entry = parts.arr_get(i).as_str()
+                if gt_starts_with(entry.clone(), "160000 ") {
+                    var ti = gt_index_of_cp(entry.clone(), 9)
+                    if ti >= 0 {
+                        out.arr_push(JsVal.of_str(entry.slice(ti + 1, entry.len()).to(Str)))
+                    }
+                }
+                i = i + 1
+            }
+            return out
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    if op == "ignored_done" {
+        var res = gt_arg(args, 0)
+        var code = gt_gp(res.share(), "exitCode")
+        if code.tag() == TAG_INT && code.as_int() == 1 {
+            return JsVal.of_array()
+        }
+        try {
+            var ok_r = gt_ok(res, "git check-ignore")
+            var parts = gt_split_cp(gt_gp(ok_r, "stdout").as_str(), 0)
+            var out = JsVal.of_array()
+            var i = 0
+            while i < parts.arr_len() {
+                var p = parts.arr_get(i).as_str()
+                if p != "" {
+                    out.arr_push(JsVal.of_str(p))
+                }
+                i = i + 1
+            }
+            return out
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn gt_make_err(msg Str) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("Error"))
+    err.set_str("message", JsVal.of_str(msg))
+    return err
+}
+
+fn gt_rm_scratch(dir Str) JsVal {
+    var host = get_wc_fs_host()
+    var opts = JsVal.of_object()
+    opts.set_str("recursive", JsVal.of_bool(true))
+    opts.set_str("force", JsVal.of_bool(true))
+    return promise_resolve(gt_call_2(gt_gp(host.share(), "rm"), host, JsVal.of_str(dir), opts))
+}
+
+fn gt_cleanup_scratch_reject(st JsVal, err JsVal) JsVal {
+    var est = JsVal.of_object()
+    est.set_str("err", err)
+    return promise_then(
+        gt_rm_scratch(gt_gp(st, "scratchDir").as_str()),
+        gt_mk_cb("rej_saved", est.share()),
+        gt_mk_cb("rej_saved", est),
+    )
+}
+
+type GtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return gt_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn gt_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), GtCb { op: op, st: st })
+}
+
+/// Create a `GitRunner` instance (`new GitRunner(subprocess, executable, limits)`).
+pub fn create_git_runner(subprocess JsVal, executable Str, limits JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("subprocess", subprocess)
+    r.set_str("executable", JsVal.of_str(executable))
+    r.set_str("limits", limits)
+    r.set_str("run", gt_mk_cb("runner_run", JsVal.of_undefined()))
+    return r
+}
+
+/// Locate the repository enclosing `cwd` (`locateGitWorkspace`).
+pub fn locate_git_workspace(git JsVal, cwd Str, scratch JsVal, signal JsVal) JsVal {
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("rev-parse"))
+    args.arr_push(JsVal.of_str("--show-toplevel"))
+    args.arr_push(JsVal.of_str("--absolute-git-dir"))
+    args.arr_push(JsVal.of_str("--git-path"))
+    args.arr_push(JsVal.of_str("objects"))
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", JsVal.of_str(cwd.clone()))
+    opts.set_str("signal", signal)
+    var st = JsVal.of_object()
+    st.set_str("cwd", JsVal.of_str(cwd))
+    st.set_str("scratch", scratch)
+    return promise_then(gt_call_2(gt_gp(git.share(), "run"), git, args, opts), gt_mk_cb("loc_rev", st), JsVal.of_undefined())
+}
+
+/// Snapshot the complete work tree to a private tree object (`snapshotTree`).
+pub fn snapshot_tree(git JsVal, workspace JsVal, signal JsVal) JsVal {
+    var host = get_wc_fs_host()
+    var prefix = wp_join(gt_gp(workspace.share(), "scratch").as_str(), "index-")
+    var st = JsVal.of_object()
+    st.set_str("git", git)
+    st.set_str("workspace", workspace)
+    st.set_str("signal", signal)
+    return promise_then(
+        promise_resolve(gt_call_1(gt_gp(host.share(), "mkdtemp"), host, JsVal.of_str(prefix))),
+        gt_mk_cb("snap_mkd", st),
+        JsVal.of_undefined(),
+    )
+}
+
+/// Inspect the blob at `path` inside snapshot `tree` (`treeBlob`).
+pub fn tree_blob(git JsVal, workspace JsVal, tree Str, path Str, signal JsVal) JsVal {
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("ls-tree"))
+    args.arr_push(JsVal.of_str("-z"))
+    args.arr_push(JsVal.of_str("-l"))
+    args.arr_push(JsVal.of_str(tree))
+    args.arr_push(JsVal.of_str("--"))
+    args.arr_push(JsVal.of_str(path))
+    var env = JsVal.of_object()
+    gt_copy_own(env.share(), gt_gp(workspace.share(), "env"))
+    env.set_str("GIT_LITERAL_PATHSPECS", JsVal.of_str("1"))
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", gt_gp(workspace, "root"))
+    opts.set_str("env", env)
+    opts.set_str("signal", signal)
+    return promise_then(gt_call_2(gt_gp(git.share(), "run"), git, args, opts), gt_mk_cb("tree_blob_done", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+/// Read UTF-8 text of a blob (`blobText`).
+pub fn blob_text(git JsVal, workspace JsVal, oid Str, max_bytes int, signal JsVal) JsVal {
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("cat-file"))
+    args.arr_push(JsVal.of_str("blob"))
+    args.arr_push(JsVal.of_str(oid.clone()))
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", gt_gp(workspace.share(), "root"))
+    opts.set_str("env", gt_gp(workspace, "env"))
+    opts.set_str("maxBytes", JsVal.of_int(max_bytes))
+    opts.set_str("signal", signal)
+    var st = JsVal.of_object()
+    st.set_str("oid", JsVal.of_str(oid))
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    return promise_then(gt_call_2(gt_gp(git.share(), "run"), git, args, opts), gt_mk_cb("blob_text_done", st), JsVal.of_undefined())
+}
+
+/// Per-file line counts between two snapshot trees (`diffTrees`).
+pub fn diff_trees(git JsVal, workspace JsVal, before Str, after Str, signal JsVal) JsVal {
+    if before == after {
+        return promise_resolve(JsVal.of_array())
+    }
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("diff-tree"))
+    args.arr_push(JsVal.of_str("-r"))
+    args.arr_push(JsVal.of_str("-M"))
+    args.arr_push(JsVal.of_str("-z"))
+    args.arr_push(JsVal.of_str("--numstat"))
+    args.arr_push(JsVal.of_str(before))
+    args.arr_push(JsVal.of_str(after))
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", gt_gp(workspace.share(), "root"))
+    opts.set_str("env", gt_gp(workspace, "env"))
+    opts.set_str("signal", signal)
+    return promise_then(gt_call_2(gt_gp(git.share(), "run"), git, args, opts), gt_mk_cb("diff_trees_done", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+/// Gitlink paths recorded in the index (`gitlinkPaths`).
+pub fn gitlink_paths(git JsVal, workspace JsVal, signal JsVal) JsVal {
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("ls-files"))
+    args.arr_push(JsVal.of_str("-z"))
+    args.arr_push(JsVal.of_str("--stage"))
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", gt_gp(workspace.share(), "root"))
+    opts.set_str("env", gt_gp(workspace, "env"))
+    opts.set_str("signal", signal)
+    return promise_then(gt_call_2(gt_gp(git.share(), "run"), git, args, opts), gt_mk_cb("gitlinks_done", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+/// Subset of work-tree paths ignored by git (`ignoredPaths`).
+pub fn ignored_paths(git JsVal, workspace JsVal, paths JsVal, signal JsVal) JsVal {
+    if paths.arr_len() == 0 {
+        return promise_resolve(JsVal.of_array())
+    }
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("check-ignore"))
+    args.arr_push(JsVal.of_str("-z"))
+    args.arr_push(JsVal.of_str("--stdin"))
+    var nul_s = char.from_codepoint(0).to(Str)
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", gt_gp(workspace.share(), "root"))
+    opts.set_str("env", gt_gp(workspace, "env"))
+    opts.set_str("stdin", JsVal.of_str(gt_join_cp(paths, nul_s.clone()) + nul_s))
+    opts.set_str("signal", signal)
+    return promise_then(gt_call_2(gt_gp(git.share(), "run"), git, args, opts), gt_mk_cb("ignored_done", JsVal.of_undefined()), JsVal.of_undefined())
+}
