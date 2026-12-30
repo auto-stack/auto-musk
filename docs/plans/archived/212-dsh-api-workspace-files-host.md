@@ -1,6 +1,6 @@
 # PLAN-212 · `@deepseek-ai/dsh-api-workspace-files` 宿主文件服务、搜索与变更流（第 1/2 片，Host 4/9 文件）
 
-> 状态：实施中（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-api-workspace-files`（Host 4 份源文件；余下 5 份 `src/client/*` 交接 `PLAN-213` 整包闭合 9/9）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-180~199` 物理隔离）
 
