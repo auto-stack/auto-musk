@@ -10125,6 +10125,75 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_3_git_snapshot_and_recorder", (1, 2)),
         ),
     ),
+    "186": PlanSpec(
+        plan_id="186",
+        lock_key="186",
+        map_rel="upstream/maps/packages/shell/bash-sandbox/src/index.toml",
+        target_module="index",
+        target_rel="packages/shell/bash-sandbox/src/index.at",
+        test_rel="packages/shell/bash-sandbox/tests/dsh_bash_sandbox.spec.at",
+        upstream_filter="@deepseek-ai/dsh-bash-sandbox...",
+        upstream_spec_rel=(
+            ""
+            if sys.platform == "win32"
+            else "packages/shell/bash-sandbox/tests/sandbox.spec.ts"
+        ),
+        extra_upstream_specs=(
+            ()
+            if sys.platform == "win32"
+            else (
+                "packages/shell/bash-sandbox/tests/foreground-timeout.spec.ts",
+                "packages/shell/bash-sandbox/tests/partial-landlock.spec.ts",
+            )
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-bash-sandbox",
+        tsconfig_expected_path="./packages/shell/bash-sandbox/src",
+        expected_vitest_count=0 if sys.platform == "win32" else 57,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=0 if sys.platform == "win32" else 57,
+        vitest_extra_args=("--testTimeout=30000", "--no-file-parallelism", "--maxWorkers=1"),
+        expected_auto_cases=3,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_brand", "packages/util/brand"),
+            ("dsh_error", "packages/util/error"),
+            ("dsh_http_proxy", "packages/util/http-proxy"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("util_values", "packages/util/values"),
+            ("util_crypto", "packages/util/crypto"),
+            ("home_paths", "packages/util/home-paths"),
+            ("dsh_typert_protocol", "packages/typert/protocol"),
+            ("dsh_output_retention", "packages/util/output-retention"),
+            ("dsh_llm", "packages/llm/llm"),
+            ("dsh_subprocess", "packages/subprocess/subprocess"),
+            ("dsh_sandbox", "packages/sandbox/sandbox"),
+            ("dsh_shell", "packages/shell/shell"),
+            ("dsh_bash_local", "packages/shell/bash-local"),
+            ("dsh_bash_sandbox", "packages/shell/bash-sandbox"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-bash-sandbox.ts",
+        type_probe_rel="tools/dsh/probes/dsh-bash-sandbox-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-bash-sandbox...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_cordis_dts=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_helpers_and_identity", (1, 2)),
+            ("case_2_full_access_and_confined", (1, 2)),
+            ("case_3_runner_failure_and_abort", (1, 2)),
+        ),
+    ),
     "201": PlanSpec(
         plan_id="201",
         lock_key="201",

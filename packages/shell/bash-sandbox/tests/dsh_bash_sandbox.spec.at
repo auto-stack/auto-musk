@@ -1,0 +1,427 @@
+// Auto behavioral spec for PLAN-186 (`@deepseek-ai/dsh-bash-sandbox`, 2/2 complete package closure).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_instanceof
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use schemastery.index.js_json_stringify
+use schemastery.index.throw_js_error
+use dsh_shell.index.js_shell_executor_ctor
+use dsh_bash_local.index.js_local_bash_ctor
+use dsh_sandbox.index.js_sandbox_unavailable_error_ctor
+use dsh_bash_sandbox.helpers.classify_denial
+use dsh_bash_sandbox.index.SandboxBashExecutor
+use dsh_bash_sandbox.index.inject_services
+use dsh_bash_sandbox.index.js_sandbox_bash_ctor
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn sp_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "vol_get" {
+        return gp(st, "val")
+    }
+    if op == "vol_set" {
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "pol_resolve" {
+        var roots = JsVal.of_array()
+        roots.arr_push(gp(st.share(), "root"))
+        var p = JsVal.of_object()
+        p.set_str("mode", gp(st.share(), "mode"))
+        p.set_str("workspaceRoot", gp(st, "root"))
+        p.set_str("allowNetwork", JsVal.of_bool(false))
+        p.set_str("writableRoots", roots)
+        return p
+    }
+    if op == "reader_read" {
+        var text = gp(st, "text").as_str()
+        var out = JsVal.of_object()
+        out.set_str("text", JsVal.of_str(text.clone()))
+        out.set_str("lossy", JsVal.of_bool(false))
+        out.set_str("nextOffset", JsVal.of_int(text.len()))
+        return out
+    }
+    if op == "sub_spawn" {
+        var sh_spec = sp_arg(args, 0)
+        gp(st.share(), "lastArgv").set_str("argv", gp(sh_spec, "argv"))
+        var out_st = JsVal.of_object()
+        out_st.set_str("text", gp(st.share(), "stdout"))
+        var err_st = JsVal.of_object()
+        err_st.set_str("text", gp(st.share(), "stderr"))
+        var out_r = JsVal.of_object()
+        out_r.set_str("readFrom", mk_cb("reader_read", out_st))
+        var err_r = JsVal.of_object()
+        err_r.set_str("readFrom", mk_cb("reader_read", err_st))
+        var col = JsVal.of_object()
+        col.set_str("stdout", out_r)
+        col.set_str("stderr", err_r)
+        var done_o = JsVal.of_object()
+        done_o.set_str("exitCode", gp(st, "exitCode"))
+        done_o.set_str("signal", JsVal.of_null())
+        var h = JsVal.of_object()
+        h.set_str("collected", col)
+        h.set_str("done", promise_resolve(done_o))
+        h.set_str("terminate", mk_cb("noop", JsVal.of_undefined()))
+        return h
+    }
+    if op == "sub_spawn_enoent" {
+        var e = new_error_with_stack("spawn /usr/bin/bwrap ENOENT", "Error: spawn /usr/bin/bwrap ENOENT\n    at spawn (<native>:1:1)")
+        e.set_str("code", JsVal.of_str("ENOENT"))
+        throw_js_error(e)
+        return JsVal.of_undefined()
+    }
+    if op == "confine_reject" {
+        st.set_str("calls", JsVal.of_int(gp(st, "calls").as_int() + 1))
+        var e = new_error_with_stack("should not confine", "Error: should not confine")
+        throw_js_error(e)
+        return JsVal.of_undefined()
+    }
+    if op == "confine_ok" {
+        var in_argv = sp_arg(args, 0)
+        var argv = JsVal.of_array()
+        argv.arr_push(JsVal.of_str("/usr/bin/bwrap"))
+        argv.arr_push(JsVal.of_str("--"))
+        var i = 0
+        while i < in_argv.arr_len() {
+            argv.arr_push(in_argv.arr_get(i))
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("argv", argv)
+        out.set_str("enforcement", gp(st.share(), "enf"))
+        out.set_str("denialSignatures", gp(st.share(), "sigs"))
+        out.set_str("runnerFailureRules", gp(st, "rules"))
+        return promise_resolve(out)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_vol(val JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("val", val)
+    var v = JsVal.of_object()
+    v.set_str("get", mk_cb("vol_get", st.share()))
+    v.set_str("set", mk_cb("vol_set", st))
+    return v
+}
+
+fn make_cfg() JsVal {
+    var c = JsVal.of_object()
+    c.set_str("cwd", make_vol(JsVal.of_str("/ws")))
+    c.set_str("timeoutMs", make_vol(JsVal.of_int(5000)))
+    c.set_str("maxTimeoutMs", make_vol(JsVal.of_int(10000)))
+    c.set_str("maxOutputBytes", make_vol(JsVal.of_int(4096)))
+    c.set_str("maxSpillBytes", make_vol(JsVal.of_int(65536)))
+    c.set_str("graceMs", make_vol(JsVal.of_int(200)))
+    return c
+}
+
+fn make_policy_svc(mode Str, root Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("mode", JsVal.of_str(mode.clone()))
+    st.set_str("root", JsVal.of_str(root))
+    var s = JsVal.of_object()
+    s.set_str("defaultMode", JsVal.of_str(mode))
+    s.set_str("resolve", mk_cb("pol_resolve", st))
+    return s
+}
+
+fn make_sub(exit_code int, stdout Str, stderr Str, last_argv JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("exitCode", JsVal.of_int(exit_code))
+    st.set_str("stdout", JsVal.of_str(stdout))
+    st.set_str("stderr", JsVal.of_str(stderr))
+    st.set_str("lastArgv", last_argv)
+    var s = JsVal.of_object()
+    s.set_str("spawn", mk_cb("sub_spawn", st))
+    return s
+}
+
+fn case_1() void {
+    var cid = "case_1_helpers_and_identity"
+    var err_o = JsVal.of_object()
+    err_o.set_str("text", JsVal.of_str("Operation not permitted"))
+    var r_hit = JsVal.of_object()
+    r_hit.set_str("exitCode", JsVal.of_int(1))
+    r_hit.set_str("stderr", err_o.share())
+    var r_miss = JsVal.of_object()
+    r_miss.set_str("exitCode", JsVal.of_int(0))
+    r_miss.set_str("stderr", err_o)
+    var sigs = JsVal.of_array()
+    sigs.arr_push(JsVal.of_str("operation not permitted"))
+    var hit = classify_denial(r_hit, sigs.share())
+    var miss = classify_denial(r_miss, sigs)
+
+    var ctx = Context.new()
+    var refl = gp(ctx.js_val.share(), "reflect")
+    var _pr = call_3(gp(refl.share(), "provide"), refl, JsVal.of_str("sandboxPolicy"), make_policy_svc("workspace-write", "/ws"), JsVal.of_undefined())
+    var sb = SandboxBashExecutor.create(ctx, make_cfg()).js_val
+
+    var f1 = JsVal.of_object()
+    f1.set_str("hit", JsVal.of_bool(hit))
+    f1.set_str("miss", JsVal.of_bool(miss))
+    f1.set_str("inject", inject_services())
+    f1.set_str("sandboxMode", SandboxBashExecutor.sandbox_mode(sb.share()))
+    f1.set_str("inheritsLocal", JsVal.of_bool(js_instanceof(sb.share(), js_local_bash_ctor())))
+    f1.set_str("inheritsShell", JsVal.of_bool(js_instanceof(sb.share(), js_shell_executor_ctor())))
+    f1.set_str("inheritsSelf", JsVal.of_bool(js_instanceof(sb.share(), js_sandbox_bash_ctor())))
+    emit_trace(cid, 1, cid, f1)
+
+    var req1 = JsVal.of_object()
+    req1.set_str("command", JsVal.of_str("echo hi"))
+    var sp1 = call_1(gp(sb.share(), "resolve"), sb.share(), req1)
+    var exp_pol = JsVal.of_object()
+    exp_pol.set_str("mode", JsVal.of_str("read-only"))
+    exp_pol.set_str("workspaceRoot", JsVal.of_str("/other"))
+    exp_pol.set_str("allowNetwork", JsVal.of_bool(false))
+    exp_pol.set_str("writableRoots", JsVal.of_array())
+    var req2 = JsVal.of_object()
+    req2.set_str("command", JsVal.of_str("echo hi"))
+    req2.set_str("sandboxPolicy", exp_pol)
+    var sp2 = call_1(gp(sb.share(), "resolve"), sb, req2)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("defaultPolicyMode", gp(gp(sp1.share(), "sandboxPolicy"), "mode"))
+    f2.set_str("defaultPolicyRoot", gp(gp(sp1, "sandboxPolicy"), "workspaceRoot"))
+    f2.set_str("explicitPolicyMode", gp(gp(sp2.share(), "sandboxPolicy"), "mode"))
+    f2.set_str("explicitPolicyRoot", gp(gp(sp2, "sandboxPolicy"), "workspaceRoot"))
+    emit_trace(cid, 2, cid, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_full_access_and_confined"
+    var last1 = JsVal.of_object()
+    var cst1 = JsVal.of_object()
+    cst1.set_str("calls", JsVal.of_int(0))
+    var sbx1 = JsVal.of_object()
+    sbx1.set_str("confine", mk_cb("confine_reject", cst1.share()))
+    var ctx1 = Context.new()
+    var refl1 = gp(ctx1.js_val.share(), "reflect")
+    var _p1 = call_3(gp(refl1.share(), "provide"), refl1.share(), JsVal.of_str("subprocess"), make_sub(0, "ok", "", last1.share()), JsVal.of_undefined())
+    var _p2 = call_3(gp(refl1.share(), "provide"), refl1.share(), JsVal.of_str("sandboxPolicy"), make_policy_svc("danger-full-access", "/ws"), JsVal.of_undefined())
+    var _p3 = call_3(gp(refl1.share(), "provide"), refl1, JsVal.of_str("sandbox"), sbx1, JsVal.of_undefined())
+    var sb1 = SandboxBashExecutor.create(ctx1, make_cfg()).js_val
+    var rq1 = JsVal.of_object()
+    rq1.set_str("command", JsVal.of_str("echo full"))
+    rq1.set_str("onExpiry", JsVal.of_str("none"))
+    var ex1 = gp(await_box(call_1(gp(sb1.share(), "execute"), sb1.share(), call_1(gp(sb1.share(), "resolve"), sb1, rq1))), "val")
+    var r1a = call_0(gp(ex1.share(), "result"), ex1.share())
+    var r1b = call_0(gp(ex1.share(), "result"), ex1)
+    var memo = r1a.same_ref(r1b)
+    var res1 = gp(await_box(r1a), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("confineCalls", gp(cst1, "calls"))
+    f1.set_str("argv", gp(last1, "argv"))
+    f1.set_str("memoized", JsVal.of_bool(memo))
+    f1.set_str("sandbox", gp(res1.share(), "sandbox"))
+    f1.set_str("stdoutText", gp(gp(res1, "stdout"), "text"))
+    emit_trace(cid, 1, cid, f1)
+
+    var last2 = JsVal.of_object()
+    var sigs2 = JsVal.of_array()
+    sigs2.arr_push(JsVal.of_str("read-only file system"))
+    var cst2 = JsVal.of_object()
+    cst2.set_str("enf", JsVal.of_str("full"))
+    cst2.set_str("sigs", sigs2)
+    cst2.set_str("rules", JsVal.of_array())
+    var sbx2 = JsVal.of_object()
+    sbx2.set_str("confine", mk_cb("confine_ok", cst2))
+    var ctx2 = Context.new()
+    var refl2 = gp(ctx2.js_val.share(), "reflect")
+    var _q1 = call_3(gp(refl2.share(), "provide"), refl2.share(), JsVal.of_str("subprocess"), make_sub(1, "ok", "sandbox: Read-only file system", last2.share()), JsVal.of_undefined())
+    var _q2 = call_3(gp(refl2.share(), "provide"), refl2.share(), JsVal.of_str("sandboxPolicy"), make_policy_svc("read-only", "/ws"), JsVal.of_undefined())
+    var _q3 = call_3(gp(refl2.share(), "provide"), refl2, JsVal.of_str("sandbox"), sbx2, JsVal.of_undefined())
+    var sb2 = SandboxBashExecutor.create(ctx2, make_cfg()).js_val
+    var rq2 = JsVal.of_object()
+    rq2.set_str("command", JsVal.of_str("touch /x"))
+    rq2.set_str("onExpiry", JsVal.of_str("none"))
+    var ex2 = gp(await_box(call_1(gp(sb2.share(), "execute"), sb2.share(), call_1(gp(sb2.share(), "resolve"), sb2, rq2))), "val")
+    var res2 = gp(await_box(call_0(gp(ex2.share(), "result"), ex2.share())), "val")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("argv", gp(last2, "argv"))
+    f2.set_str("sandbox", gp(res2, "sandbox"))
+    f2.set_str("procSandbox", gp(ex2, "sandbox"))
+    emit_trace(cid, 2, cid, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_runner_failure_and_abort"
+    var last1 = JsVal.of_object()
+    var sigs1 = JsVal.of_array()
+    sigs1.arr_push(JsVal.of_str("permission denied"))
+    var fsigs1 = JsVal.of_array()
+    fsigs1.arr_push(JsVal.of_str("bwrap: setting up uid map:"))
+    var rule1 = JsVal.of_object()
+    rule1.set_str("fatalSignatures", fsigs1)
+    var rules1 = JsVal.of_array()
+    rules1.arr_push(rule1)
+    var cst1 = JsVal.of_object()
+    cst1.set_str("enf", JsVal.of_str("full"))
+    cst1.set_str("sigs", sigs1)
+    cst1.set_str("rules", rules1)
+    var sbx1 = JsVal.of_object()
+    sbx1.set_str("confine", mk_cb("confine_ok", cst1))
+    var ctx1 = Context.new()
+    var refl1 = gp(ctx1.js_val.share(), "reflect")
+    var _p1 = call_3(gp(refl1.share(), "provide"), refl1.share(), JsVal.of_str("subprocess"), make_sub(1, "", "bwrap: setting up uid map: Permission denied", last1), JsVal.of_undefined())
+    var _p2 = call_3(gp(refl1.share(), "provide"), refl1.share(), JsVal.of_str("sandboxPolicy"), make_policy_svc("workspace-write", "/ws"), JsVal.of_undefined())
+    var _p3 = call_3(gp(refl1.share(), "provide"), refl1, JsVal.of_str("sandbox"), sbx1, JsVal.of_undefined())
+    var sb1 = SandboxBashExecutor.create(ctx1, make_cfg()).js_val
+    var rq1 = JsVal.of_object()
+    rq1.set_str("command", JsVal.of_str("ls"))
+    rq1.set_str("onExpiry", JsVal.of_str("none"))
+    var ex1 = gp(await_box(call_1(gp(sb1.share(), "execute"), sb1.share(), call_1(gp(sb1.share(), "resolve"), sb1, rq1))), "val")
+    var b1 = await_box(call_0(gp(ex1.share(), "result"), ex1.share()))
+    var rsn1 = gp(b1, "reason")
+    var _d1 = await_box(gp(ex1.share(), "done"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("fgErrIsClass", JsVal.of_bool(js_instanceof(rsn1.share(), js_sandbox_unavailable_error_ctor())))
+    f1.set_str("fgErrCode", gp(rsn1, "code"))
+    f1.set_str("bgSandbox", gp(ex1, "sandbox"))
+    emit_trace(cid, 1, cid, f1)
+
+    var sub2 = JsVal.of_object()
+    sub2.set_str("spawn", mk_cb("sub_spawn_enoent", JsVal.of_undefined()))
+    var cst2 = JsVal.of_object()
+    cst2.set_str("enf", JsVal.of_str("full"))
+    cst2.set_str("sigs", JsVal.of_array())
+    cst2.set_str("rules", JsVal.of_array())
+    var sbx2 = JsVal.of_object()
+    sbx2.set_str("confine", mk_cb("confine_ok", cst2))
+    var ctx2 = Context.new()
+    var refl2 = gp(ctx2.js_val.share(), "reflect")
+    var _q1 = call_3(gp(refl2.share(), "provide"), refl2.share(), JsVal.of_str("subprocess"), sub2, JsVal.of_undefined())
+    var _q2 = call_3(gp(refl2.share(), "provide"), refl2.share(), JsVal.of_str("sandboxPolicy"), make_policy_svc("workspace-write", "/ws"), JsVal.of_undefined())
+    var _q3 = call_3(gp(refl2.share(), "provide"), refl2, JsVal.of_str("sandbox"), sbx2, JsVal.of_undefined())
+    var sb2 = SandboxBashExecutor.create(ctx2, make_cfg()).js_val
+    var rq2 = JsVal.of_object()
+    rq2.set_str("command", JsVal.of_str("ls"))
+    rq2.set_str("onExpiry", JsVal.of_str("none"))
+    var ex2 = gp(await_box(call_1(gp(sb2.share(), "execute"), sb2.share(), call_1(gp(sb2.share(), "resolve"), sb2, rq2))), "val")
+    var b2 = await_box(call_0(gp(ex2.share(), "result"), ex2.share()))
+    var rsn2 = gp(b2, "reason")
+    var _d2 = await_box(gp(ex2.share(), "done"))
+
+    var spawn_is_cls = js_instanceof(rsn2.share(), js_sandbox_unavailable_error_ctor())
+    var spawn_err_str = gp(rsn2.share(), "code")
+    if !spawn_is_cls {
+        spawn_err_str = JsVal.of_str(gp(rsn2.share(), "name").as_str() + ": " + gp(rsn2, "message").as_str())
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("spawnIsClass", JsVal.of_bool(spawn_is_cls))
+    f2.set_str("spawnErrCode", spawn_err_str)
+    f2.set_str("bgRunnerFailed", gp(gp(ex2.share(), "sandbox"), "runnerFailed"))
+    f2.set_str("bgDenied", gp(gp(ex2, "sandbox"), "denied"))
+    emit_trace(cid, 2, cid, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+}

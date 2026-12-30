@@ -1,0 +1,433 @@
+// Pure Auto `@deepseek-ai/dsh-bash-sandbox` mirrored from
+// `packages/shell/bash-sandbox/src/index.ts`
+// (blob 1cf112d309275b2c28a32eb349c7ad1dcb5d76b6) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_bash_local.index.LocalBashExecutor
+use dsh_bash_local.index.config_schema
+use dsh_bash_local.index.js_local_bash_ctor
+use dsh_bash_local.index.js_local_bash_proto
+use dsh_sandbox.diagnostics.classify_runner_failure
+use dsh_sandbox.diagnostics.is_runner_spawn_failure
+use dsh_sandbox.diagnostics.matches_signature
+use dsh_sandbox.index.sandbox_unavailable_error_create
+use helpers.classify_denial
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _sbe_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Required Cordis services (`SandboxBashExecutor.inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("subprocess"))
+    out.arr_push(JsVal.of_str("sandbox"))
+    out.arr_push(JsVal.of_str("sandboxPolicy"))
+    return out
+}
+
+fn sbe_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sbe_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sbe_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn sbe_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sbe_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sbe_copy_own(dst JsVal, src JsVal) void {
+    if is_nullable(src.share()) || src.tag() != TAG_OBJECT {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), sbe_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn sbe_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    var n = sbe_gp(err.share(), "name")
+    var m = sbe_gp(err, "message")
+    if m.tag() == TAG_STR {
+        if n.tag() == TAG_STR && n.as_str() != "" {
+            return n.as_str() + ": " + m.as_str()
+        }
+        return m.as_str()
+    }
+    return "Error"
+}
+
+fn sbe_facts_find(facts JsVal, proc JsVal) int {
+    var i = 0
+    while i < facts.arr_len() {
+        if sbe_gp(facts.arr_get(i), "k").same_ref(proc.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sbe_facts_set(facts JsVal, proc JsVal, val JsVal) void {
+    var idx = sbe_facts_find(facts.share(), proc.share())
+    if idx >= 0 {
+        facts.arr_get(idx).set_str("v", val)
+        return
+    }
+    var entry = JsVal.of_object()
+    entry.set_str("k", proc)
+    entry.set_str("v", val)
+    facts.arr_push(entry)
+}
+
+fn sbe_facts_take(facts JsVal, proc JsVal) JsVal {
+    var idx = sbe_facts_find(facts.share(), proc)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var entry = facts.arr_get(idx)
+    var val = sbe_gp(entry.share(), "v")
+    entry.set_str("k", JsVal.of_null())
+    entry.set_str("v", JsVal.of_undefined())
+    return val
+}
+
+fn sbe_decorate_result(ex JsVal, map_ok JsVal, map_err JsVal) JsVal {
+    var base_fn = sbe_gp(ex.share(), "result")
+    var dst = JsVal.of_object()
+    dst.set_str("ex", ex.share())
+    dst.set_str("base", base_fn)
+    dst.set_str("mapOk", map_ok)
+    dst.set_str("mapErr", map_err)
+    dst.set_str("decorated", JsVal.of_undefined())
+    ex.set_str("result", sbe_mk_cb("dec_result", dst))
+    return ex
+}
+
+fn sbe_throw_if_aborted(sig JsVal) void {
+    if is_nullable(sig.share()) {
+        return
+    }
+    var ab = sbe_gp(sig.share(), "aborted")
+    if ab.tag() != TAG_BOOL || !ab.as_bool() {
+        return
+    }
+    var ta = sbe_gp(sig.share(), "throwIfAborted")
+    if ta.tag() == TAG_FUNC {
+        var _t = sbe_call_0(ta, sig)
+        return
+    }
+    throw_plain_error("AbortError", "This operation was aborted")
+}
+
+fn sbe_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        var ctx_js = sbe_arg(args, 0)
+        var config = sbe_arg(args, 1)
+        var refl = sbe_gp(ctx_js.share(), "reflect")
+        var rid = sbe_gp(refl, "_root_id").as_int()
+        var ctx_wrap = Context { js_val: ctx_js.share(), root_id: rid }
+        var obj = LocalBashExecutor.create(ctx_wrap, config).js_val
+        obj.set_proto(js_sandbox_bash_proto())
+        var sp = sbe_gp(ctx_js, "sandboxPolicy")
+        obj.set_str("_mode", sbe_gp(sp, "defaultMode"))
+        obj.set_str("_processFacts", JsVal.of_array())
+        return obj
+    }
+    if op == "resolve" {
+        var req = sbe_arg(args, 0)
+        var base_res = sbe_gp(js_local_bash_proto(), "resolve")
+        var spec_obj = sbe_call_1(base_res, this_arg.share(), req.share())
+        var pol = sbe_gp(req, "sandboxPolicy")
+        if is_nullable(pol.share()) {
+            var sp_svc = sbe_gp(sbe_gp(this_arg, "ctx"), "sandboxPolicy")
+            pol = sbe_call_0(sbe_gp(sp_svc.share(), "resolve"), sp_svc)
+        }
+        var out = JsVal.of_object()
+        sbe_copy_own(out.share(), spec_obj)
+        out.set_str("sandboxPolicy", pol)
+        return out
+    }
+    if op == "dec_result" {
+        var cached = sbe_gp(st.share(), "decorated")
+        if cached.tag() != TAG_UNDEF {
+            return cached
+        }
+        var base_p = sbe_call_0(sbe_gp(st.share(), "base"), sbe_gp(st.share(), "ex"))
+        var p = promise_then(base_p, sbe_gp(st.share(), "mapOk"), sbe_gp(st.share(), "mapErr"))
+        st.set_str("decorated", p.share())
+        return p
+    }
+    if op == "map_full_access" {
+        var res = sbe_arg(args, 0)
+        var out = JsVal.of_object()
+        sbe_copy_own(out.share(), res)
+        var sb = JsVal.of_object()
+        sb.set_str("mode", sbe_gp(st, "mode"))
+        sb.set_str("denied", JsVal.of_bool(false))
+        out.set_str("sandbox", sb)
+        return out
+    }
+    if op == "execute" {
+        var sh_spec = sbe_arg(args, 0)
+        var policy = sbe_gp(sh_spec.share(), "sandboxPolicy")
+        var mode = sbe_gp(policy.share(), "mode")
+        if mode.tag() == TAG_STR && mode.as_str() == "danger-full-access" {
+            var super_exec = sbe_gp(js_local_bash_proto(), "execute")
+            var mst = JsVal.of_object()
+            mst.set_str("mode", mode)
+            return promise_then(
+                sbe_call_1(super_exec, this_arg, sh_spec),
+                sbe_mk_cb("wrap_full_exec", mst),
+                JsVal.of_undefined(),
+            )
+        }
+        var est = JsVal.of_object()
+        est.set_str("self", this_arg.share())
+        est.set_str("spec", sh_spec.share())
+        est.set_str("policy", policy)
+        est.set_str("mode", mode)
+        est.set_str("confined", JsVal.of_undefined())
+        var exec_argv = sbe_gp(this_arg.share(), "executeArgv")
+        return promise_then(
+            sbe_call_3(exec_argv, this_arg, sh_spec, sbe_mk_cb("prep_confine", est.share()), sbe_mk_cb("on_started", est.share())),
+            sbe_mk_cb("wrap_confined_exec", est),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "wrap_full_exec" {
+        return sbe_decorate_result(sbe_arg(args, 0), sbe_mk_cb("map_full_access", st), JsVal.of_undefined())
+    }
+    if op == "prep_confine" {
+        var sig = sbe_arg(args, 0)
+        var self_obj = sbe_gp(st.share(), "self")
+        var sandbox = sbe_gp(sbe_gp(self_obj, "ctx"), "sandbox")
+        var argv_in = JsVal.of_array()
+        argv_in.arr_push(JsVal.of_str("bash"))
+        argv_in.arr_push(JsVal.of_str("-c"))
+        argv_in.arr_push(sbe_gp(sbe_gp(st.share(), "spec"), "command"))
+        var pol_copy = JsVal.of_object()
+        sbe_copy_own(pol_copy.share(), sbe_gp(st.share(), "policy"))
+        pol_copy.set_str("mode", sbe_gp(st.share(), "mode"))
+        st.set_str("prepSignal", sig.share())
+        return promise_then(
+            sbe_call_3(sbe_gp(sandbox.share(), "confine"), sandbox, argv_in, pol_copy, sig),
+            sbe_mk_cb("prep_ok", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "prep_ok" {
+        var prepared = sbe_arg(args, 0)
+        sbe_throw_if_aborted(sbe_gp(st.share(), "prepSignal"))
+        st.set_str("confined", prepared.share())
+        return sbe_gp(prepared, "argv")
+    }
+    if op == "on_started" {
+        var proc = sbe_arg(args, 0)
+        var facts = sbe_gp(st.share(), "confined")
+        var argv = sbe_gp(facts.share(), "argv")
+        var rec = JsVal.of_object()
+        rec.set_str("mode", sbe_gp(st.share(), "mode"))
+        rec.set_str("enforcement", sbe_gp(facts.share(), "enforcement"))
+        rec.set_str("denialSignatures", sbe_gp(facts.share(), "denialSignatures"))
+        rec.set_str("runnerFailureRules", sbe_gp(facts, "runnerFailureRules"))
+        rec.set_str("runnerProgram", argv.arr_get(0))
+        rec.set_str("workdir", sbe_gp(sbe_gp(st.share(), "spec"), "workdir"))
+        sbe_facts_set(sbe_gp(sbe_gp(st, "self"), "_processFacts"), proc, rec)
+        return JsVal.of_undefined()
+    }
+    if op == "wrap_confined_exec" {
+        return sbe_decorate_result(sbe_arg(args, 0), sbe_mk_cb("map_confined_ok", st.share()), sbe_mk_cb("map_confined_err", st))
+    }
+    if op == "map_confined_ok" {
+        var res = sbe_arg(args, 0)
+        var confined = sbe_gp(st.share(), "confined")
+        var mode = sbe_gp(st, "mode")
+        if confined.tag() == TAG_UNDEF {
+            var out0 = JsVal.of_object()
+            sbe_copy_own(out0.share(), res)
+            var sb0 = JsVal.of_object()
+            sb0.set_str("mode", mode)
+            sb0.set_str("denied", JsVal.of_bool(false))
+            out0.set_str("sandbox", sb0)
+            return out0
+        }
+        var enf = sbe_gp(confined.share(), "enforcement")
+        var sigs = sbe_gp(confined.share(), "denialSignatures")
+        var rules = sbe_gp(confined, "runnerFailureRules")
+        var exit_c = sbe_gp(res.share(), "exitCode")
+        var stderr_t = sbe_gp(sbe_gp(res.share(), "stderr"), "text").as_str()
+        var rf = classify_runner_failure(exit_c, stderr_t, rules)
+        if rf.tag() != TAG_UNDEF && rf.tag() != 1 {
+            return promise_reject(sandbox_unavailable_error_create(mode.as_str(), sbe_gp(rf, "detail")))
+        }
+        var out = JsVal.of_object()
+        sbe_copy_own(out.share(), res.share())
+        var sb = JsVal.of_object()
+        sb.set_str("mode", mode)
+        sb.set_str("denied", JsVal.of_bool(classify_denial(res, sigs)))
+        sb.set_str("enforcement", enf)
+        out.set_str("sandbox", sb)
+        return out
+    }
+    if op == "map_confined_err" {
+        var err = sbe_arg(args, 0)
+        var sh_spec = sbe_gp(st.share(), "spec")
+        var sig = sbe_gp(sh_spec.share(), "signal")
+        sbe_throw_if_aborted(sig)
+        var confined = sbe_gp(st.share(), "confined")
+        if confined.tag() != TAG_UNDEF {
+            var prog = sbe_gp(confined, "runnerProgram")
+            if prog.tag() == TAG_UNDEF {
+                prog = sbe_gp(sbe_gp(st.share(), "confined"), "argv").arr_get(0)
+            }
+            var wd = sbe_gp(sh_spec, "workdir").as_str()
+            if is_runner_spawn_failure(err.share(), prog, wd) {
+                return promise_reject(sandbox_unavailable_error_create(sbe_gp(st, "mode").as_str(), JsVal.of_str(sbe_err_str(err))))
+            }
+        }
+        return promise_reject(err)
+    }
+    if op == "on_process_done" {
+        var proc = sbe_arg(args, 0)
+        var stderr_s = sbe_arg(args, 1).as_str()
+        var prov_rej = sbe_arg(args, 2).as_bool()
+        var prov_err = sbe_arg(args, 3)
+        var facts = sbe_facts_take(sbe_gp(this_arg.share(), "_processFacts"), proc.share())
+        if facts.tag() != TAG_UNDEF {
+            var rf = false
+            if prov_rej {
+                rf = is_runner_spawn_failure(prov_err, sbe_gp(facts.share(), "runnerProgram"), sbe_gp(facts.share(), "workdir").as_str())
+            } else {
+                var rres = classify_runner_failure(sbe_gp(proc.share(), "exitCode"), stderr_s.clone(), sbe_gp(facts.share(), "runnerFailureRules"))
+                rf = rres.tag() != TAG_UNDEF && rres.tag() != 1
+            }
+            var sb = JsVal.of_object()
+            sb.set_str("mode", sbe_gp(facts.share(), "mode"))
+            sb.set_str("denied", JsVal.of_bool(!rf && matches_signature(sbe_gp(proc.share(), "exitCode"), stderr_s, sbe_gp(facts.share(), "denialSignatures"))))
+            sb.set_str("enforcement", sbe_gp(facts, "enforcement"))
+            if rf {
+                sb.set_str("runnerFailed", JsVal.of_bool(true))
+            }
+            proc.set_str("sandbox", sb)
+        }
+        var super_opd = sbe_gp(js_local_bash_proto(), "onProcessDone")
+        var a = List<JsVal>.new()
+        a.push(proc.move)
+        a.push(JsVal.of_str(stderr_s))
+        a.push(JsVal.of_bool(prov_rej))
+        a.push(prov_err.move)
+        var _s = proxy_apply(super_opd, this_arg, a)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SbeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sbe_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SbeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sbe_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SbeCb { op: op, st: st })
+}
+
+/// Shared prototype for `SandboxBashExecutor` (inherits `LocalBashExecutor.prototype`).
+pub fn js_sandbox_bash_proto() JsVal {
+    return sbe_gp(js_sandbox_bash_ctor(), "prototype")
+}
+
+/// JS constructor for `SandboxBashExecutor`.
+pub fn js_sandbox_bash_ctor() JsVal {
+    if _sbe_ctor_box.len() == 0 {
+        var parent_ctor = js_local_bash_ctor()
+        var cb JsCallable = SbeCb { op: "svc_ctor", st: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("SandboxBashExecutor", parent_ctor, cb)
+        var p = sbe_gp(ctor.share(), "prototype")
+        p.set_str("resolve", sbe_mk_cb("resolve", JsVal.of_undefined()))
+        p.set_str("execute", sbe_mk_cb("execute", JsVal.of_undefined()))
+        p.set_str("onProcessDone", sbe_mk_cb("on_process_done", JsVal.of_undefined()))
+        ctor.set_str("inject", inject_services())
+        ctor.set_str("Config", config_schema())
+        _sbe_ctor_box.push(ctor.move)
+    }
+    return _sbe_ctor_box.get(0).share()
+}
+
+/// Sandbox-consuming bash executor (`SandboxBashExecutor extends LocalBashExecutor`).
+pub type SandboxBashExecutor {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal) SandboxBashExecutor {
+        var args = JsVal.of_array()
+        args.arr_push(ctx.js_val)
+        args.arr_push(config)
+        var call_args = List<JsVal>.new()
+        call_args.push(args.arr_get(0))
+        call_args.push(args.arr_get(1))
+        var obj = proxy_apply(js_sandbox_bash_ctor(), JsVal.of_undefined(), call_args)
+        return SandboxBashExecutor { js_val: obj }
+    }
+
+    static fn sandbox_mode(exec JsVal) JsVal {
+        return sbe_gp(exec, "_mode")
+    }
+
+    static fn ctor_js() JsVal {
+        return js_sandbox_bash_ctor()
+    }
+}
