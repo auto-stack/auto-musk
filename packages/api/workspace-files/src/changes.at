@@ -1,0 +1,714 @@
+// Pure Auto `@deepseek-ai/dsh-api-workspace-files/changes` mirrored from
+// `packages/api/workspace-files/src/changes.ts`
+// (blob 2d38f031a0f389f5867823f2d912b27a130945f0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `Deque` is replaced by a head-indexed JS array FIFO buffer (amortized O(1) push/shift),
+// documented in `upstream/maps/packages/api/workspace-files/src/changes.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_typert_protocol.index.remote_error_create
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn cf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cf_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cf_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn cf_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cf_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cf_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cf_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CfCb { op: op, st: st })
+}
+
+fn cf_is_aborted(sig JsVal) bool {
+    var ab = cf_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn cf_abort_err(sig JsVal) JsVal {
+    var r = cf_gp(sig, "reason")
+    if r.tag() != TAG_UNDEF {
+        return r
+    }
+    var e = new_error_with_stack("This operation was aborted", "")
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn cf_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    var m = cf_gp(err.share(), "message")
+    if m.tag() == TAG_STR {
+        return m.as_str()
+    }
+    return ""
+}
+
+fn cf_make_iter_result(val JsVal, done bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("value", val)
+    r.set_str("done", JsVal.of_bool(done))
+    return r
+}
+
+fn cf_make_abort_controller() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_undefined())
+    sig.set_str("_listeners", JsVal.of_array())
+    sig.set_str("addEventListener", cf_mk_cb("sig_add", sig.share()))
+    sig.set_str("removeEventListener", cf_mk_cb("sig_rm", sig.share()))
+    var ctl = JsVal.of_object()
+    ctl.set_str("signal", sig.share())
+    ctl.set_str("abort", cf_mk_cb("ctl_abort", sig))
+    return ctl
+}
+
+fn cf_sig_fire(sig JsVal, reason JsVal) void {
+    if cf_is_aborted(sig.share()) {
+        return
+    }
+    sig.set_str("aborted", JsVal.of_bool(true))
+    sig.set_str("reason", reason)
+    var ls = cf_gp(sig.share(), "_listeners")
+    var snap = JsVal.of_array()
+    var i = 0
+    while i < ls.arr_len() {
+        snap.arr_push(ls.arr_get(i))
+        i = i + 1
+    }
+    sig.set_str("_listeners", JsVal.of_array())
+    i = 0
+    while i < snap.arr_len() {
+        var entry = snap.arr_get(i)
+        var fn_v = cf_gp(entry, "fn")
+        if fn_v.tag() == TAG_FUNC {
+            var _r = cf_call_0(fn_v, sig.share())
+        }
+        i = i + 1
+    }
+}
+
+fn cf_combine_signals(s1 JsVal, s2 JsVal) JsVal {
+    var ctl = cf_make_abort_controller()
+    var out = cf_gp(ctl.share(), "signal")
+    if cf_is_aborted(s1.share()) {
+        cf_sig_fire(out.share(), cf_abort_err(s1))
+        return out
+    }
+    if cf_is_aborted(s2.share()) {
+        cf_sig_fire(out.share(), cf_abort_err(s2))
+        return out
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("once", JsVal.of_bool(true))
+    var st1 = JsVal.of_object()
+    st1.set_str("out", out.share())
+    st1.set_str("src", s1.share())
+    var st2 = JsVal.of_object()
+    st2.set_str("out", out.share())
+    st2.set_str("src", s2.share())
+    var add1 = cf_gp(s1.share(), "addEventListener")
+    if add1.tag() == TAG_FUNC {
+        var _a1 = cf_call_3(add1, s1, JsVal.of_str("abort"), cf_mk_cb("relay_abort", st1), opts.share())
+    }
+    var add2 = cf_gp(s2.share(), "addEventListener")
+    if add2.tag() == TAG_FUNC {
+        var _a2 = cf_call_3(add2, s2, JsVal.of_str("abort"), cf_mk_cb("relay_abort", st2), opts)
+    }
+    return out
+}
+
+fn cf_follower_push(f JsVal, observed JsVal) void {
+    if cf_gp(f.share(), "closed").as_bool() {
+        return
+    }
+    var q = cf_gp(f.share(), "queue")
+    q.arr_push(observed)
+    var wake = cf_gp(f.share(), "wake")
+    if wake.tag() == TAG_FUNC {
+        f.set_str("wake", JsVal.of_undefined())
+        var _w = cf_call_1(wake, JsVal.of_undefined(), JsVal.of_undefined())
+    }
+}
+
+fn cf_follower_pop(f JsVal) JsVal {
+    var q = cf_gp(f.share(), "queue")
+    var head = cf_gp(f.share(), "head").as_int()
+    if head >= q.arr_len() {
+        return JsVal.of_undefined()
+    }
+    var item = q.arr_get(head)
+    head = head + 1
+    if head >= q.arr_len() {
+        f.set_str("queue", JsVal.of_array())
+        f.set_str("head", JsVal.of_int(0))
+    } else {
+        f.set_str("head", JsVal.of_int(head))
+    }
+    return item
+}
+
+fn cf_follower_close(f JsVal) JsVal {
+    var existing = cf_gp(f.share(), "closing")
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    f.set_str("closed", JsVal.of_bool(true))
+    var init_p = cf_gp(f.share(), "initPromise")
+    var p1 = promise_then(init_p, cf_mk_cb("run_unwatch", JsVal.of_undefined()), JsVal.of_undefined())
+    var closing = promise_finally(p1, cf_gp(f.share(), "release"))
+    f.set_str("closing", closing.share())
+    var ctl = cf_gp(f.share(), "controller")
+    var _ab = cf_call_0(cf_gp(ctl.share(), "abort"), ctl)
+    var wake = cf_gp(f.share(), "wake")
+    if wake.tag() == TAG_FUNC {
+        f.set_str("wake", JsVal.of_undefined())
+        var _w = cf_call_1(wake, JsVal.of_undefined(), JsVal.of_undefined())
+    }
+    return closing
+}
+
+fn cf_follower_fail(f JsVal, err JsVal) void {
+    f.set_str("error", err)
+    var ctl = cf_gp(f, "controller")
+    var _ab = cf_call_0(cf_gp(ctl.share(), "abort"), ctl)
+}
+
+fn cf_remove_follower(followers JsVal, target JsVal) void {
+    var i = 0
+    while i < followers.arr_len() {
+        if followers.arr_get(i).same_ref(target.share()) {
+            followers.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn cf_stat_step(st JsVal) JsVal {
+    var fs = cf_gp(cf_gp(st.share(), "ctx"), "fs")
+    var target = cf_gp(st.share(), "target")
+    var sig = cf_gp(st.share(), "signal")
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = cf_call_2(cf_gp(fs.share(), "stat"), fs, target, sig)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    return promise_then(
+        promise_resolve(p),
+        cf_mk_cb("stat_ok", st.share()),
+        cf_mk_cb("swallow_if_aborted", st),
+    )
+}
+
+fn cf_finish(st JsVal, done_val JsVal, err JsVal, is_err bool) JsVal {
+    if cf_gp(st.share(), "finished").as_bool() {
+        if is_err {
+            return promise_reject(err)
+        }
+        return promise_resolve(cf_make_iter_result(JsVal.of_undefined(), true))
+    }
+    st.set_str("finished", JsVal.of_bool(true))
+    var f = cf_gp(st.share(), "follower")
+    var init_res = cf_gp(f.share(), "initResolve")
+    if init_res.tag() == TAG_FUNC {
+        f.set_str("initResolve", JsVal.of_undefined())
+        var _ir = cf_call_1(init_res, JsVal.of_undefined(), cf_gp(st, "unwatch"))
+    }
+    var cp = cf_follower_close(f)
+    var fst = JsVal.of_object()
+    fst.set_str("val", done_val)
+    fst.set_str("err", err)
+    fst.set_str("isErr", JsVal.of_bool(is_err))
+    return promise_then(cp, cf_mk_cb("finish_after_close", fst), JsVal.of_undefined())
+}
+
+fn cf_drain(st JsVal) JsVal {
+    var f = cf_gp(st.share(), "follower")
+    if cf_gp(f.share(), "closed").as_bool() {
+        var ferr = cf_gp(f, "error")
+        if ferr.tag() != TAG_UNDEF {
+            return cf_finish(st, JsVal.of_undefined(), ferr, true)
+        }
+        return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+    }
+    var obs = cf_follower_pop(f.share())
+    if obs.tag() != TAG_UNDEF {
+        var target = cf_gp(st.share(), "target")
+        var observed = obs.arr_get(0)
+        var tkey1 = cf_gp(observed, "targetKey")
+        var tkey2 = cf_gp(target, "targetKey")
+        if !(tkey1.same_ref(tkey2.share())) && !(tkey1.tag() == TAG_STR && tkey2.tag() == TAG_STR && tkey1.as_str() == tkey2.as_str()) {
+            return cf_drain(st)
+        }
+        return promise_then(
+            cf_stat_step(st.share()),
+            cf_mk_cb("after_change_stat", st.share()),
+            cf_mk_cb("step_err", st),
+        )
+    }
+    var pwr = promise_with_resolvers()
+    f.set_str("wake", cf_gp(pwr.share(), "resolve"))
+    return promise_then(
+        cf_gp(pwr, "promise"),
+        cf_mk_cb("after_wake", st.share()),
+        cf_mk_cb("step_err", st),
+    )
+}
+
+fn cf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "sig_add" {
+        var ev = cf_arg(args, 0)
+        var fn_v = cf_arg(args, 1)
+        if ev.tag() == TAG_STR && ev.as_str() == "abort" && fn_v.tag() == TAG_FUNC {
+            if cf_is_aborted(st.share()) {
+                var _r = cf_call_0(fn_v, st)
+                return JsVal.of_undefined()
+            }
+            var entry = JsVal.of_object()
+            entry.set_str("fn", fn_v)
+            cf_gp(st, "_listeners").arr_push(entry)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_rm" {
+        var fn_v = cf_arg(args, 1)
+        var ls = cf_gp(st, "_listeners")
+        var i = 0
+        while i < ls.arr_len() {
+            if cf_gp(ls.arr_get(i), "fn").same_ref(fn_v.share()) {
+                ls.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ctl_abort" {
+        var r = cf_arg(args, 0)
+        if r.tag() == TAG_UNDEF {
+            var e = new_error_with_stack("This operation was aborted", "")
+            e.set_str("name", JsVal.of_str("AbortError"))
+            r = e
+        }
+        cf_sig_fire(st, r)
+        return JsVal.of_undefined()
+    }
+    if op == "relay_abort" {
+        cf_sig_fire(cf_gp(st.share(), "out"), cf_abort_err(cf_gp(st, "src")))
+        return JsVal.of_undefined()
+    }
+    if op == "on_observed" {
+        var followers = cf_gp(st, "followers")
+        var pair = JsVal.of_array()
+        pair.arr_push(cf_arg(args, 0))
+        pair.arr_push(cf_arg(args, 1))
+        var i = 0
+        while i < followers.arr_len() {
+            cf_follower_push(followers.arr_get(i), pair.share())
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        return cf_mk_cb("effect_dispose", st)
+    }
+    if op == "effect_dispose" {
+        var followers = cf_gp(st, "followers")
+        var ps = JsVal.of_array()
+        var i = 0
+        while i < followers.arr_len() {
+            ps.arr_push(cf_follower_close(followers.arr_get(i)))
+            i = i + 1
+        }
+        return promise_then(promise_all(ps), cf_mk_cb("clear_followers", followers), JsVal.of_undefined())
+    }
+    if op == "clear_followers" {
+        while st.arr_len() > 0 {
+            st.arr_splice_remove_one(0)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "run_unwatch" {
+        var uw = cf_arg(args, 0)
+        if uw.tag() == TAG_FUNC {
+            return cf_call_0(uw, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "release_follower" {
+        var outer = cf_gp(st.share(), "outerSignal")
+        var rm = cf_gp(outer.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _rm = cf_call_2(rm, outer, JsVal.of_str("abort"), cf_gp(st.share(), "cancel"))
+        }
+        cf_remove_follower(cf_gp(st.share(), "followers"), cf_gp(st, "follower"))
+        return JsVal.of_undefined()
+    }
+    if op == "cancel_follower" {
+        var p = cf_follower_close(cf_gp(st.share(), "follower"))
+        var logger = cf_gp(cf_gp(st, "ctx"), "logger")
+        var _c = promise_then(p, JsVal.of_undefined(), cf_mk_cb("log_err", logger))
+        return JsVal.of_undefined()
+    }
+    if op == "log_err" {
+        if !is_nullable(st.share()) {
+            var ef = cf_gp(st.share(), "error")
+            if ef.tag() == TAG_FUNC {
+                var _r = cf_call_1(ef, st, cf_arg(args, 0))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "swallow_if_aborted" {
+        if cf_is_aborted(cf_gp(st, "signal")) {
+            return JsVal.of_undefined()
+        }
+        return promise_reject(cf_arg(args, 0))
+    }
+    if op == "stat_ok" {
+        var info = cf_arg(args, 0)
+        if !is_nullable(info.share()) {
+            var ty = cf_gp(info.share(), "type")
+            if ty.tag() == TAG_STR && ty.as_str() == "directory" {
+                var fs = cf_gp(cf_gp(st.share(), "ctx"), "fs")
+                var contains = cf_call_2(cf_gp(fs.share(), "contains"), fs, cf_gp(st.share(), "root"), cf_gp(st.share(), "target"))
+                if !(contains.tag() == TAG_BOOL && contains.as_bool()) {
+                    var det = JsVal.of_object()
+                    det.set_str("path", cf_gp(st, "path"))
+                    return promise_reject(remote_error_create("workspace-file/outside-workspace", "Directory is outside the workspace", det, JsVal.of_undefined()))
+                }
+            }
+        }
+        return info
+    }
+    if op == "watch_cb" {
+        var err = cf_arg(args, 0)
+        var f = cf_gp(st.share(), "follower")
+        if err.tag() != TAG_UNDEF {
+            cf_follower_fail(f, err)
+        } else if !(cf_gp(f.share(), "closed").as_bool()) {
+            var pair = JsVal.of_array()
+            pair.arr_push(cf_gp(st, "target"))
+            cf_follower_push(f, pair)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "after_root" {
+        var root = cf_arg(args, 0)
+        var f = cf_gp(st.share(), "follower")
+        if is_nullable(root.share()) || cf_is_aborted(cf_gp(st.share(), "signal")) || cf_gp(f, "closed").as_bool() {
+            return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        st.set_str("root", root)
+        var fs = cf_gp(cf_gp(st.share(), "ctx"), "fs")
+        var ropts = JsVal.of_object()
+        ropts.set_str("cwd", cf_gp(st.share(), "workspaceRoot"))
+        ropts.set_str("signal", cf_gp(st.share(), "signal"))
+        var p = cf_call_2(cf_gp(fs.share(), "resolve"), fs, cf_gp(st.share(), "path"), ropts)
+        return promise_then(
+            promise_then(promise_resolve(p), JsVal.of_undefined(), cf_mk_cb("swallow_if_aborted", st.share())),
+            cf_mk_cb("after_target", st.share()),
+            cf_mk_cb("step_err", st),
+        )
+    }
+    if op == "after_target" {
+        var target = cf_arg(args, 0)
+        if is_nullable(target.share()) || cf_is_aborted(cf_gp(st.share(), "signal")) {
+            return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        st.set_str("target", target)
+        return promise_then(
+            cf_stat_step(st.share()),
+            cf_mk_cb("after_init_stat", st.share()),
+            cf_mk_cb("step_err", st),
+        )
+    }
+    if op == "after_init_stat" {
+        if cf_is_aborted(cf_gp(st.share(), "signal")) {
+            return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        var fs = cf_gp(cf_gp(st.share(), "ctx"), "fs")
+        var target = cf_gp(st.share(), "target")
+        var sig = cf_gp(st.share(), "signal")
+        var wst = JsVal.of_object()
+        wst.set_str("follower", cf_gp(st.share(), "follower"))
+        wst.set_str("target", target.share())
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = cf_call_3(cf_gp(fs.share(), "watch"), fs, target, cf_mk_cb("watch_cb", wst), sig)
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            return cf_dispatch("watch_err", st, JsVal.of_undefined(), args)
+        }
+        return promise_then(
+            promise_resolve(p),
+            cf_mk_cb("after_watch_ok", st.share()),
+            cf_mk_cb("watch_err", st),
+        )
+    }
+    if op == "after_watch_ok" {
+        var uw = cf_arg(args, 0)
+        st.set_str("unwatch", uw.share())
+        var f = cf_gp(st.share(), "follower")
+        var ferr = cf_gp(f.share(), "error")
+        if ferr.tag() != TAG_UNDEF {
+            var det = JsVal.of_object()
+            det.set_str("path", cf_gp(st.share(), "path"))
+            return cf_finish(st, JsVal.of_undefined(), remote_error_create("workspace-file/watch-unsupported", cf_err_msg(ferr), det, JsVal.of_undefined()), true)
+        }
+        var init_res = cf_gp(f.share(), "initResolve")
+        if init_res.tag() == TAG_FUNC {
+            f.set_str("initResolve", JsVal.of_undefined())
+            var _ir = cf_call_1(init_res, JsVal.of_undefined(), uw)
+        }
+        if cf_is_aborted(cf_gp(st.share(), "signal")) {
+            return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        st.set_str("readySent", JsVal.of_bool(true))
+        var fr = JsVal.of_object()
+        fr.set_str("kind", JsVal.of_str("ready"))
+        return cf_make_iter_result(fr, false)
+    }
+    if op == "watch_err" {
+        var err = cf_arg(args, 0)
+        var f = cf_gp(st.share(), "follower")
+        var ferr = cf_gp(f, "error")
+        if cf_is_aborted(cf_gp(st.share(), "signal")) && ferr.tag() == TAG_UNDEF {
+            return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        var failure = err
+        if ferr.tag() != TAG_UNDEF {
+            failure = ferr
+        }
+        var det = JsVal.of_object()
+        det.set_str("path", cf_gp(st.share(), "path"))
+        return cf_finish(st, JsVal.of_undefined(), remote_error_create("workspace-file/watch-unsupported", cf_err_msg(failure), det, JsVal.of_undefined()), true)
+    }
+    if op == "after_change_stat" {
+        var info = cf_arg(args, 0)
+        if cf_is_aborted(cf_gp(st.share(), "signal")) {
+            return cf_finish(st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        var fs = cf_gp(cf_gp(st.share(), "ctx"), "fs")
+        var abs_p = cf_call_1(cf_gp(fs.share(), "processPath"), fs, cf_gp(st, "target"))
+        var ch = JsVal.of_object()
+        ch.set_str("absolutePath", abs_p)
+        if !is_nullable(info.share()) {
+            ch.set_str("version", cf_gp(info, "version"))
+        } else {
+            ch.set_str("absent", JsVal.of_bool(true))
+        }
+        var fr = JsVal.of_object()
+        fr.set_str("kind", JsVal.of_str("change"))
+        fr.set_str("change", ch)
+        return cf_make_iter_result(fr, false)
+    }
+    if op == "after_wake" {
+        return cf_drain(st)
+    }
+    if op == "step_err" {
+        return cf_finish(st, JsVal.of_undefined(), cf_arg(args, 0), true)
+    }
+    if op == "finish_after_close" {
+        if cf_gp(st.share(), "isErr").as_bool() {
+            return promise_reject(cf_gp(st, "err"))
+        }
+        return cf_make_iter_result(cf_gp(st, "val"), true)
+    }
+    if op == "iter_next" {
+        if cf_gp(st.share(), "finished").as_bool() {
+            return promise_resolve(cf_make_iter_result(JsVal.of_undefined(), true))
+        }
+        if !(cf_gp(st.share(), "started").as_bool()) {
+            st.set_str("started", JsVal.of_bool(true))
+            var outer = cf_gp(st.share(), "outerSignal")
+            if cf_is_aborted(outer.share()) {
+                st.set_str("finished", JsVal.of_bool(true))
+                return promise_reject(cf_abort_err(outer))
+            }
+            var followers = cf_gp(st.share(), "followers")
+            var pwr = promise_with_resolvers()
+            var follower = JsVal.of_object()
+            var ctl = cf_make_abort_controller()
+            follower.set_str("controller", ctl.share())
+            follower.set_str("initPromise", cf_gp(pwr.share(), "promise"))
+            follower.set_str("initResolve", cf_gp(pwr, "resolve"))
+            follower.set_str("error", JsVal.of_undefined())
+            follower.set_str("queue", JsVal.of_array())
+            follower.set_str("head", JsVal.of_int(0))
+            follower.set_str("wake", JsVal.of_undefined())
+            follower.set_str("closed", JsVal.of_bool(false))
+            follower.set_str("closing", JsVal.of_undefined())
+            var cancel_st = JsVal.of_object()
+            cancel_st.set_str("ctx", cf_gp(st.share(), "ctx"))
+            cancel_st.set_str("follower", follower.share())
+            var cancel = cf_mk_cb("cancel_follower", cancel_st)
+            var rel_st = JsVal.of_object()
+            rel_st.set_str("outerSignal", outer.share())
+            rel_st.set_str("cancel", cancel.share())
+            rel_st.set_str("followers", followers.share())
+            rel_st.set_str("follower", follower.share())
+            follower.set_str("release", cf_mk_cb("release_follower", rel_st))
+            var combined = cf_combine_signals(outer.share(), cf_gp(ctl, "signal"))
+            var add_fn = cf_gp(combined.share(), "addEventListener")
+            if add_fn.tag() == TAG_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var _a = cf_call_3(add_fn, combined.share(), JsVal.of_str("abort"), cancel, opts)
+            }
+            followers.arr_push(follower.share())
+            st.set_str("follower", follower)
+            st.set_str("signal", combined.share())
+            var fs = cf_gp(cf_gp(st.share(), "ctx"), "fs")
+            var ropts = JsVal.of_object()
+            ropts.set_str("signal", combined)
+            var rp = cf_call_2(cf_gp(fs.share(), "resolve"), fs, cf_gp(st.share(), "workspaceRoot"), ropts)
+            return promise_then(
+                promise_then(promise_resolve(rp), JsVal.of_undefined(), cf_mk_cb("swallow_if_aborted", st.share())),
+                cf_mk_cb("after_root", st.share()),
+                cf_mk_cb("step_err", st),
+            )
+        }
+        return cf_drain(st)
+    }
+    if op == "iter_return" {
+        return cf_finish(st, cf_arg(args, 0), JsVal.of_undefined(), false)
+    }
+    if op == "iter_throw" {
+        return cf_finish(st, JsVal.of_undefined(), cf_arg(args, 0), true)
+    }
+    return JsVal.of_undefined()
+}
+
+type CfCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cf_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CfCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Owns target watches, instrumented observations, and every open `changes` generation.
+pub type WorkspaceChangeFeed {
+    pub raw JsVal
+
+    static fn create(ctx Context) WorkspaceChangeFeed {
+        var cjs = ctx.js_val.share()
+        var followers = JsVal.of_array()
+        var st = JsVal.of_object()
+        st.set_str("ctx", cjs.share())
+        st.set_str("followers", followers.share())
+
+        var on_fn = cf_gp(cjs.share(), "on")
+        if on_fn.tag() == TAG_FUNC {
+            var _o = cf_call_2(on_fn, cjs.share(), JsVal.of_str("fs/observed"), cf_mk_cb("on_observed", st.share()))
+        }
+        var eff_fn = cf_gp(cjs.share(), "effect")
+        if eff_fn.tag() == TAG_FUNC {
+            var _e = cf_call_2(eff_fn, cjs, cf_mk_cb("effect_setup", st.share()), JsVal.of_str("workspace-files.changes"))
+        }
+        return WorkspaceChangeFeed { raw: st }
+    }
+
+    fn follow(workspace_root Str, path Str, signal JsVal) JsVal {
+        var st = JsVal.of_object()
+        st.set_str("ctx", cf_gp(.raw.share(), "ctx"))
+        st.set_str("followers", cf_gp(.raw.share(), "followers"))
+        st.set_str("workspaceRoot", JsVal.of_str(workspace_root))
+        st.set_str("path", JsVal.of_str(path))
+        st.set_str("outerSignal", signal)
+        st.set_str("signal", JsVal.of_undefined())
+        st.set_str("follower", JsVal.of_undefined())
+        st.set_str("root", JsVal.of_undefined())
+        st.set_str("target", JsVal.of_undefined())
+        st.set_str("unwatch", JsVal.of_undefined())
+        st.set_str("started", JsVal.of_bool(false))
+        st.set_str("readySent", JsVal.of_bool(false))
+        st.set_str("finished", JsVal.of_bool(false))
+
+        var it = JsVal.of_object()
+        it.set_str("next", cf_mk_cb("iter_next", st.share()))
+        it.set_str("return", cf_mk_cb("iter_return", st.share()))
+        it.set_str("throw", cf_mk_cb("iter_throw", st))
+        it.set_prop(JsKey.sym(sym_async_iterator()), cf_mk_cb("self_iter", JsVal.of_undefined()))
+        return it
+    }
+}
