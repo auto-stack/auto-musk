@@ -1,0 +1,647 @@
+// Pure Auto `@deepseek-ai/dsh-api-terminal-controller/retention` mirrored from
+// `packages/api/terminal-controller/src/retention.ts`
+// (blob 80a70bceef0a827f354b34c139ed8008f45ccf87) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto has no Node `setTimeout`/`performance.now` event loop, so scheduling
+// uses an internal deterministic virtual timer queue (`retention_reset` /
+// `retention_now_ms` / `retention_active_timer_count` / `retention_advance_ms`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_typert_protocol.index.remote_error_create
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const MAX_TIMER_DELAY_MS f64 = 2147483647.0d
+
+// ---------------------------------------------------------------------------
+// Deterministic virtual timer queue
+// ---------------------------------------------------------------------------
+
+var _ret_clock_now f64 = 0.0d
+var _ret_next_timer_id int = 1
+var _ret_timers List<dynamic> = List<dynamic>.new()
+
+/// Reset virtual retention clock and clear all scheduled timers.
+pub fn retention_reset() void {
+    _ret_clock_now = 0.0d
+    _ret_next_timer_id = 1
+    _ret_timers = List<dynamic>.new()
+}
+
+/// Current virtual retention clock in milliseconds.
+pub fn retention_now_ms() f64 {
+    return _ret_clock_now
+}
+
+/// Number of uncancelled active retention timers.
+pub fn retention_active_timer_count() int {
+    var n = 0
+    var i = 0
+    while i < _ret_timers.len() {
+        var r dynamic = _ret_timers.get(i)
+        var cancelled bool = r.cancelled
+        if !cancelled {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn ret_sched_timer(delay_ms f64, cb JsVal) int {
+    var d = delay_ms
+    if d < 0.0d { d = 0.0d }
+    var tid = _ret_next_timer_id
+    _ret_next_timer_id = _ret_next_timer_id + 1
+    var rec dynamic = {
+        "id": tid,
+        "fire_at": _ret_clock_now + d,
+        "cb_raw": cb.raw,
+        "cancelled": false
+    }
+    _ret_timers.push(rec.move)
+    return tid
+}
+
+fn ret_clear_timer(tid int) void {
+    if tid <= 0 { return }
+    var i = 0
+    while i < _ret_timers.len() {
+        var r dynamic = _ret_timers.get(i)
+        var id int = r.id
+        if id == tid {
+            r.cancelled = true
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn ret_drain() void {
+    var k = 0
+    while k < 24 {
+        drain_microtasks()
+        k = k + 1
+    }
+}
+
+/// Advance virtual clock by `ms`, firing due timers in chronological order.
+pub fn retention_advance_ms(ms f64) void {
+    var target = _ret_clock_now + ms
+    var stepping = true
+    while stepping {
+        var best_idx = -1
+        var best_at = 0.0d
+        var best_id = 0
+        var i = 0
+        while i < _ret_timers.len() {
+            var r dynamic = _ret_timers.get(i)
+            var cancelled bool = r.cancelled
+            if !cancelled {
+                var fa f64 = r.fire_at
+                var id int = r.id
+                if fa <= target {
+                    if best_idx < 0 || fa < best_at || (fa == best_at && id < best_id) {
+                        best_idx = i
+                        best_at = fa
+                        best_id = id
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if best_idx < 0 {
+            stepping = false
+        } else {
+            var r dynamic = _ret_timers.get(best_idx)
+            r.cancelled = true
+            var cb_raw dynamic = r.cb_raw
+            _ret_clock_now = best_at
+            var cb = JsVal { raw: cb_raw }
+            var _res = proxy_apply(cb, JsVal.of_undefined(), List<JsVal>.new())
+            ret_drain()
+        }
+    }
+    _ret_clock_now = target
+    ret_drain()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn rt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rt_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn rt_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rt_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rt_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rt_to_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if v.is_finite_number() {
+        return v.as_f64()
+    }
+    return 0.0d
+}
+
+fn rt_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RtCb { op: op, st: st })
+}
+
+fn rt_make_res(val JsVal, done bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("value", val)
+    r.set_str("done", JsVal.of_bool(done))
+    return r
+}
+
+fn rt_is_aborted(sig JsVal) bool {
+    var ab = rt_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn rt_abort_reason(sig JsVal) JsVal {
+    var r = rt_gp(sig, "reason")
+    if r.tag() != TAG_UNDEF {
+        return r
+    }
+    var err = new_error_with_stack("This operation was aborted", "")
+    err.set_str("name", JsVal.of_str("AbortError"))
+    return err
+}
+
+fn rt_remove_holder(holders JsVal, holder JsVal) bool {
+    var i = 0
+    while i < holders.arr_len() {
+        if holders.arr_get(i).same_ref(holder.share()) {
+            holders.arr_splice_remove_one(i)
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn rt_cancel_timer(raw JsVal) void {
+    var tid = rt_gp(raw.share(), "timerId").as_int()
+    if tid > 0 {
+        ret_clear_timer(tid)
+        raw.set_str("timerId", JsVal.of_int(0))
+    }
+}
+
+fn rt_invalidate(raw JsVal) void {
+    var ep = rt_gp(raw.share(), "epoch").as_int()
+    raw.set_str("epoch", JsVal.of_int(ep + 1))
+    raw.set_str("idle", JsVal.of_undefined())
+}
+
+fn rt_report_failed(raw JsVal, err JsVal) JsVal {
+    var failed = rt_gp(raw, "failed")
+    if failed.tag() == TAG_FUNC {
+        var _f = rt_call_1(failed, JsVal.of_undefined(), err)
+    }
+    return JsVal.of_undefined()
+}
+
+fn rt_schedule(raw JsVal, delay f64) void {
+    if rt_gp(raw.share(), "disposed").as_bool() {
+        return
+    }
+    if rt_gp(raw.share(), "timerId").as_int() > 0 {
+        return
+    }
+    var closing = rt_gp(raw.share(), "closing").as_bool()
+    var policy = rt_gp(raw.share(), "policy")
+    var unattended = rt_to_f64(rt_gp(policy, "unattendedTimeoutMs"))
+    var holders = rt_gp(raw.share(), "holders")
+    if !closing && (holders.arr_len() > 0 || unattended == 0.0d) {
+        return
+    }
+    var due = _ret_clock_now + delay
+    var step = delay
+    if step > MAX_TIMER_DELAY_MS {
+        step = MAX_TIMER_DELAY_MS
+    }
+    var tst = JsVal.of_object()
+    tst.set_str("raw", raw.share())
+    tst.set_str("due", JsVal.of_float(due))
+    var tid = ret_sched_timer(step, rt_mk_cb("on_timer", tst))
+    raw.set_str("timerId", JsVal.of_int(tid))
+}
+
+fn rt_close(raw JsVal) JsVal {
+    var existing = rt_gp(raw.share(), "cleanup")
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    raw.set_str("closing", JsVal.of_bool(true))
+    rt_invalidate(raw.share())
+    var lifetime = rt_gp(raw.share(), "lifetime")
+    var ab_fn = rt_gp(lifetime.share(), "abort")
+    if ab_fn.tag() == TAG_FUNC {
+        var _a = rt_call_1(ab_fn, lifetime, new_error_with_stack("Terminal closed", ""))
+    }
+    rt_cancel_timer(raw.share())
+    var terminate = rt_gp(raw.share(), "terminate")
+    var term_p = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        term_p = rt_call_0(terminate, JsVal.of_undefined())
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        term_p = promise_reject(err)
+    }
+    var cleanup = promise_then(promise_resolve(term_p), rt_mk_cb("id", JsVal.of_undefined()), rt_mk_cb("close_catch", raw.share()))
+    raw.set_str("cleanup", cleanup.share())
+    return cleanup
+}
+
+fn rt_observe(raw JsVal) void {
+    if rt_gp(raw.share(), "observation").tag() != TAG_UNDEF {
+        return
+    }
+    var epoch = rt_gp(raw.share(), "epoch").as_int()
+    var inspect = rt_gp(raw.share(), "inspect")
+    var insp_p = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        insp_p = rt_call_0(inspect, JsVal.of_undefined())
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        insp_p = promise_reject(err)
+    }
+    var ost = JsVal.of_object()
+    ost.set_str("raw", raw.share())
+    ost.set_str("epoch", JsVal.of_int(epoch))
+    var p1 = promise_then(promise_resolve(insp_p), rt_mk_cb("obs_activity", ost.share()), rt_mk_cb("obs_fallback", ost))
+    var p2 = promise_then(p1, rt_mk_cb("id", JsVal.of_undefined()), rt_mk_cb("obs_failed", raw.share()))
+    var obs = promise_then(p2, rt_mk_cb("obs_finally", raw.share()), rt_mk_cb("obs_finally", raw.share()))
+    raw.set_str("observation", obs)
+}
+
+fn rt_release_holder(hst JsVal) void {
+    var raw = rt_gp(hst.share(), "raw")
+    var holders = rt_gp(raw.share(), "holders")
+    if !rt_remove_holder(holders, rt_gp(hst.share(), "holder")) {
+        return
+    }
+    var combined = rt_gp(hst.share(), "combined")
+    var rm = rt_gp(combined.share(), "removeEventListener")
+    if rm.tag() == TAG_FUNC {
+        var _r = rt_call_2(rm, combined, JsVal.of_str("abort"), rt_gp(hst.share(), "releaseRef"))
+    }
+    rt_invalidate(raw.share())
+    var res = rt_gp(hst, "endedResolve")
+    if res.tag() == TAG_FUNC {
+        var _e = rt_call_1(res, JsVal.of_undefined(), JsVal.of_undefined())
+    }
+    rt_schedule(raw, 0.0d)
+}
+
+fn rt_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "id" {
+        return rt_arg(args, 0)
+    }
+    if op == "on_timer" {
+        var raw = rt_gp(st.share(), "raw")
+        raw.set_str("timerId", JsVal.of_int(0))
+        var due = rt_to_f64(rt_gp(st, "due"))
+        var remaining = due - _ret_clock_now
+        if remaining > 0.0d {
+            rt_schedule(raw, remaining)
+            return JsVal.of_undefined()
+        }
+        if rt_gp(raw.share(), "closing").as_bool() {
+            var _p = promise_then(rt_close(raw.share()), rt_mk_cb("noop", JsVal.of_undefined()), rt_mk_cb("obs_failed", raw))
+            return JsVal.of_undefined()
+        }
+        rt_observe(raw)
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "close_catch" {
+        var err = rt_arg(args, 0)
+        st.set_str("cleanup", JsVal.of_undefined())
+        var policy = rt_gp(st.share(), "policy")
+        rt_schedule(st, rt_to_f64(rt_gp(policy, "cleanupRetryMs")))
+        return promise_reject(err)
+    }
+    if op == "obs_fallback" {
+        var fb = JsVal.of_object()
+        fb.set_str("state", JsVal.of_str("unknown"))
+        fb.set_str("revision", JsVal.of_int(0))
+        var fa = List<JsVal>.new()
+        fa.push(fb.move)
+        return rt_dispatch("obs_activity", st, this_arg, fa)
+    }
+    if op == "obs_activity" {
+        var activity = rt_arg(args, 0)
+        var raw = rt_gp(st.share(), "raw")
+        var epoch = rt_gp(st, "epoch").as_int()
+        if rt_gp(raw.share(), "disposed").as_bool() || rt_gp(raw.share(), "closing").as_bool() {
+            return JsVal.of_undefined()
+        }
+        if rt_gp(raw.share(), "holders").arr_len() > 0 || epoch != rt_gp(raw.share(), "epoch").as_int() {
+            return JsVal.of_undefined()
+        }
+        var now = _ret_clock_now
+        var state_v = rt_gp(activity.share(), "state")
+        if state_v.tag() != TAG_STR || state_v.as_str() != "idle" {
+            raw.set_str("idle", JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        var policy = rt_gp(raw.share(), "policy")
+        var poll_ms = rt_to_f64(rt_gp(policy.share(), "activityPollIntervalMs"))
+        var unattended = rt_to_f64(rt_gp(policy, "unattendedTimeoutMs"))
+        var rev = rt_to_f64(rt_gp(activity, "revision"))
+        var idle = rt_gp(raw.share(), "idle")
+        var need_reset = false
+        if idle.tag() == TAG_UNDEF {
+            need_reset = true
+        } else {
+            var idle_rev = rt_to_f64(rt_gp(idle.share(), "revision"))
+            var idle_obs = rt_to_f64(rt_gp(idle, "observedAt"))
+            if idle_rev != rev || (now - idle_obs > poll_ms * 2.0d) {
+                need_reset = true
+            }
+        }
+        if need_reset {
+            var nidle = JsVal.of_object()
+            nidle.set_str("since", JsVal.of_float(now))
+            nidle.set_str("observedAt", JsVal.of_float(now))
+            nidle.set_str("revision", JsVal.of_float(rev))
+            raw.set_str("idle", nidle.share())
+            idle = nidle
+        } else {
+            idle.set_str("observedAt", JsVal.of_float(now))
+        }
+        var since = rt_to_f64(rt_gp(idle, "since"))
+        if now - since >= unattended {
+            return rt_close(raw)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "obs_failed" {
+        return rt_report_failed(st, rt_arg(args, 0))
+    }
+    if op == "obs_finally" {
+        st.set_str("observation", JsVal.of_undefined())
+        if !(rt_gp(st.share(), "closing").as_bool()) {
+            var policy = rt_gp(st.share(), "policy")
+            rt_schedule(st, rt_to_f64(rt_gp(policy, "activityPollIntervalMs")))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "release" {
+        rt_release_holder(st)
+        return JsVal.of_undefined()
+    }
+    if op == "ret_iter" {
+        var rst = JsVal.of_object()
+        rst.set_str("raw", rt_gp(st.share(), "raw"))
+        rst.set_str("signal", rt_gp(st, "signal"))
+        rst.set_str("step", JsVal.of_int(0))
+        rst.set_str("hst", JsVal.of_undefined())
+        var it = JsVal.of_object()
+        it.set_str("next", rt_mk_cb("ret_next", rst.share()))
+        it.set_str("return", rt_mk_cb("ret_return", rst.share()))
+        it.set_str("throw", rt_mk_cb("ret_throw", rst))
+        it.set_prop(JsKey.sym(sym_async_iterator()), rt_mk_cb("self_iter", JsVal.of_undefined()))
+        return it
+    }
+    if op == "ret_next" {
+        var step = st_step_int(st.share())
+        if step == 0 {
+            st.set_str("step", JsVal.of_int(1))
+            var sig = rt_gp(st.share(), "signal")
+            if rt_is_aborted(sig.share()) {
+                st.set_str("step", JsVal.of_int(2))
+                return promise_reject(rt_abort_reason(sig))
+            }
+            var raw = rt_gp(st.share(), "raw")
+            if rt_gp(raw.share(), "closing").as_bool() || rt_gp(raw.share(), "disposed").as_bool() {
+                st.set_str("step", JsVal.of_int(2))
+                return promise_reject(remote_error_create("terminal/unavailable", "Terminal is closing or unavailable", JsVal.of_object(), JsVal.of_undefined()))
+            }
+            var holder = JsVal.of_object()
+            var ended = promise_with_resolvers()
+            var life_sig = rt_gp(rt_gp(raw.share(), "lifetime"), "signal")
+            var sigs = List<JsVal>.new()
+            sigs.push(sig.move)
+            sigs.push(life_sig.move)
+            var combined = abort_signal_any(sigs)
+            var hst = JsVal.of_object()
+            hst.set_str("raw", raw.share())
+            hst.set_str("holder", holder.share())
+            hst.set_str("combined", combined.share())
+            hst.set_str("endedResolve", rt_gp(ended.share(), "resolve"))
+            hst.set_str("endedPromise", rt_gp(ended, "promise"))
+            var rel_fn = rt_mk_cb("release", hst.share())
+            hst.set_str("releaseRef", rel_fn.share())
+            st.set_str("hst", hst.share())
+            rt_gp(raw.share(), "holders").arr_push(holder)
+            rt_invalidate(raw.share())
+            rt_cancel_timer(raw)
+            var add_fn = rt_gp(combined.share(), "addEventListener")
+            if add_fn.tag() == TAG_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var _a = rt_call_3(add_fn, combined, JsVal.of_str("abort"), rel_fn, opts)
+            }
+            var frame = JsVal.of_object()
+            frame.set_str("type", JsVal.of_str("retained"))
+            return promise_resolve(rt_make_res(frame, false))
+        }
+        if step == 1 {
+            st.set_str("step", JsVal.of_int(2))
+            var hst = rt_gp(st, "hst")
+            var ep = rt_gp(hst.share(), "endedPromise")
+            return promise_then(ep, rt_mk_cb("ret_after_end", hst), JsVal.of_undefined())
+        }
+        return promise_resolve(rt_make_res(JsVal.of_undefined(), true))
+    }
+    if op == "ret_after_end" {
+        rt_release_holder(st)
+        return rt_make_res(JsVal.of_undefined(), true)
+    }
+    if op == "ret_return" {
+        st.set_str("step", JsVal.of_int(2))
+        var hst = rt_gp(st, "hst")
+        if hst.tag() != TAG_UNDEF {
+            rt_release_holder(hst)
+        }
+        return promise_resolve(rt_make_res(rt_arg(args, 0), true))
+    }
+    if op == "ret_throw" {
+        st.set_str("step", JsVal.of_int(2))
+        var hst = rt_gp(st, "hst")
+        if hst.tag() != TAG_UNDEF {
+            rt_release_holder(hst)
+        }
+        return promise_reject(rt_arg(args, 0))
+    }
+    if op == "disp_wait_ok" {
+        var obs = rt_gp(st, "obs")
+        if obs.tag() != TAG_UNDEF {
+            return promise_then(obs, rt_mk_cb("noop", JsVal.of_undefined()), rt_mk_cb("noop", JsVal.of_undefined()))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "disp_wait_err" {
+        var err = rt_arg(args, 0)
+        var obs = rt_gp(st, "obs")
+        if obs.tag() != TAG_UNDEF {
+            var est = JsVal.of_object()
+            est.set_str("err", err)
+            return promise_then(obs, rt_mk_cb("rethrow", est.share()), rt_mk_cb("rethrow", est))
+        }
+        return promise_reject(err)
+    }
+    if op == "rethrow" {
+        return promise_reject(rt_gp(st, "err"))
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_step_int(st JsVal) int {
+    return rt_gp(st, "step").as_int()
+}
+
+type RtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rt_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Validated Host timing policy for unattended terminal cleanup (`TerminalRetentionPolicy`).
+pub type TerminalRetentionPolicy {
+    pub raw JsVal
+}
+
+/// Window holds and conservative idle reclamation for one terminal owner (`TerminalRetention`).
+pub type TerminalRetention {
+    pub raw JsVal
+
+    static fn create(policy JsVal, inspect JsVal, terminate JsVal, failed JsVal) TerminalRetention {
+        var st = JsVal.of_object()
+        st.set_str("policy", policy)
+        st.set_str("inspect", inspect)
+        st.set_str("terminate", terminate)
+        st.set_str("failed", failed)
+        st.set_str("lifetime", create_abort_controller())
+        st.set_str("holders", JsVal.of_array())
+        st.set_str("epoch", JsVal.of_int(0))
+        st.set_str("timerId", JsVal.of_int(0))
+        st.set_str("observation", JsVal.of_undefined())
+        st.set_str("idle", JsVal.of_undefined())
+        st.set_str("closing", JsVal.of_bool(false))
+        st.set_str("disposed", JsVal.of_bool(false))
+        st.set_str("cleanup", JsVal.of_undefined())
+        rt_schedule(st.share(), 0.0d)
+        return TerminalRetention { raw: st }
+    }
+
+    fn retain(signal JsVal) JsVal {
+        var ost = JsVal.of_object()
+        ost.set_str("raw", .raw.share())
+        ost.set_str("signal", signal)
+        var iterable = JsVal.of_object()
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), rt_mk_cb("ret_iter", ost))
+        return iterable
+    }
+
+    fn invalidate() void {
+        rt_invalidate(.raw.share())
+    }
+
+    fn close() JsVal {
+        return rt_close(.raw.share())
+    }
+
+    fn dispose() JsVal {
+        var raw = .raw.share()
+        raw.set_str("disposed", JsVal.of_bool(true))
+        rt_cancel_timer(raw.share())
+        var obs = rt_gp(raw.share(), "observation")
+        var dst = JsVal.of_object()
+        dst.set_str("obs", obs)
+        return promise_then(rt_close(raw), rt_mk_cb("disp_wait_ok", dst.share()), rt_mk_cb("disp_wait_err", dst))
+    }
+}

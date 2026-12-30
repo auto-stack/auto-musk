@@ -1,0 +1,312 @@
+// Pure Auto `@deepseek-ai/dsh-api-terminal-controller/stream` mirrored from
+// `packages/api/terminal-controller/src/stream.ts`
+// (blob d3b33dc922584cb403dfdea85ed92f92cc6f5570) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn st_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn st_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn st_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), StCb { op: op, st: st })
+}
+
+fn st_utf8_byte_len(s Str) int {
+    var units = str_to_utf16(s)
+    var total = 0
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var c = units.get(i)
+        if c >= 55296 && c <= 56319 && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                total = total + 4
+                i = i + 2
+            } else {
+                total = total + 3
+                i = i + 1
+            }
+        } else if c < 128 {
+            total = total + 1
+            i = i + 1
+        } else if c < 2048 {
+            total = total + 2
+            i = i + 1
+        } else {
+            total = total + 3
+            i = i + 1
+        }
+    }
+    return total
+}
+
+fn st_make_res(val JsVal, done bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("value", val)
+    r.set_str("done", JsVal.of_bool(done))
+    return r
+}
+
+fn st_wake_one(raw JsVal) void {
+    var w = st_gp(raw.share(), "wake")
+    if w.tag() == TAG_FUNC {
+        raw.set_str("wake", JsVal.of_undefined())
+        var _w = st_call_0(w, JsVal.of_undefined())
+    }
+}
+
+fn st_close(raw JsVal) void {
+    raw.set_str("closed", JsVal.of_bool(true))
+    raw.set_str("queue", JsVal.of_array())
+    raw.set_str("head", JsVal.of_int(0))
+    raw.set_str("bytes", JsVal.of_int(0))
+    st_wake_one(raw)
+}
+
+fn st_is_active(raw JsVal) bool {
+    return !(st_gp(raw.share(), "closed").as_bool()) && !(st_gp(raw, "finished").as_bool())
+}
+
+fn st_fail(raw JsVal, error JsVal) void {
+    if !st_is_active(raw.share()) {
+        return
+    }
+    raw.set_str("failure", error)
+    st_close(raw)
+}
+
+fn st_pop(raw JsVal) JsVal {
+    var q = st_gp(raw.share(), "queue")
+    var head = st_gp(raw.share(), "head").as_int()
+    if head >= q.arr_len() {
+        return JsVal.of_undefined()
+    }
+    var item = q.arr_get(head)
+    head = head + 1
+    if head >= q.arr_len() {
+        raw.set_str("queue", JsVal.of_array())
+        raw.set_str("head", JsVal.of_int(0))
+    } else {
+        raw.set_str("head", JsVal.of_int(head))
+    }
+    return item
+}
+
+fn st_cleanup_reader(rst JsVal) void {
+    if st_gp(rst.share(), "cleaned").as_bool() {
+        return
+    }
+    rst.set_str("cleaned", JsVal.of_bool(true))
+    var sig = st_gp(rst.share(), "signal")
+    var rm = st_gp(sig.share(), "removeEventListener")
+    if rm.tag() == TAG_FUNC {
+        var _r = st_call_2(rm, sig, JsVal.of_str("abort"), st_gp(rst.share(), "abortFn"))
+    }
+    st_close(st_gp(rst, "raw"))
+}
+
+fn st_reader_next(rst JsVal) JsVal {
+    if st_gp(rst.share(), "cleaned").as_bool() {
+        return promise_resolve(st_make_res(JsVal.of_undefined(), true))
+    }
+    var raw = st_gp(rst.share(), "raw")
+    if !(st_gp(raw.share(), "closed").as_bool()) {
+        var item = st_pop(raw.share())
+        if item.tag() != TAG_UNDEF {
+            var nb = st_gp(raw.share(), "bytes").as_int() - st_gp(item.share(), "bytes").as_int()
+            raw.set_str("bytes", JsVal.of_int(nb))
+            return promise_resolve(st_make_res(st_gp(item, "frame"), false))
+        }
+        if !(st_gp(raw.share(), "finished").as_bool()) {
+            var pwr = promise_with_resolvers()
+            raw.set_str("wake", st_gp(pwr.share(), "resolve"))
+            return promise_then(st_gp(pwr, "promise"), st_mk_cb("r_after_wake", rst), JsVal.of_undefined())
+        }
+    }
+    var fail_err = st_gp(raw, "failure")
+    st_cleanup_reader(rst)
+    if fail_err.tag() != TAG_UNDEF {
+        return promise_reject(fail_err)
+    }
+    return promise_resolve(st_make_res(JsVal.of_undefined(), true))
+}
+
+fn st_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "abort" {
+        st_close(st)
+        return JsVal.of_undefined()
+    }
+    if op == "r_iter" {
+        var raw = st_gp(st.share(), "raw")
+        var sig = st_gp(st.share(), "signal")
+        var rst = JsVal.of_object()
+        rst.set_str("raw", raw.share())
+        rst.set_str("signal", sig.share())
+        rst.set_str("cleaned", JsVal.of_bool(false))
+        var abort_fn = st_mk_cb("abort", raw.share())
+        rst.set_str("abortFn", abort_fn.share())
+        var add_fn = st_gp(sig.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var opts = JsVal.of_object()
+            opts.set_str("once", JsVal.of_bool(true))
+            var _a = st_call_3(add_fn, sig.share(), JsVal.of_str("abort"), abort_fn, opts)
+        }
+        var ab = st_gp(sig, "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            st_close(raw)
+        }
+        var it = JsVal.of_object()
+        it.set_str("next", st_mk_cb("r_next", rst.share()))
+        it.set_str("return", st_mk_cb("r_return", rst.share()))
+        it.set_str("throw", st_mk_cb("r_throw", rst))
+        it.set_prop(JsKey.sym(sym_async_iterator()), st_mk_cb("self_iter", JsVal.of_undefined()))
+        return it
+    }
+    if op == "r_next" {
+        return st_reader_next(st)
+    }
+    if op == "r_after_wake" {
+        return st_reader_next(st)
+    }
+    if op == "r_return" {
+        st_cleanup_reader(st)
+        return promise_resolve(st_make_res(st_arg(args, 0), true))
+    }
+    if op == "r_throw" {
+        st_cleanup_reader(st)
+        return promise_reject(st_arg(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type StCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return st_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// A bounded output queue for one Remote stream generation (`TerminalFollower`).
+pub type TerminalFollower {
+    pub raw JsVal
+
+    static fn create(max_bytes int) TerminalFollower {
+        var st = JsVal.of_object()
+        st.set_str("maxBytes", JsVal.of_int(max_bytes))
+        st.set_str("queue", JsVal.of_array())
+        st.set_str("head", JsVal.of_int(0))
+        st.set_str("bytes", JsVal.of_int(0))
+        st.set_str("wake", JsVal.of_undefined())
+        st.set_str("closed", JsVal.of_bool(false))
+        st.set_str("finished", JsVal.of_bool(false))
+        st.set_str("failure", JsVal.of_undefined())
+        return TerminalFollower { raw: st }
+    }
+
+    fn active() bool {
+        return st_is_active(.raw.share())
+    }
+
+    fn push(frame JsVal) void {
+        var raw = .raw.share()
+        if st_gp(raw.share(), "closed").as_bool() || st_gp(raw.share(), "finished").as_bool() {
+            return
+        }
+        var sz = st_utf8_byte_len(js_json_stringify(frame.share()))
+        var cur_bytes = st_gp(raw.share(), "bytes").as_int()
+        var max_bytes = st_gp(raw.share(), "maxBytes").as_int()
+        if cur_bytes + sz > max_bytes {
+            st_fail(raw, new_error_with_stack("Terminal output consumer exceeded its buffer; reconnect to recover the current screen", ""))
+            return
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("frame", frame)
+        entry.set_str("bytes", JsVal.of_int(sz))
+        st_gp(raw.share(), "queue").arr_push(entry)
+        raw.set_str("bytes", JsVal.of_int(cur_bytes + sz))
+        st_wake_one(raw)
+    }
+
+    fn fail(error JsVal) void {
+        st_fail(.raw.share(), error)
+    }
+
+    fn finish() void {
+        var raw = .raw.share()
+        raw.set_str("finished", JsVal.of_bool(true))
+        st_wake_one(raw)
+    }
+
+    fn close() void {
+        st_close(.raw.share())
+    }
+
+    fn read(signal JsVal) JsVal {
+        var ost = JsVal.of_object()
+        ost.set_str("raw", .raw.share())
+        ost.set_str("signal", signal)
+        var iterable = JsVal.of_object()
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), st_mk_cb("r_iter", ost))
+        return iterable
+    }
+}
