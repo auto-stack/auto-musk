@@ -1,0 +1,447 @@
+// Pure Auto `@deepseek-ai/dsh-api-workspace-controller/default-directory` mirrored from
+// `packages/api/workspace-controller/src/default-directory.ts`
+// (blob b15fea8b94bccdae9bc0b2c8444c3872ba373e2c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `process.platform` and `node:os` `homedir()` defaults are abstracted via
+// injectable hooks (`set_default_directory_platform` / `set_default_directory_home`),
+// documented in `upstream/maps/packages/api/workspace-controller/src/default-directory.toml`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use native_command.index.run_native_command
+use default_workspace.DEFAULT_WORKSPACE_DIRECTORY
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _dd_plat_box List<JsVal> = List<JsVal>.new()
+var _dd_home_box List<JsVal> = List<JsVal>.new()
+
+/// Override default host platform observation (defaults to `"linux"`).
+pub fn set_default_directory_platform(plat Str) void {
+    var v = JsVal.of_str(plat)
+    if _dd_plat_box.len() == 0 {
+        _dd_plat_box.push(v)
+    } else {
+        _dd_plat_box.set(0, v)
+    }
+}
+
+/// Override default host `homedir()` observation (defaults to `""`).
+pub fn set_default_directory_home(home Str) void {
+    var v = JsVal.of_str(home)
+    if _dd_home_box.len() == 0 {
+        _dd_home_box.push(v)
+    } else {
+        _dd_home_box.set(0, v)
+    }
+}
+
+/// Reset injectable default-directory hooks.
+pub fn reset_default_directory_hooks() void {
+    _dd_plat_box = List<JsVal>.new()
+    _dd_home_box = List<JsVal>.new()
+}
+
+fn dd_default_platform() Str {
+    if _dd_plat_box.len() > 0 {
+        return _dd_plat_box.get(0).as_str()
+    }
+    return "linux"
+}
+
+fn dd_default_home() Str {
+    if _dd_home_box.len() > 0 {
+        return _dd_home_box.get(0).as_str()
+    }
+    return ""
+}
+
+fn dd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dd_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn dd_is_sep_char(ch Str, is_win bool) bool {
+    if ch == "/" { return true }
+    if is_win && ch == "\\" { return true }
+    return false
+}
+
+fn dd_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn dd_win_root_len(p Str) int {
+    var n = p.len()
+    if n == 0 { return 0 }
+    var c0 = p.sub(0, 1)
+    if dd_is_sep_char(c0.clone(), true) {
+        if n == 1 { return 1 }
+        var c1 = p.sub(1, 2)
+        if !dd_is_sep_char(c1, true) {
+            return 1
+        }
+        // UNC: //server/share[/...]
+        var idx = 2
+        var first_part = idx
+        while idx < n && !dd_is_sep_char(p.sub(idx, idx + 1), true) {
+            idx = idx + 1
+        }
+        if idx == first_part || idx >= n {
+            return 1
+        }
+        while idx < n && dd_is_sep_char(p.sub(idx, idx + 1), true) {
+            idx = idx + 1
+        }
+        var second_part = idx
+        while idx < n && !dd_is_sep_char(p.sub(idx, idx + 1), true) {
+            idx = idx + 1
+        }
+        if idx == second_part {
+            return 1
+        }
+        if idx < n {
+            return idx + 1
+        }
+        return idx
+    }
+    if n >= 2 && dd_is_ascii_alpha(c0.char_at(0).to_codepoint()) && p.sub(1, 2) == ":" {
+        if n >= 3 && dd_is_sep_char(p.sub(2, 3), true) {
+            return 3
+        }
+        return 2
+    }
+    return 0
+}
+
+fn dd_is_abs(p Str, is_win bool) bool {
+    if p.len() == 0 { return false }
+    if !is_win {
+        return p.sub(0, 1) == "/"
+    }
+    var rl = dd_win_root_len(p.clone())
+    if rl == 0 { return false }
+    if rl == 2 { return false }
+    return true
+}
+
+fn dd_win_root(p Str) Str {
+    var rl = dd_win_root_len(p.clone())
+    if rl == 0 { return "" }
+    return p.sub(0, rl)
+}
+
+fn dd_normalize_segments(tail Str, is_abs bool, is_win bool) Str {
+    var parts = List<JsVal>.new()
+    var n = tail.len()
+    var i = 0
+    while i < n {
+        while i < n && dd_is_sep_char(tail.sub(i, i + 1), is_win) {
+            i = i + 1
+        }
+        var start = i
+        while i < n && !dd_is_sep_char(tail.sub(i, i + 1), is_win) {
+            i = i + 1
+        }
+        if i > start {
+            var seg = tail.sub(start, i)
+            if seg == "." {
+                // skip
+            } else {
+                if seg == ".." {
+                    if parts.len() > 0 && parts.get(parts.len() - 1).as_str() != ".." {
+                        var _pop = parts.pop()
+                    } else {
+                        if !is_abs {
+                            parts.push(JsVal.of_str(seg))
+                        }
+                    }
+                } else {
+                    parts.push(JsVal.of_str(seg))
+                }
+            }
+        }
+    }
+    var sep = "/"
+    if is_win { sep = "\\" }
+    var out = ""
+    var j = 0
+    while j < parts.len() {
+        if j > 0 { out = out + sep.clone() }
+        out = out + parts.get(j).as_str()
+        j = j + 1
+    }
+    return out
+}
+
+fn dd_normalize_path(p Str, is_win bool) Str {
+    if p.len() == 0 { return "." }
+    if !is_win {
+        var is_abs = p.sub(0, 1) == "/"
+        var trailing_sep = p.sub(p.len() - 1, p.len()) == "/"
+        var body = dd_normalize_segments(p, is_abs, false)
+        if body.len() == 0 {
+            if is_abs { return "/" }
+            if trailing_sep { return "./" }
+            return "."
+        }
+        if trailing_sep { body = body + "/" }
+        if is_abs { return "/" + body }
+        return body
+    }
+    var rl = dd_win_root_len(p.clone())
+    var raw_root = ""
+    if rl > 0 { raw_root = p.sub(0, rl) }
+    var tail = p.sub(rl, p.len())
+    var trailing_sep = p.len() > 0 && dd_is_sep_char(p.sub(p.len() - 1, p.len()), true)
+    var norm_root = ""
+    var k = 0
+    while k < raw_root.len() {
+        var ch = raw_root.sub(k, k + 1)
+        if ch == "/" { norm_root = norm_root + "\\" } else { norm_root = norm_root + ch }
+        k = k + 1
+    }
+    var is_abs_w = rl > 0 && rl != 2
+    var is_unc = norm_root.len() > 2 && norm_root.sub(0, 2) == "\\\\"
+    if is_unc && norm_root.sub(norm_root.len() - 1, norm_root.len()) != "\\" {
+        norm_root = norm_root + "\\"
+    }
+    var body_w = dd_normalize_segments(tail, is_abs_w, true)
+    if body_w.len() == 0 {
+        if norm_root.len() > 0 { return norm_root }
+        if trailing_sep { return ".\\" }
+        return "."
+    }
+    if trailing_sep && body_w.len() > 0 {
+        body_w = body_w + "\\"
+    }
+    return norm_root + body_w
+}
+
+fn dd_join3(a Str, b Str, c Str, is_win bool) Str {
+    var sep = "/"
+    if is_win { sep = "\\" }
+    return dd_normalize_path(a + sep.clone() + b + sep + c, is_win)
+}
+
+fn dd_strip_trailing_eol(s Str) Str {
+    var end = s.len()
+    while end > 0 {
+        var ch = s.sub(end - 1, end)
+        if ch == "\r" || ch == "\n" {
+            end = end - 1
+        } else {
+            return s.sub(0, end)
+        }
+    }
+    return ""
+}
+
+fn dd_abort_err(signal JsVal) JsVal {
+    var reason = dd_gp(signal, "reason")
+    if reason.tag() != 0 {
+        return reason
+    }
+    var e = new_error_with_stack("This operation was aborted", "")
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn dd_is_aborted(signal JsVal) bool {
+    var ab = dd_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn dd_mk_args(plat Str) JsVal {
+    var arr = JsVal.of_array()
+    if plat == "darwin" {
+        arr.arr_push(JsVal.of_str("-e"))
+        arr.arr_push(JsVal.of_str("POSIX path of (path to documents folder from user domain without folder creation)"))
+        return arr
+    }
+    if plat == "win32" {
+        arr.arr_push(JsVal.of_str("-NoLogo"))
+        arr.arr_push(JsVal.of_str("-NoProfile"))
+        arr.arr_push(JsVal.of_str("-NonInteractive"))
+        arr.arr_push(JsVal.of_str("-Command"))
+        arr.arr_push(JsVal.of_str("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments, [Environment+SpecialFolderOption]::DoNotVerify)"))
+        return arr
+    }
+    arr.arr_push(JsVal.of_str("DOCUMENTS"))
+    return arr
+}
+
+fn dd_finish_dir(raw_dir Str, plat Str, home Str, signal JsVal) JsVal {
+    var is_win = plat == "win32"
+    var dir = dd_strip_trailing_eol(raw_dir)
+    if dir.len() == 0 || (plat == "linux" && dd_normalize_path(dir.clone(), false) == home) {
+        return promise_reject(new_error_with_stack("system Documents directory is unavailable", ""))
+    }
+    var threw = false
+    var err = JsVal.of_undefined()
+    var valid = ""
+    try {
+        valid = validate_documents_directory(dir, plat.clone())
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    if dd_is_aborted(signal.share()) {
+        return promise_reject(dd_abort_err(signal))
+    }
+    return promise_resolve(JsVal.of_str(dd_join3(valid, "deepseek-harness", DEFAULT_WORKSPACE_DIRECTORY, is_win)))
+}
+
+fn dd_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "after_run" {
+        var res = dd_arg(args, 0)
+        var stdout_v = dd_gp(res, "stdout")
+        var stdout_s = ""
+        if stdout_v.tag() == TAG_STR {
+            stdout_s = stdout_v.as_str()
+        }
+        var plat = dd_gp(st.share(), "plat").as_str()
+        var home = dd_gp(st.share(), "home").as_str()
+        var sig = dd_gp(st, "signal")
+        return dd_finish_dir(stdout_s, plat, home, sig)
+    }
+    return JsVal.of_undefined()
+}
+
+type DdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dd_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Validate a configured or OS-returned Documents path (`validateDocumentsDirectory`).
+pub fn validate_documents_directory(directory Str, platform Str) Str {
+    var plat = platform
+    if plat.len() == 0 {
+        plat = dd_default_platform()
+    }
+    var is_win = plat == "win32"
+    var is_abs = dd_is_abs(directory.clone(), is_win)
+    var root = ""
+    if is_win {
+        root = dd_win_root(directory.clone())
+    }
+    if !is_abs || (is_win && (root == "\\" || root == "/")) {
+        throw_js_val(new_error_with_stack("Documents directory must be fully qualified: '" + directory + "'", ""))
+        return ""
+    }
+    return dd_normalize_path(directory, is_win)
+}
+
+/// Resolve the first-use directory on the Host without creating files (`defaultWorkspaceDirectory`).
+pub fn default_workspace_directory(documents_directory JsVal, signal JsVal, internals JsVal) JsVal {
+    var plat_v = dd_gp(internals.share(), "platform")
+    var plat = dd_default_platform()
+    if plat_v.tag() == TAG_STR {
+        plat = plat_v.as_str()
+    }
+    var home_v = dd_gp(internals.share(), "home")
+    var home = dd_default_home()
+    if home_v.tag() == TAG_STR {
+        home = home_v.as_str()
+    }
+    var is_win = plat == "win32"
+    if dd_is_aborted(signal.share()) {
+        return promise_reject(dd_abort_err(signal))
+    }
+    if documents_directory.tag() == TAG_STR {
+        var threw = false
+        var err = JsVal.of_undefined()
+        var valid = ""
+        try {
+            valid = validate_documents_directory(documents_directory.as_str(), plat.clone())
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        if dd_is_aborted(signal.share()) {
+            return promise_reject(dd_abort_err(signal))
+        }
+        return promise_resolve(JsVal.of_str(dd_join3(valid, "deepseek-harness", DEFAULT_WORKSPACE_DIRECTORY, is_win)))
+    }
+    var cmd = ""
+    if plat == "darwin" {
+        cmd = "osascript"
+    } else {
+        if plat == "win32" {
+            cmd = "powershell.exe"
+        } else {
+            if plat == "linux" {
+                cmd = "xdg-user-dir"
+            } else {
+                return promise_reject(new_error_with_stack("system Documents directory is unavailable on " + plat, ""))
+            }
+        }
+    }
+    var cmd_args = dd_mk_args(plat.clone())
+    var run_fn = dd_gp(internals, "run")
+    var run_p = JsVal.of_undefined()
+    var threw_run = false
+    var err_run = JsVal.of_undefined()
+    try {
+        if run_fn.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(cmd))
+            a.push(cmd_args)
+            a.push(signal.share())
+            a.push(JsVal.of_str("hidden"))
+            run_p = proxy_apply(run_fn, JsVal.of_undefined(), a)
+        } else {
+            run_p = run_native_command(cmd, cmd_args, signal.share(), "hidden")
+        }
+    } catch m {
+        threw_run = true
+        err_run = take_thrown_val(m)
+    }
+    if threw_run {
+        return promise_reject(err_run)
+    }
+    var st = JsVal.of_object()
+    st.set_str("plat", JsVal.of_str(plat))
+    st.set_str("home", JsVal.of_str(home))
+    st.set_str("signal", signal)
+    var cb = register_js_function("after_run", FN_REGULAR, false, JsVal.of_undefined(), DdCb { op: "after_run", st: st })
+    return promise_then(run_p, cb, JsVal.of_undefined())
+}

@@ -1,0 +1,1019 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_instanceof
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_typert_protocol.index.remote_error_of
+use dsh_typert_protocol.index.remote_methods
+use dsh_typert_protocol.index.typert_remote_service_ctor
+use dsh_host_directory_picker.index.directory_picker_error_create
+use dsh_workspace.index.workspace_active_session_error
+use dsh_workspace.index.workspace_archived_session_pin_error
+use dsh_workspace.index.workspace_id
+use dsh_workspace.index.workspace_move_invalid_error
+use dsh_workspace.index.workspace_order_invalid_error
+use dsh_workspace.index.workspace_unknown_session_error
+use dsh_api_workspace_controller.default_workspace.DEFAULT_WORKSPACE_DIRECTORY
+use dsh_api_workspace_controller.default_workspace.workspace_display_title
+use dsh_api_workspace_controller.default_directory.default_workspace_directory
+use dsh_api_workspace_controller.default_directory.set_default_directory_platform
+use dsh_api_workspace_controller.default_directory.validate_documents_directory
+use dsh_api_workspace_controller.directory_picker.DirectoryPickerController
+use dsh_api_workspace_controller.directory_picker.js_directory_picker_controller_ctor
+use dsh_api_workspace_controller.index.WorkspaceController
+use dsh_api_workspace_controller.index.js_workspace_controller_ctor
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn t_emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn t_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn t_flush() void {
+    var i = 0
+    while i < 16 {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn t_capture(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    var _t = promise_then(p, t_mk_cb("cap_ok", box.share()), t_mk_cb("cap_err", box.share()))
+    t_flush()
+    return box
+}
+
+fn t_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    var m = t_gp(err, "message")
+    if m.tag() == TAG_STR { return m.as_str() }
+    return ""
+}
+
+fn t_cap_err(p JsVal) JsVal {
+    var box = t_capture(p)
+    var err = t_gp(box.share(), "err")
+    var out = JsVal.of_object()
+    if err.tag() == TAG_UNDEF {
+        out.set_str("code", JsVal.of_str("NO_ERROR"))
+        out.set_str("message", JsVal.of_str(""))
+        return out
+    }
+    var re = remote_error_of(err.share())
+    if !is_nullable(re.share()) {
+        out.set_str("code", t_gp(re.share(), "code"))
+        out.set_str("message", t_gp(re.share(), "message"))
+        var det = t_gp(re, "details")
+        var iss = t_gp(det, "issues")
+        if iss.tag() == TAG_ARRAY {
+            out.set_str("hasIssues", JsVal.of_bool(true))
+        }
+        return out
+    }
+    out.set_str("code", JsVal.of_str(""))
+    out.set_str("message", JsVal.of_str(t_err_msg(err)))
+    return out
+}
+
+fn t_make_abort_controller() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("_listeners", JsVal.of_array())
+    sig.set_str("addEventListener", t_mk_cb("sig_add", sig.share()))
+    sig.set_str("removeEventListener", t_mk_cb("sig_rm", sig.share()))
+    var ac = JsVal.of_object()
+    ac.set_str("signal", sig.share())
+    ac.set_str("abort", t_mk_cb("sig_abort", sig))
+    return ac
+}
+
+fn t_last_seg(p Str) Str {
+    var n = p.len()
+    var i = n
+    while i > 0 {
+        if p.sub(i - 1, i) == "/" {
+            if i == n { return "ws" }
+            return p.sub(i, n)
+        }
+        i = i - 1
+    }
+    if n == 0 { return "ws" }
+    return p
+}
+
+fn t_arr_has_str(arr JsVal, s Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if el.tag() == TAG_STR && el.as_str() == s {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn t_arr_find_row(rows JsVal, id Str) int {
+    var i = 0
+    while i < rows.arr_len() {
+        if t_gp(rows.arr_get(i), "id").as_str() == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn t_arr_find_path(rows JsVal, p Str) int {
+    var i = 0
+    while i < rows.arr_len() {
+        if t_gp(rows.arr_get(i), "path").as_str() == p {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn t_arr_remove_str(arr JsVal, s Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if !(el.tag() == TAG_STR && el.as_str() == s) {
+            out.arr_push(el)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn t_make_row(id Str, p Str, title Str, sids JsVal) JsVal {
+    var row = JsVal.of_object()
+    row.set_str("id", JsVal.of_str(id))
+    row.set_str("path", JsVal.of_str(p))
+    row.set_str("title", JsVal.of_str(title))
+    row.set_str("sessionIds", sids)
+    row.set_str("createdAt", JsVal.of_str("2026-01-01T00:00:00.000Z"))
+    row.set_str("updatedAt", JsVal.of_str("2026-01-01T00:00:00.000Z"))
+    row.set_str("setTitle", t_mk_cb("row_set_title", row.share()))
+    row.set_str("insertSessionBefore", t_mk_cb("row_insert_session", row.share()))
+    return row
+}
+
+fn t_make_fake_registry() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("rows", JsVal.of_array())
+    st.set_str("archived", JsVal.of_array())
+    st.set_str("pinned", JsVal.of_array())
+    st.set_str("initSkip", JsVal.of_bool(false))
+    var reg = JsVal.of_object()
+    reg.set_str("list", t_mk_cb("reg_list", st.share()))
+    reg.set_str("get", t_mk_cb("reg_get", st.share()))
+    reg.set_str("archivedSessionIds", JsVal.of_array())
+    reg.set_str("pinnedSessionIds", JsVal.of_array())
+    reg.set_str("resolveByPath", t_mk_cb("reg_resolve", st.share()))
+    reg.set_str("create", t_mk_cb("reg_create", st.share()))
+    reg.set_str("delete", t_mk_cb("reg_delete", st.share()))
+    reg.set_str("insertBefore", t_mk_cb("reg_insert_before", st.share()))
+    reg.set_str("archiveSession", t_mk_cb("reg_archive", st.share()))
+    reg.set_str("unarchiveSession", t_mk_cb("reg_unarchive", st.share()))
+    reg.set_str("pinSession", t_mk_cb("reg_pin", st.share()))
+    reg.set_str("unpinSession", t_mk_cb("reg_unpin", st.share()))
+    reg.set_str("initializeDefault", t_mk_cb("reg_init_default", st.share()))
+    st.set_str("reg", reg.share())
+    var out = JsVal.of_object()
+    out.set_str("st", st)
+    out.set_str("reg", reg)
+    return out
+}
+
+fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "cap_ok" {
+        st.set_str("val", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "cap_err" {
+        st.set_str("err", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "sig_add" {
+        t_gp(st, "_listeners").arr_push(t_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sig_rm" {
+        var ls = t_gp(st, "_listeners")
+        var tgt = t_arg(args, 1)
+        var i = 0
+        while i < ls.arr_len() {
+            if ls.arr_get(i).same_ref(tgt.share()) {
+                ls.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_abort" {
+        st.set_str("aborted", JsVal.of_bool(true))
+        var ls = t_gp(st, "_listeners")
+        var snap = JsVal.of_array()
+        var i = 0
+        while i < ls.arr_len() {
+            snap.arr_push(ls.arr_get(i))
+            i = i + 1
+        }
+        i = 0
+        while i < snap.arr_len() {
+            var _r = t_call_0(snap.arr_get(i), JsVal.of_undefined())
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dd_run" {
+        t_gp(st.share(), "cmds").arr_push(t_arg(args, 0))
+        var r = JsVal.of_object()
+        r.set_str("stdout", t_gp(st, "stdout"))
+        r.set_str("stderr", JsVal.of_str(""))
+        return promise_resolve(r)
+    }
+    if op == "cap_get" {
+        return t_gp(st, "cap")
+    }
+    if op == "pick_val" {
+        return promise_resolve(st)
+    }
+    if op == "pick_abort" {
+        var sig = t_arg(args, 0)
+        var res = promise_with_resolvers()
+        var bst = JsVal.of_object()
+        bst.set_str("rej", t_gp(res.share(), "reject"))
+        var cb = t_mk_cb("reject_aborted", bst)
+        var once = JsVal.of_object()
+        once.set_str("once", JsVal.of_bool(true))
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str("abort"))
+        a.push(cb)
+        a.push(once)
+        var _al = proxy_apply(t_gp(sig.share(), "addEventListener"), sig, a)
+        return t_gp(res, "promise")
+    }
+    if op == "reject_aborted" {
+        var _r = t_call_1(t_gp(st, "rej"), JsVal.of_undefined(), new_error_with_stack("aborted", ""))
+        return JsVal.of_undefined()
+    }
+    if op == "browse_list" {
+        var p = t_arg(args, 0)
+        if p.tag() == TAG_STR && p.as_str() == "/denied" {
+            return promise_reject(directory_picker_error_create("directory-unreadable", "/denied", "cannot list /denied"))
+        }
+        var target = "/home/user"
+        if p.tag() == TAG_STR { target = p.as_str() }
+        var crumb = JsVal.of_object()
+        crumb.set_str("name", JsVal.of_str("/"))
+        crumb.set_str("path", JsVal.of_str("/"))
+        crumb.set_str("hidden", JsVal.of_bool(false))
+        var crumbs = JsVal.of_array()
+        crumbs.arr_push(crumb)
+        var out = JsVal.of_object()
+        out.set_str("path", JsVal.of_str(target))
+        out.set_str("home", JsVal.of_str("/home/user"))
+        out.set_str("crumbs", crumbs)
+        out.set_str("entries", JsVal.of_array())
+        out.set_str("truncated", JsVal.of_bool(false))
+        return promise_resolve(out)
+    }
+    if op == "browse_create" {
+        st.set_str("calls", JsVal.of_int(t_gp(st.share(), "calls").as_int() + 1))
+        var p = t_arg(args, 0).as_str()
+        var nm = t_arg(args, 1).as_str()
+        if nm == "taken" {
+            return promise_reject(directory_picker_error_create("directory-exists", p + "/" + nm, "already exists"))
+        }
+        if nm == "unwritable" {
+            return promise_reject(new_error_with_stack("disk detached", ""))
+        }
+        return promise_resolve(JsVal.of_str(p + "/" + nm))
+    }
+    if op == "row_set_title" {
+        st.set_str("title", t_arg(args, 0))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "row_insert_session" {
+        var sid = t_arg(args, 0).as_str()
+        var bsid = t_arg(args, 1)
+        var sids = t_gp(st.share(), "sessionIds")
+        if !t_arr_has_str(sids.share(), sid.clone()) {
+            return promise_reject(workspace_move_invalid_error("invalid move " + sid))
+        }
+        if bsid.tag() == TAG_STR && !t_arr_has_str(sids.share(), bsid.as_str()) {
+            return promise_reject(workspace_move_invalid_error("invalid move " + sid))
+        }
+        var next = t_arr_remove_str(sids, sid.clone())
+        if bsid.tag() != TAG_STR {
+            next.arr_push(JsVal.of_str(sid))
+        } else {
+            var bs = bsid.as_str()
+            var built = JsVal.of_array()
+            var i = 0
+            while i < next.arr_len() {
+                var el = next.arr_get(i)
+                if el.as_str() == bs {
+                    built.arr_push(JsVal.of_str(sid.clone()))
+                }
+                built.arr_push(el)
+                i = i + 1
+            }
+            next = built
+        }
+        st.set_str("sessionIds", next)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "reg_list" {
+        return t_gp(st, "rows")
+    }
+    if op == "reg_get" {
+        var rows = t_gp(st, "rows")
+        var idx = t_arr_find_row(rows.share(), t_arg(args, 0).as_str())
+        if idx < 0 { return JsVal.of_undefined() }
+        return rows.arr_get(idx)
+    }
+    if op == "reg_resolve" {
+        var rows = t_gp(st, "rows")
+        var idx = t_arr_find_path(rows.share(), t_arg(args, 0).as_str())
+        if idx < 0 { return promise_resolve(JsVal.of_undefined()) }
+        return promise_resolve(rows.arr_get(idx))
+    }
+    if op == "reg_create" {
+        var p = t_arg(args, 0).as_str()
+        if p == "/bad" {
+            return promise_reject(new_error_with_stack("missing dir", ""))
+        }
+        var rows = t_gp(st, "rows")
+        var id = "w" + (rows.arr_len() + 1).to(Str)
+        var row = t_make_row(id, p.clone(), t_last_seg(p), JsVal.of_array())
+        rows.arr_push(row.share())
+        return promise_resolve(row)
+    }
+    if op == "reg_delete" {
+        var rows = t_gp(st, "rows")
+        var idx = t_arr_find_row(rows.share(), t_arg(args, 0).as_str())
+        if idx < 0 { return promise_resolve(JsVal.of_bool(false)) }
+        rows.arr_splice_remove_one(idx)
+        return promise_resolve(JsVal.of_bool(true))
+    }
+    if op == "reg_insert_before" {
+        var wid = t_arg(args, 0).as_str()
+        var bid = t_arg(args, 1)
+        var rows = t_gp(st, "rows")
+        var idx = t_arr_find_row(rows.share(), wid.clone())
+        if idx < 0 { return promise_reject(workspace_order_invalid_error(wid)) }
+        var item = rows.arr_get(idx)
+        rows.arr_splice_remove_one(idx)
+        if bid.tag() != TAG_STR {
+            rows.arr_push(item)
+        } else {
+            var built = JsVal.of_array()
+            var bs = bid.as_str()
+            var i = 0
+            while i < rows.arr_len() {
+                var el = rows.arr_get(i)
+                if t_gp(el.share(), "id").as_str() == bs {
+                    built.arr_push(item.share())
+                }
+                built.arr_push(el)
+                i = i + 1
+            }
+            st.set_str("rows", built)
+            rows = built
+        }
+        var ids = JsVal.of_array()
+        var j = 0
+        while j < rows.arr_len() {
+            ids.arr_push(t_gp(rows.arr_get(j), "id"))
+            j = j + 1
+        }
+        return promise_resolve(ids)
+    }
+    if op == "reg_archive" {
+        var sid = t_arg(args, 0).as_str()
+        var opts = t_arg(args, 1)
+        if sid == "s-unknown" {
+            return promise_reject(workspace_unknown_session_error(sid, "archive"))
+        }
+        var stop_v = t_gp(opts, "stopActivity")
+        if sid == "s-active" && !(stop_v.tag() == TAG_BOOL && stop_v.as_bool()) {
+            var act = JsVal.of_object()
+            act.set_str("kind", JsVal.of_str("turn"))
+            act.set_str("sessionId", JsVal.of_str(sid.clone()))
+            var acts = JsVal.of_array()
+            acts.arr_push(act)
+            return promise_reject(workspace_active_session_error(sid, acts))
+        }
+        var reg = t_gp(st.share(), "reg")
+        var arch = t_gp(reg.share(), "archivedSessionIds")
+        if !t_arr_has_str(arch.share(), sid.clone()) {
+            var next = JsVal.of_array()
+            var i = 0
+            while i < arch.arr_len() { next.arr_push(arch.arr_get(i)); i = i + 1 }
+            next.arr_push(JsVal.of_str(sid))
+            reg.set_str("archivedSessionIds", next)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "reg_unarchive" {
+        var reg = t_gp(st, "reg")
+        reg.set_str("archivedSessionIds", t_arr_remove_str(t_gp(reg.share(), "archivedSessionIds"), t_arg(args, 0).as_str()))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "reg_pin" {
+        var sid = t_arg(args, 0).as_str()
+        if sid == "s-unknown" {
+            return promise_reject(workspace_unknown_session_error(sid, "pin"))
+        }
+        var reg = t_gp(st, "reg")
+        if t_arr_has_str(t_gp(reg.share(), "archivedSessionIds"), sid.clone()) {
+            return promise_reject(workspace_archived_session_pin_error(sid))
+        }
+        var rest = t_arr_remove_str(t_gp(reg.share(), "pinnedSessionIds"), sid.clone())
+        var next = JsVal.of_array()
+        next.arr_push(JsVal.of_str(sid))
+        var i = 0
+        while i < rest.arr_len() { next.arr_push(rest.arr_get(i)); i = i + 1 }
+        reg.set_str("pinnedSessionIds", next)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "reg_unpin" {
+        var reg = t_gp(st, "reg")
+        reg.set_str("pinnedSessionIds", t_arr_remove_str(t_gp(reg.share(), "pinnedSessionIds"), t_arg(args, 0).as_str()))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "reg_init_default" {
+        if t_gp(st.share(), "initSkip").as_bool() {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var p = t_call_0(t_arg(args, 0), JsVal.of_undefined())
+        return promise_then(p, t_mk_cb("init_dir_got", st), JsVal.of_undefined())
+    }
+    if op == "init_dir_got" {
+        var dir = t_arg(args, 0).as_str()
+        var row = t_make_row("w-def", dir, DEFAULT_WORKSPACE_DIRECTORY, JsVal.of_array())
+        t_gp(st, "rows").arr_push(row.share())
+        return promise_resolve(row)
+    }
+    if op == "allow_all" {
+        return JsVal.of_bool(true)
+    }
+    if op == "res_register" {
+        var rec = JsVal.of_object()
+        rec.set_str("name", t_arg(args, 0))
+        rec.set_str("field", t_gp(t_arg(args, 1), "field"))
+        st.arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "track_plugin" {
+        if t_arg(args, 0).same_ref(js_directory_picker_controller_ctor()) {
+            st.set_str("mounted", JsVal.of_bool(true))
+        }
+        return JsVal.of_object()
+    }
+    if op == "allow_filtered" {
+        var r = t_arg(args, 0)
+        var kind = t_gp(r.share(), "kind").as_str()
+        var id = t_gp(r, "id").as_str()
+        if kind == "workspace" {
+            if id == "w1" { return t_gp(st, "allowW1") }
+            return t_gp(st, "allowW2")
+        }
+        if kind == "session" {
+            if id == "s2" { return t_gp(st, "allowS2") }
+            return JsVal.of_bool(true)
+        }
+        return JsVal.of_bool(false)
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn t_validate_err(p Str, plat Str) Str {
+    try {
+        return validate_documents_directory(p, plat)
+    } catch m {
+        return t_err_msg(take_thrown_val(m))
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_default_directory_and_workspace_naming"
+    var d1 = JsVal.of_object()
+    d1.set_str("defaultDir", JsVal.of_str(DEFAULT_WORKSPACE_DIRECTORY))
+    d1.set_str("titleAuto", JsVal.of_str(workspace_display_title(DEFAULT_WORKSPACE_DIRECTORY, "Default")))
+    d1.set_str("titleCustom", JsVal.of_str(workspace_display_title("my-proj", "Default")))
+    d1.set_str("uncNorm", JsVal.of_str(validate_documents_directory("\\\\server\\share\\Documents", "win32")))
+    d1.set_str("badWin1", JsVal.of_str(t_validate_err("\\rooted", "win32")))
+    d1.set_str("badWin2", JsVal.of_str(t_validate_err("C:relative", "win32")))
+    d1.set_str("badPosix", JsVal.of_str(t_validate_err("relative", "linux")))
+    t_emit(cid, 1, "naming_and_validation", d1)
+
+    var cmds = JsVal.of_array()
+    var ac = t_make_abort_controller()
+    var sig = t_gp(ac, "signal")
+
+    var r_d = JsVal.of_object()
+    r_d.set_str("cmds", cmds.share())
+    r_d.set_str("stdout", JsVal.of_str("/Users/a/文档/\n"))
+    var int_d = JsVal.of_object()
+    int_d.set_str("platform", JsVal.of_str("darwin"))
+    int_d.set_str("run", t_mk_cb("dd_run", r_d))
+    var darwin_dir = t_gp(t_capture(default_workspace_directory(JsVal.of_undefined(), sig.share(), int_d)), "val")
+
+    var r_w = JsVal.of_object()
+    r_w.set_str("cmds", cmds.share())
+    r_w.set_str("stdout", JsVal.of_str("D:\\Redirected Docs\r\n"))
+    var int_w = JsVal.of_object()
+    int_w.set_str("platform", JsVal.of_str("win32"))
+    int_w.set_str("run", t_mk_cb("dd_run", r_w))
+    var win_dir = t_gp(t_capture(default_workspace_directory(JsVal.of_undefined(), sig.share(), int_w)), "val")
+
+    var r_l = JsVal.of_object()
+    r_l.set_str("cmds", cmds.share())
+    r_l.set_str("stdout", JsVal.of_str("/home/a/My Docs\n"))
+    var int_l = JsVal.of_object()
+    int_l.set_str("platform", JsVal.of_str("linux"))
+    int_l.set_str("home", JsVal.of_str("/home/a"))
+    int_l.set_str("run", t_mk_cb("dd_run", r_l))
+    var linux_dir = t_gp(t_capture(default_workspace_directory(JsVal.of_undefined(), sig.share(), int_l)), "val")
+
+    var before_ov = cmds.arr_len()
+    var r_ov = JsVal.of_object()
+    r_ov.set_str("cmds", cmds.share())
+    r_ov.set_str("stdout", JsVal.of_str("/unused\n"))
+    var int_ov = JsVal.of_object()
+    int_ov.set_str("platform", JsVal.of_str("linux"))
+    int_ov.set_str("run", t_mk_cb("dd_run", r_ov))
+    var ov_dir = t_gp(t_capture(default_workspace_directory(JsVal.of_str("/documents"), sig.share(), int_ov)), "val")
+    var ov_called = cmds.arr_len() != before_ov
+
+    var r_xh = JsVal.of_object()
+    r_xh.set_str("cmds", cmds.share())
+    r_xh.set_str("stdout", JsVal.of_str("/home/a\n"))
+    var int_xh = JsVal.of_object()
+    int_xh.set_str("platform", JsVal.of_str("linux"))
+    int_xh.set_str("home", JsVal.of_str("/home/a"))
+    int_xh.set_str("run", t_mk_cb("dd_run", r_xh))
+    var xh_err = t_cap_err(default_workspace_directory(JsVal.of_undefined(), sig.share(), int_xh))
+
+    var r_em = JsVal.of_object()
+    r_em.set_str("cmds", cmds.share())
+    r_em.set_str("stdout", JsVal.of_str("\r\n"))
+    var int_em = JsVal.of_object()
+    int_em.set_str("platform", JsVal.of_str("linux"))
+    int_em.set_str("home", JsVal.of_str("/home/a"))
+    int_em.set_str("run", t_mk_cb("dd_run", r_em))
+    var em_err = t_cap_err(default_workspace_directory(JsVal.of_undefined(), sig.share(), int_em))
+
+    var int_fb = JsVal.of_object()
+    int_fb.set_str("platform", JsVal.of_str("freebsd"))
+    var fb_err = t_cap_err(default_workspace_directory(JsVal.of_undefined(), sig, int_fb))
+
+    var seen = JsVal.of_array()
+    var i = 0
+    while i < 3 { seen.arr_push(cmds.arr_get(i)); i = i + 1 }
+
+    var d2 = JsVal.of_object()
+    d2.set_str("darwinDir", darwin_dir)
+    d2.set_str("winDir", win_dir)
+    d2.set_str("linuxDir", linux_dir)
+    d2.set_str("overrideDir", ov_dir)
+    d2.set_str("overrideCalledRun", JsVal.of_bool(ov_called))
+    d2.set_str("seenCmds", seen)
+    d2.set_str("xdgHomeMsg", t_gp(xh_err, "message"))
+    d2.set_str("emptyMsg", t_gp(em_err, "message"))
+    d2.set_str("freebsdMsg", t_gp(fb_err, "message"))
+    t_emit(cid, 2, "default_dir_resolution", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_directory_picker_controller"
+    var cap_box = JsVal.of_object()
+    var cap_n1 = JsVal.of_object()
+    cap_n1.set_str("kind", JsVal.of_str("native"))
+    cap_n1.set_str("pick", t_mk_cb("pick_val", JsVal.of_str("/tmp/project")))
+    cap_box.set_str("cap", cap_n1)
+
+    var picker_svc = JsVal.of_object()
+    picker_svc.set_str("capability", t_mk_cb("cap_get", cap_box.share()))
+
+    var ctx = Context.new()
+    var _p1 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("directoryPicker"), picker_svc)
+    var dp = DirectoryPickerController.create(ctx).js_val
+    var ac0 = t_make_abort_controller()
+    var sig = t_gp(ac0, "signal")
+
+    var picked = t_gp(t_capture(t_call_1(t_gp(dp.share(), "pick"), dp.share(), sig.share())), "val")
+    var cap_n2 = JsVal.of_object()
+    cap_n2.set_str("kind", JsVal.of_str("native"))
+    cap_n2.set_str("pick", t_mk_cb("pick_val", JsVal.of_null()))
+    cap_box.set_str("cap", cap_n2)
+    var cancelled_pick = t_gp(t_capture(t_call_1(t_gp(dp.share(), "pick"), dp.share(), sig.share())), "val")
+
+    var ac = t_make_abort_controller()
+    var cap_n3 = JsVal.of_object()
+    cap_n3.set_str("kind", JsVal.of_str("native"))
+    cap_n3.set_str("pick", t_mk_cb("pick_abort", JsVal.of_undefined()))
+    cap_box.set_str("cap", cap_n3)
+    var p_ab = t_call_1(t_gp(dp.share(), "pick"), dp.share(), t_gp(ac.share(), "signal"))
+    var p_box = JsVal.of_object()
+    var _t = promise_then(p_ab, t_mk_cb("cap_ok", p_box.share()), t_mk_cb("cap_err", p_box.share()))
+    var _ab = t_call_0(t_gp(ac.share(), "abort"), ac)
+    t_flush()
+    var ab_re = remote_error_of(t_gp(p_box, "err"))
+
+    var list_native = t_cap_err(t_call_2(t_gp(dp.share(), "list"), dp.share(), JsVal.of_undefined(), sig.share()))
+    var create_native = t_cap_err(t_call_2(t_gp(dp.share(), "createDirectory"), dp.share(), JsVal.of_str("/x"), JsVal.of_str("y")))
+
+    var d1 = JsVal.of_object()
+    d1.set_str("inject", t_gp(js_directory_picker_controller_ctor(), "inject"))
+    d1.set_str("isTrs", JsVal.of_bool(js_instanceof(dp.share(), typert_remote_service_ctor())))
+    d1.set_str("isService", JsVal.of_bool(js_instanceof(dp.share(), Service.ctor_js())))
+    d1.set_str("remoteMethods", remote_methods(dp.share()))
+    d1.set_str("picked", picked)
+    d1.set_str("cancelledPick", cancelled_pick)
+    d1.set_str("abortedCode", t_gp(ab_re, "code"))
+    d1.set_str("listOnNativeCode", t_gp(list_native, "code"))
+    d1.set_str("createOnNativeCode", t_gp(create_native, "code"))
+    t_emit(cid, 1, "picker_metadata_and_native", d1)
+
+    var br_st = JsVal.of_object()
+    br_st.set_str("calls", JsVal.of_int(0))
+    var cap_b = JsVal.of_object()
+    cap_b.set_str("kind", JsVal.of_str("browse"))
+    cap_b.set_str("list", t_mk_cb("browse_list", JsVal.of_undefined()))
+    cap_b.set_str("createDirectory", t_mk_cb("browse_create", br_st.share()))
+    cap_box.set_str("cap", cap_b)
+
+    var listed = t_gp(t_capture(t_call_2(t_gp(dp.share(), "list"), dp.share(), JsVal.of_undefined(), sig.share())), "val")
+    var denied = t_cap_err(t_call_2(t_gp(dp.share(), "list"), dp.share(), JsVal.of_str("/denied"), sig.share()))
+    var pick_browse = t_cap_err(t_call_1(t_gp(dp.share(), "pick"), dp.share(), sig))
+
+    var bad_names = List<Str>.new()
+    bad_names.push("")
+    bad_names.push(" ")
+    bad_names.push(".")
+    bad_names.push("..")
+    bad_names.push("a/b")
+    bad_names.push("a\\b")
+    var inv_codes = JsVal.of_array()
+    var all_issues = true
+    var i = 0
+    while i < bad_names.len() {
+        var er = t_cap_err(t_call_2(t_gp(dp.share(), "createDirectory"), dp.share(), JsVal.of_str("/home/user"), JsVal.of_str(bad_names.get(i).clone())))
+        inv_codes.arr_push(t_gp(er.share(), "code"))
+        if !(t_gp(er, "hasIssues").tag() == TAG_BOOL) { all_issues = false }
+        i = i + 1
+    }
+    var calls_after = t_gp(br_st, "calls")
+    var fresh = t_gp(t_capture(t_call_2(t_gp(dp.share(), "createDirectory"), dp.share(), JsVal.of_str("/home/user"), JsVal.of_str("fresh"))), "val")
+    var taken = t_cap_err(t_call_2(t_gp(dp.share(), "createDirectory"), dp.share(), JsVal.of_str("/home/user"), JsVal.of_str("taken")))
+    var unwritable = t_cap_err(t_call_2(t_gp(dp.share(), "createDirectory"), dp.share(), JsVal.of_str("/home/user"), JsVal.of_str("unwritable")))
+
+    var d2 = JsVal.of_object()
+    d2.set_str("listedPath", t_gp(listed, "path"))
+    d2.set_str("deniedCode", t_gp(denied, "code"))
+    d2.set_str("pickOnBrowseCode", t_gp(pick_browse, "code"))
+    d2.set_str("invalidCodes", inv_codes)
+    d2.set_str("invalidHasIssues", JsVal.of_bool(all_issues))
+    d2.set_str("callsAfterInvalid", calls_after)
+    d2.set_str("fresh", fresh)
+    d2.set_str("takenCode", t_gp(taken, "code"))
+    d2.set_str("unwritableCode", t_gp(unwritable, "code"))
+    t_emit(cid, 2, "picker_browse_and_validation", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_workspace_commands_and_metadata"
+    var fake = t_make_fake_registry()
+    var fake_st = t_gp(fake.share(), "st")
+    var registered = JsVal.of_array()
+    var res_obj = JsVal.of_object()
+    res_obj.set_str("register", t_mk_cb("res_register", registered.share()))
+    var typert = JsVal.of_object()
+    typert.set_str("resources", res_obj)
+    var ra = JsVal.of_object()
+    ra.set_str("allows", t_mk_cb("allow_all", JsVal.of_undefined()))
+
+    var ctx = Context.new()
+    var cjs = ctx.js_val.share()
+    var _p1 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("remoteAccess"), ra)
+    var _p2 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("typert"), typert)
+    var _p3 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("workspaceRegistry"), t_gp(fake, "reg"))
+    var mounted_box = JsVal.of_object()
+    mounted_box.set_str("mounted", JsVal.of_bool(false))
+    var _sp = proxy_set(cjs.share(), JsKey.str("plugin"), t_mk_cb("track_plugin", mounted_box.share()), cjs.share())
+    set_default_directory_platform("win32")
+    var cfg = JsVal.of_object()
+    cfg.set_str("documentsDirectory", JsVal.of_str("C:\\docs"))
+    var ctrl = WorkspaceController.create(ctx, cfg).js_val
+
+    var req1 = JsVal.of_object(); req1.set_str("path", JsVal.of_str("/proj/alpha"))
+    var c1 = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "create"), ctrl.share(), req1.share())), "val")
+    var c2 = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "create"), ctrl.share(), req1)), "val")
+    var req3 = JsVal.of_object(); req3.set_str("path", JsVal.of_str("/proj/beta"))
+    var c3 = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "create"), ctrl.share(), req3)), "val")
+    var req_bad = JsVal.of_object(); req_bad.set_str("path", JsVal.of_str("/bad"))
+    var bad_create = t_cap_err(t_call_1(t_gp(ctrl.share(), "create"), ctrl.share(), req_bad))
+
+    var rr_b = JsVal.of_object(); rr_b.set_str("workspaceId", JsVal.of_str("w1")); rr_b.set_str("title", JsVal.of_str("   "))
+    var blank_ren = t_cap_err(t_call_1(t_gp(ctrl.share(), "rename"), ctrl.share(), rr_b))
+    var rr_c = JsVal.of_object(); rr_c.set_str("workspaceId", JsVal.of_str("w2")); rr_c.set_str("title", JsVal.of_str("alpha"))
+    var conf_ren = t_cap_err(t_call_1(t_gp(ctrl.share(), "rename"), ctrl.share(), rr_c))
+    var rr_ok = JsVal.of_object(); rr_ok.set_str("workspaceId", JsVal.of_str("w2")); rr_ok.set_str("title", JsVal.of_str("beta-2"))
+    var renamed = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "rename"), ctrl.share(), rr_ok)), "val")
+    var rd = JsVal.of_object(); rd.set_str("workspaceId", JsVal.of_str("w2"))
+    var del_ok = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "delete"), ctrl.share(), rd.share())), "val")
+    var del_miss = t_cap_err(t_call_1(t_gp(ctrl.share(), "delete"), ctrl.share(), rd))
+
+    var d1 = JsVal.of_object()
+    d1.set_str("inject", t_gp(js_workspace_controller_ctor(), "inject"))
+    d1.set_str("isTrs", JsVal.of_bool(js_instanceof(ctrl.share(), typert_remote_service_ctor())))
+    d1.set_str("isService", JsVal.of_bool(js_instanceof(ctrl.share(), Service.ctor_js())))
+    d1.set_str("remoteMethods", remote_methods(ctrl.share()))
+    d1.set_str("registered", registered)
+    d1.set_str("mountedPicker", t_gp(mounted_box, "mounted"))
+    d1.set_str("c1Created", t_gp(c1, "created"))
+    d1.set_str("c2Created", t_gp(c2, "created"))
+    d1.set_str("c3Id", t_gp(t_gp(c3, "workspace"), "workspaceId"))
+    d1.set_str("badCreateCode", t_gp(bad_create, "code"))
+    d1.set_str("blankRenameCode", t_gp(blank_ren, "code"))
+    d1.set_str("conflictRenameCode", t_gp(conf_ren, "code"))
+    d1.set_str("renamedTitle", t_gp(t_gp(renamed, "workspace"), "title"))
+    d1.set_str("delOk", t_gp(del_ok, "deleted"))
+    d1.set_str("delMissingCode", t_gp(del_miss, "code"))
+    t_emit(cid, 1, "controller_metadata_and_commands", d1)
+
+    var sids = JsVal.of_array(); sids.arr_push(JsVal.of_str("a")); sids.arr_push(JsVal.of_str("b"))
+    t_gp(fake_st.share(), "rows").arr_push(t_make_row("ws1", "/proj/s1", "s1", sids))
+    var ib = JsVal.of_object(); ib.set_str("workspaceId", JsVal.of_str("nope"))
+    var order_err = t_cap_err(t_call_1(t_gp(ctrl.share(), "insertBefore"), ctrl.share(), ib))
+    var m_bad = JsVal.of_object(); m_bad.set_str("workspaceId", JsVal.of_str("ws1")); m_bad.set_str("sessionId", JsVal.of_str("z"))
+    var move_err = t_cap_err(t_call_1(t_gp(ctrl.share(), "insertSessionBefore"), ctrl.share(), m_bad))
+    var m_ok = JsVal.of_object(); m_ok.set_str("workspaceId", JsVal.of_str("ws1")); m_ok.set_str("sessionId", JsVal.of_str("b")); m_ok.set_str("beforeSessionId", JsVal.of_str("a"))
+    var moved = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "insertSessionBefore"), ctrl.share(), m_ok)), "val")
+
+    var au = JsVal.of_object(); au.set_str("sessionId", JsVal.of_str("s-unknown"))
+    var arch_unk = t_cap_err(t_call_1(t_gp(ctrl.share(), "archiveSession"), ctrl.share(), au))
+    var aa = JsVal.of_object(); aa.set_str("sessionId", JsVal.of_str("s-active"))
+    var arch_act = t_cap_err(t_call_1(t_gp(ctrl.share(), "archiveSession"), ctrl.share(), aa))
+    var ao = JsVal.of_object(); ao.set_str("sessionId", JsVal.of_str("s-active")); ao.set_str("stopActivity", JsVal.of_bool(true))
+    var arch_ok = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "archiveSession"), ctrl.share(), ao)), "val")
+    var pa = JsVal.of_object(); pa.set_str("sessionId", JsVal.of_str("s-active"))
+    var pin_arch = t_cap_err(t_call_1(t_gp(ctrl.share(), "pinSession"), ctrl.share(), pa))
+    var po = JsVal.of_object(); po.set_str("sessionId", JsVal.of_str("a"))
+    var pin_ok = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "pinSession"), ctrl.share(), po.share())), "val")
+    var unpin_ok = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "unpinSession"), ctrl.share(), po)), "val")
+
+    var ac = t_make_abort_controller()
+    var init_ok = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "initializeDefault"), ctrl.share(), t_gp(ac.share(), "signal"))), "val")
+    fake_st.set_str("initSkip", JsVal.of_bool(true))
+    var init_skip = t_gp(t_capture(t_call_1(t_gp(ctrl.share(), "initializeDefault"), ctrl.share(), t_gp(ac, "signal"))), "val")
+
+    var d2 = JsVal.of_object()
+    d2.set_str("orderErrCode", t_gp(order_err, "code"))
+    d2.set_str("moveErrCode", t_gp(move_err, "code"))
+    d2.set_str("movedSids", t_gp(t_gp(moved, "workspace"), "sessionIds"))
+    d2.set_str("archUnkCode", t_gp(arch_unk, "code"))
+    d2.set_str("archActCode", t_gp(arch_act, "code"))
+    d2.set_str("archivedIds", t_gp(arch_ok, "archivedSessionIds"))
+    d2.set_str("pinArchCode", t_gp(pin_arch, "code"))
+    d2.set_str("pinnedIds", t_gp(pin_ok, "pinnedSessionIds"))
+    d2.set_str("unpinnedIds", t_gp(unpin_ok, "pinnedSessionIds"))
+    var init_path = JsVal.of_null()
+    if !is_nullable(init_ok.share()) { init_path = t_gp(t_gp(init_ok, "workspace"), "path") }
+    d2.set_str("initPath", init_path)
+    d2.set_str("initSkipped", JsVal.of_bool(init_skip.tag() == TAG_UNDEF))
+    t_emit(cid, 2, "order_archive_pin_errors", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_workspace_feed_and_access_filter"
+    var fake = t_make_fake_registry()
+    var fake_st = t_gp(fake.share(), "st")
+    var sids1 = JsVal.of_array(); sids1.arr_push(JsVal.of_str("s1")); sids1.arr_push(JsVal.of_str("s2"))
+    t_gp(fake_st.share(), "rows").arr_push(t_make_row("w1", "/p/1", "one", sids1))
+
+    var perm = JsVal.of_object()
+    perm.set_str("allowW1", JsVal.of_bool(true))
+    perm.set_str("allowW2", JsVal.of_bool(false))
+    perm.set_str("allowS2", JsVal.of_bool(false))
+    var ra = JsVal.of_object()
+    ra.set_str("allows", t_mk_cb("allow_filtered", perm.share()))
+    var res_obj = JsVal.of_object(); res_obj.set_str("register", t_mk_cb("noop", JsVal.of_undefined()))
+    var typert = JsVal.of_object(); typert.set_str("resources", res_obj)
+
+    var ctx = Context.new()
+    var cjs = ctx.js_val.share()
+    var _p1 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("remoteAccess"), ra)
+    var _p2 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("typert"), typert)
+    var _p3 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("workspaceRegistry"), t_gp(fake, "reg"))
+    var _sp4 = proxy_set(cjs.share(), JsKey.str("plugin"), t_mk_cb("noop", JsVal.of_undefined()), cjs.share())
+    var cfg = JsVal.of_object(); cfg.set_str("documentsDirectory", JsVal.of_str("C:\\docs"))
+    var ctrl = WorkspaceController.create(ctx, cfg).js_val
+
+    var ac = t_make_abort_controller()
+    var it = t_call_1(t_gp(ctrl.share(), "follow"), ctrl, t_gp(ac.share(), "signal"))
+    var b0 = t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val")
+
+    var sids2 = JsVal.of_array(); sids2.arr_push(JsVal.of_str("s3"))
+    t_gp(fake_st, "rows").arr_push(t_make_row("w2", "/p/2", "two", sids2))
+    var wids = JsVal.of_array(); wids.arr_push(JsVal.of_str("w1")); wids.arr_push(JsVal.of_str("w2"))
+    var arch = JsVal.of_array(); arch.arr_push(JsVal.of_str("s2"))
+    var pin = JsVal.of_array(); pin.arr_push(JsVal.of_str("s1")); pin.arr_push(JsVal.of_str("s2"))
+    var ds_val = JsVal.of_object()
+    ds_val.set_str("initialized", JsVal.of_bool(true))
+    ds_val.set_str("workspaceIds", wids)
+    ds_val.set_str("archivedSessionIds", arch)
+    ds_val.set_str("pinnedSessionIds", pin)
+    var ev1 = JsVal.of_object()
+    ev1.set_str("domain", JsVal.of_str("workspace"))
+    ev1.set_str("table", JsVal.of_str(""))
+    ev1.set_str("operation", JsVal.of_str("put"))
+    ev1.set_str("value", ds_val)
+    var _e1 = t_call_2(t_gp(cjs.share(), "emit"), cjs.share(), JsVal.of_str("domain/changed"), ev1)
+
+    var ev_other = JsVal.of_object()
+    ev_other.set_str("domain", JsVal.of_str("other"))
+    ev_other.set_str("table", JsVal.of_str(""))
+    ev_other.set_str("operation", JsVal.of_str("put"))
+    ev_other.set_str("value", JsVal.of_object())
+    var _eo = t_call_2(t_gp(cjs.share(), "emit"), cjs.share(), JsVal.of_str("domain/changed"), ev_other)
+
+    var f_order = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var f_arch = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var f_pin = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+
+    var ev_del = JsVal.of_object()
+    ev_del.set_str("domain", JsVal.of_str("workspace"))
+    ev_del.set_str("table", JsVal.of_str("workspaces"))
+    ev_del.set_str("key", JsVal.of_str("w2"))
+    ev_del.set_str("operation", JsVal.of_str("deleted"))
+    var _ed = t_call_2(t_gp(cjs.share(), "emit"), cjs.share(), JsVal.of_str("domain/changed"), ev_del)
+
+    var rec1 = JsVal.of_object()
+    rec1.set_str("path", JsVal.of_str("/p/1"))
+    rec1.set_str("title", JsVal.of_str("one-updated"))
+    var s12 = JsVal.of_array(); s12.arr_push(JsVal.of_str("s1")); s12.arr_push(JsVal.of_str("s2"))
+    rec1.set_str("sessionIds", s12)
+    rec1.set_str("createdAt", JsVal.of_str("2026-01-01T00:00:00.000Z"))
+    rec1.set_str("updatedAt", JsVal.of_str("2026-01-02T00:00:00.000Z"))
+    var ev_up = JsVal.of_object()
+    ev_up.set_str("domain", JsVal.of_str("workspace"))
+    ev_up.set_str("table", JsVal.of_str("workspaces"))
+    ev_up.set_str("key", JsVal.of_str("w1"))
+    ev_up.set_str("operation", JsVal.of_str("put"))
+    ev_up.set_str("value", rec1)
+    var _eu = t_call_2(t_gp(cjs.share(), "emit"), cjs.share(), JsVal.of_str("domain/changed"), ev_up)
+    var f_up = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+
+    var bi = t_gp(t_gp(t_gp(b0, "value"), "value"), "items")
+    var bi_out = JsVal.of_array()
+    var i = 0
+    while i < bi.arr_len() {
+        var el = bi.arr_get(i)
+        var row_o = JsVal.of_object()
+        row_o.set_str("id", t_gp(el.share(), "workspaceId"))
+        row_o.set_str("sids", t_gp(el, "sessionIds"))
+        bi_out.arr_push(row_o)
+        i = i + 1
+    }
+    var d1 = JsVal.of_object()
+    d1.set_str("baselineItems", bi_out)
+    d1.set_str("orderFrame", f_order)
+    d1.set_str("archFrame", f_arch)
+    d1.set_str("pinFrame", f_pin)
+    d1.set_str("upsertTitle", t_gp(t_gp(f_up, "workspace"), "title"))
+    t_emit(cid, 1, "feed_baseline_and_increments", d1)
+
+    perm.set_str("allowW1", JsVal.of_bool(false))
+    perm.set_str("allowW2", JsVal.of_bool(true))
+    var rec2 = JsVal.of_object()
+    rec2.set_str("path", JsVal.of_str("/p/1"))
+    rec2.set_str("title", JsVal.of_str("one-revoked"))
+    var s1o = JsVal.of_array(); s1o.arr_push(JsVal.of_str("s1"))
+    rec2.set_str("sessionIds", s1o)
+    rec2.set_str("createdAt", JsVal.of_str("2026-01-01T00:00:00.000Z"))
+    rec2.set_str("updatedAt", JsVal.of_str("2026-01-03T00:00:00.000Z"))
+    var ev_rev = JsVal.of_object()
+    ev_rev.set_str("domain", JsVal.of_str("workspace"))
+    ev_rev.set_str("table", JsVal.of_str("workspaces"))
+    ev_rev.set_str("key", JsVal.of_str("w1"))
+    ev_rev.set_str("operation", JsVal.of_str("put"))
+    ev_rev.set_str("value", rec2)
+    var _er = t_call_2(t_gp(cjs, "emit"), cjs, JsVal.of_str("domain/changed"), ev_rev)
+    var f_rep = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var _ab = t_call_0(t_gp(ac.share(), "abort"), ac)
+    t_flush()
+    var f_done = t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it)), "val")
+
+    var rep_items = t_gp(t_gp(f_rep.share(), "value"), "items")
+    var rep_ids = JsVal.of_array()
+    i = 0
+    while i < rep_items.arr_len() {
+        rep_ids.arr_push(t_gp(rep_items.arr_get(i), "workspaceId"))
+        i = i + 1
+    }
+    var d2 = JsVal.of_object()
+    d2.set_str("replaceType", t_gp(f_rep, "type"))
+    d2.set_str("replaceIds", rep_ids)
+    d2.set_str("doneAfterAbort", t_gp(f_done, "done"))
+    t_emit(cid, 2, "access_filter_and_revoke_replace", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() void {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}

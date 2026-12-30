@@ -1,0 +1,529 @@
+// Pure Auto `@deepseek-ai/dsh-api-workspace-controller/feed` mirrored from
+// `packages/api/workspace-controller/src/feed.ts`
+// (blob be1cbdb21ce37e97c55d4a0167ef7681a463ceab) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// FIFO frame buffering uses a head-indexed JS array (functionally identical to
+// `@deepseek-ai/dsh-deque`, which has no `pac.at` manifest yet), documented in
+// `upstream/maps/packages/api/workspace-controller/src/feed.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.throw_js_val
+use dsh_workspace.index.workspace_domain_state_schema
+use dsh_workspace.index.workspace_id
+use dsh_workspace.index.workspace_record_schema
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn wf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wf_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wf_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn wf_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wf_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wf_clone_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn wf_to_str_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var el = arr.arr_get(i)
+        if el.tag() == TAG_STR {
+            out.arr_push(el)
+        } else {
+            out.arr_push(JsVal.of_str(""))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn wf_same_strings(left JsVal, right JsVal) bool {
+    var n = left.arr_len()
+    if n != right.arr_len() {
+        return false
+    }
+    var i = 0
+    while i < n {
+        var l = left.arr_get(i)
+        var r = right.arr_get(i)
+        if l.tag() != TAG_STR || r.tag() != TAG_STR || l.as_str() != r.as_str() {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn wf_abort_err(signal JsVal) JsVal {
+    var reason = wf_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEF {
+        return reason
+    }
+    var e = new_error_with_stack("This operation was aborted", "")
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn wf_is_aborted(signal JsVal) bool {
+    var ab = wf_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn wf_has_key(obj JsVal, k Str) bool {
+    return obj.find_own_entry_slot(JsKey.str(k)) >= 0
+}
+
+fn wf_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WfCb { op: op, st: st })
+}
+
+/// Project one authoritative Workspace entity into its Remote value (`workspaceView`).
+pub fn workspace_view(workspace JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("workspaceId", wf_gp(workspace.share(), "id"))
+    out.set_str("path", wf_gp(workspace.share(), "path"))
+    out.set_str("title", wf_gp(workspace.share(), "title"))
+    out.set_str("sessionIds", wf_clone_arr(wf_gp(workspace.share(), "sessionIds")))
+    out.set_str("createdAt", wf_gp(workspace.share(), "createdAt"))
+    out.set_str("updatedAt", wf_gp(workspace, "updatedAt"))
+    return out
+}
+
+fn wf_changed_workspace_view(wid Str, value JsVal) JsVal {
+    var schema = workspace_record_schema()
+    var rec = wf_call_1(wf_gp(schema.share(), "parse"), schema, value)
+    var out = JsVal.of_object()
+    out.set_str("workspaceId", JsVal.of_str(workspace_id(wid)))
+    out.set_str("path", wf_gp(rec.share(), "path"))
+    out.set_str("title", wf_gp(rec.share(), "title"))
+    out.set_str("sessionIds", wf_clone_arr(wf_gp(rec.share(), "sessionIds")))
+    out.set_str("createdAt", wf_gp(rec.share(), "createdAt"))
+    out.set_str("updatedAt", wf_gp(rec, "updatedAt"))
+    return out
+}
+
+fn wf_baseline(ctx_js JsVal) JsVal {
+    var reg = wf_gp(ctx_js, "workspaceRegistry")
+    var list = wf_call_0(wf_gp(reg.share(), "list"), reg.share())
+    var items = JsVal.of_array()
+    var i = 0
+    while i < list.arr_len() {
+        items.arr_push(workspace_view(list.arr_get(i)))
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("items", items)
+    out.set_str("archivedSessionIds", wf_clone_arr(wf_gp(reg.share(), "archivedSessionIds")))
+    out.set_str("pinnedSessionIds", wf_clone_arr(wf_gp(reg, "pinnedSessionIds")))
+    return out
+}
+
+fn wf_follower_push(follower JsVal, frame JsVal) void {
+    if wf_gp(follower.share(), "closed").as_bool() {
+        return
+    }
+    wf_gp(follower.share(), "frames").arr_push(frame)
+    var waiting = wf_gp(follower, "waiting")
+    if waiting.tag() == TAG_FUNC {
+        var _w = wf_call_0(waiting, JsVal.of_undefined())
+    }
+}
+
+fn wf_follower_close(follower JsVal) void {
+    if wf_gp(follower.share(), "closed").as_bool() {
+        return
+    }
+    follower.set_str("closed", JsVal.of_bool(true))
+    var waiting = wf_gp(follower, "waiting")
+    if waiting.tag() == TAG_FUNC {
+        var _w = wf_call_0(waiting, JsVal.of_undefined())
+    }
+}
+
+fn wf_remove_follower(followers JsVal, target JsVal) void {
+    var i = 0
+    while i < followers.arr_len() {
+        if followers.arr_get(i).same_ref(target.share()) {
+            followers.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn wf_publish(st JsVal, frame JsVal) void {
+    var followers = wf_gp(st, "followers")
+    var snap = wf_clone_arr(followers)
+    var i = 0
+    while i < snap.arr_len() {
+        wf_follower_push(snap.arr_get(i), frame.share())
+        i = i + 1
+    }
+}
+
+fn wf_done_res() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("done", JsVal.of_bool(true))
+    r.set_str("value", JsVal.of_undefined())
+    return r
+}
+
+fn wf_val_res(v JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("done", JsVal.of_bool(false))
+    r.set_str("value", v)
+    return r
+}
+
+fn wf_follower_pop(follower JsVal) JsVal {
+    var frames = wf_gp(follower.share(), "frames")
+    var head = wf_gp(follower.share(), "head").as_int()
+    if head >= frames.arr_len() {
+        return JsVal.of_undefined()
+    }
+    var item = frames.arr_get(head)
+    head = head + 1
+    follower.set_str("head", JsVal.of_int(head))
+    if head >= frames.arr_len() {
+        follower.set_str("frames", JsVal.of_array())
+        follower.set_str("head", JsVal.of_int(0))
+    }
+    return item
+}
+
+fn wf_wait(follower JsVal, signal JsVal) JsVal {
+    var p_res = promise_with_resolvers()
+    var resolve = wf_gp(p_res.share(), "resolve")
+    var w_st = JsVal.of_object()
+    w_st.set_str("follower", follower.share())
+    w_st.set_str("signal", signal.share())
+    w_st.set_str("resolve", resolve)
+    w_st.set_str("done", JsVal.of_bool(false))
+    var finish = wf_mk_cb("wait_finish", w_st.share())
+    w_st.set_str("self", finish.share())
+    follower.set_str("waiting", finish.share())
+    var add_fn = wf_gp(signal.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var once = JsVal.of_object()
+        once.set_str("once", JsVal.of_bool(true))
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str("abort"))
+        a.push(finish.share())
+        a.push(once.move)
+        var _al = proxy_apply(add_fn, signal.share(), a)
+    }
+    var frames = wf_gp(follower.share(), "frames")
+    var head = wf_gp(follower.share(), "head").as_int()
+    if wf_is_aborted(signal) || wf_gp(follower, "closed").as_bool() || head < frames.arr_len() {
+        var _f = wf_call_0(finish, JsVal.of_undefined())
+    }
+    return wf_gp(p_res, "promise")
+}
+
+fn wf_changed(st JsVal, change JsVal) void {
+    var dom = wf_gp(change.share(), "domain")
+    if dom.tag() != TAG_STR || dom.as_str() != "workspace" {
+        return
+    }
+    var tbl = wf_gp(change.share(), "table")
+    if tbl.tag() != TAG_STR {
+        return
+    }
+    var tbl_s = tbl.as_str()
+    var known = wf_gp(st.share(), "knownIds")
+    if tbl_s == "" {
+        var op_v = wf_gp(change.share(), "operation")
+        if op_v.tag() != TAG_STR || op_v.as_str() != "put" {
+            return
+        }
+        var ds_schema = workspace_domain_state_schema()
+        var state = wf_call_1(wf_gp(ds_schema.share(), "parse"), ds_schema, wf_gp(change, "value"))
+        var next_ids = wf_gp(state.share(), "workspaceIds")
+        var next_order = wf_to_str_arr(next_ids.share())
+        var order_changed = !wf_same_strings(wf_gp(st.share(), "order"), next_order.share())
+        var reg = wf_gp(wf_gp(st.share(), "ctx"), "workspaceRegistry")
+        var i = 0
+        while i < next_ids.arr_len() {
+            var id_v = next_ids.arr_get(i)
+            var id_s = id_v.as_str()
+            if !wf_has_key(known.share(), id_s.clone()) {
+                var ws = wf_call_1(wf_gp(reg.share(), "get"), reg.share(), id_v.share())
+                if is_nullable(ws.share()) {
+                    throw_js_val(new_error_with_stack("committed Workspace registry references missing Workspace \"" + id_s + "\"", ""))
+                    return
+                }
+                known.set_str(id_s, JsVal.of_bool(true))
+                var uf = JsVal.of_object()
+                uf.set_str("type", JsVal.of_str("upsert"))
+                uf.set_str("workspace", workspace_view(ws))
+                wf_publish(st.share(), uf)
+            }
+            i = i + 1
+        }
+        st.set_str("order", next_order)
+        if order_changed {
+            var of = JsVal.of_object()
+            of.set_str("type", JsVal.of_str("order"))
+            of.set_str("workspaceIds", wf_clone_arr(next_ids))
+            wf_publish(st.share(), of)
+        }
+        var next_arch_ids = wf_gp(state.share(), "archivedSessionIds")
+        var next_arch = wf_to_str_arr(next_arch_ids.share())
+        if !wf_same_strings(wf_gp(st.share(), "archived"), next_arch.share()) {
+            st.set_str("archived", next_arch)
+            var af = JsVal.of_object()
+            af.set_str("type", JsVal.of_str("archived"))
+            af.set_str("archivedSessionIds", wf_clone_arr(next_arch_ids))
+            wf_publish(st.share(), af)
+        }
+        var next_pin_ids = wf_gp(state, "pinnedSessionIds")
+        var next_pin = wf_to_str_arr(next_pin_ids.share())
+        if !wf_same_strings(wf_gp(st.share(), "pinned"), next_pin.share()) {
+            st.set_str("pinned", next_pin)
+            var pf = JsVal.of_object()
+            pf.set_str("type", JsVal.of_str("pinned"))
+            pf.set_str("pinnedSessionIds", wf_clone_arr(next_pin_ids))
+            wf_publish(st, pf)
+        }
+        return
+    }
+    if tbl_s != "workspaces" {
+        return
+    }
+    var key_s = wf_gp(change.share(), "key").as_str()
+    var op_v2 = wf_gp(change.share(), "operation")
+    if op_v2.tag() == TAG_STR && op_v2.as_str() == "deleted" {
+        if !wf_has_key(known.share(), key_s.clone()) {
+            return
+        }
+        var _d = known.delete_own(JsKey.str(key_s.clone()))
+        var rf = JsVal.of_object()
+        rf.set_str("type", JsVal.of_str("remove"))
+        rf.set_str("workspaceId", JsVal.of_str(workspace_id(key_s)))
+        wf_publish(st, rf)
+        return
+    }
+    if !wf_has_key(known, key_s.clone()) {
+        return
+    }
+    var uf2 = JsVal.of_object()
+    uf2.set_str("type", JsVal.of_str("upsert"))
+    uf2.set_str("workspace", wf_changed_workspace_view(key_s, wf_gp(change, "value")))
+    wf_publish(st, uf2)
+}
+
+fn wf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_change" {
+        wf_changed(st, wf_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        return wf_mk_cb("effect_dispose", st)
+    }
+    if op == "effect_dispose" {
+        var followers = wf_gp(st, "followers")
+        var i = 0
+        while i < followers.arr_len() {
+            wf_follower_close(followers.arr_get(i))
+            i = i + 1
+        }
+        while followers.arr_len() > 0 {
+            followers.arr_splice_remove_one(0)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "wait_finish" {
+        if wf_gp(st.share(), "done").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("done", JsVal.of_bool(true))
+        var follower = wf_gp(st.share(), "follower")
+        var signal = wf_gp(st.share(), "signal")
+        var self_fn = wf_gp(st.share(), "self")
+        var rm_fn = wf_gp(signal.share(), "removeEventListener")
+        if rm_fn.tag() == TAG_FUNC {
+            var _rl = wf_call_2(rm_fn, signal, JsVal.of_str("abort"), self_fn.share())
+        }
+        if wf_gp(follower.share(), "waiting").same_ref(self_fn) {
+            follower.set_str("waiting", JsVal.of_undefined())
+        }
+        var res = wf_gp(st, "resolve")
+        if res.tag() == TAG_FUNC {
+            var _r = wf_call_0(res, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "iter_next" {
+        if wf_gp(st.share(), "done").as_bool() {
+            return promise_resolve(wf_done_res())
+        }
+        var signal = wf_gp(st.share(), "signal")
+        if !(wf_gp(st.share(), "started").as_bool()) {
+            if wf_is_aborted(signal.share()) {
+                st.set_str("done", JsVal.of_bool(true))
+                return promise_reject(wf_abort_err(signal))
+            }
+            st.set_str("started", JsVal.of_bool(true))
+            var follower = wf_gp(st.share(), "follower")
+            wf_gp(st.share(), "followers").arr_push(follower)
+            var bf = JsVal.of_object()
+            bf.set_str("type", JsVal.of_str("baseline"))
+            bf.set_str("value", wf_baseline(wf_gp(st, "ctx")))
+            return promise_resolve(wf_val_res(bf))
+        }
+        var follower = wf_gp(st.share(), "follower")
+        if wf_gp(follower.share(), "closed").as_bool() || wf_is_aborted(signal.share()) {
+            st.set_str("done", JsVal.of_bool(true))
+            wf_remove_follower(wf_gp(st, "followers"), follower.share())
+            wf_follower_close(follower)
+            return promise_resolve(wf_done_res())
+        }
+        var queued = wf_follower_pop(follower.share())
+        if queued.tag() != TAG_UNDEF {
+            return promise_resolve(wf_val_res(queued))
+        }
+        return promise_then(wf_wait(follower, signal), wf_mk_cb("iter_after_wait", st), JsVal.of_undefined())
+    }
+    if op == "iter_after_wait" {
+        return wf_dispatch("iter_next", st, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "iter_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        var follower = wf_gp(st.share(), "follower")
+        wf_remove_follower(wf_gp(st, "followers"), follower.share())
+        wf_follower_close(follower)
+        return promise_resolve(wf_done_res())
+    }
+    if op == "baseline" {
+        return wf_baseline(wf_gp(st, "ctx"))
+    }
+    if op == "follow" {
+        var signal = wf_arg(args, 0)
+        var follower = JsVal.of_object()
+        follower.set_str("frames", JsVal.of_array())
+        follower.set_str("head", JsVal.of_int(0))
+        follower.set_str("waiting", JsVal.of_undefined())
+        follower.set_str("closed", JsVal.of_bool(false))
+        var ist = JsVal.of_object()
+        ist.set_str("ctx", wf_gp(st.share(), "ctx"))
+        ist.set_str("followers", wf_gp(st, "followers"))
+        ist.set_str("follower", follower)
+        ist.set_str("signal", signal)
+        ist.set_str("started", JsVal.of_bool(false))
+        ist.set_str("done", JsVal.of_bool(false))
+        var it = JsVal.of_object()
+        it.set_str("next", wf_mk_cb("iter_next", ist.share()))
+        it.set_str("return", wf_mk_cb("iter_return", ist))
+        var _si = it.set_prop(JsKey.sym(sym_async_iterator()), wf_mk_cb("self_iter", JsVal.of_undefined()))
+        return it
+    }
+    return JsVal.of_undefined()
+}
+
+type WfCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wf_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WfCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Owns Workspace domain observation and all active follow generations (`WorkspaceFeed`).
+pub type WorkspaceFeed {
+    pub raw JsVal
+
+    static fn create(ctx Context) WorkspaceFeed {
+        var ctx_js = ctx.js_val
+        var reg = wf_gp(ctx_js.share(), "workspaceRegistry")
+        var list = wf_call_0(wf_gp(reg.share(), "list"), reg.share())
+        var known = JsVal.of_object()
+        var order = JsVal.of_array()
+        var i = 0
+        while i < list.arr_len() {
+            var wid = wf_gp(list.arr_get(i), "id").as_str()
+            known.set_str(wid.clone(), JsVal.of_bool(true))
+            order.arr_push(JsVal.of_str(wid))
+            i = i + 1
+        }
+        var st = JsVal.of_object()
+        st.set_str("ctx", ctx_js.share())
+        st.set_str("followers", JsVal.of_array())
+        st.set_str("knownIds", known)
+        st.set_str("order", order)
+        st.set_str("archived", wf_to_str_arr(wf_gp(reg.share(), "archivedSessionIds")))
+        st.set_str("pinned", wf_to_str_arr(wf_gp(reg, "pinnedSessionIds")))
+        var on_fn = wf_gp(ctx_js.share(), "on")
+        if on_fn.tag() == TAG_FUNC {
+            var _sub = wf_call_2(on_fn, ctx_js.share(), JsVal.of_str("domain/changed"), wf_mk_cb("on_change", st.share()))
+        }
+        var eff_fn = wf_gp(ctx_js.share(), "effect")
+        if eff_fn.tag() == TAG_FUNC {
+            var _ef = wf_call_2(eff_fn, ctx_js, wf_mk_cb("effect_setup", st.share()), JsVal.of_str("workspace-controller.feed"))
+        }
+        var obj = JsVal.of_object()
+        obj.set_str("baseline", wf_mk_cb("baseline", st.share()))
+        obj.set_str("follow", wf_mk_cb("follow", st))
+        return WorkspaceFeed { raw: obj }
+    }
+}

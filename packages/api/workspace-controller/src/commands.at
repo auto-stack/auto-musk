@@ -1,0 +1,547 @@
+// Pure Auto `@deepseek-ai/dsh-api-workspace-controller/commands` mirrored from
+// `packages/api/workspace-controller/src/commands.ts`
+// (blob c3a63f0cff71a0209d13f82e2a2744fb677de922) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_of
+use dsh_workspace.index.is_workspace_move_invalid_error
+use dsh_workspace.index.workspace_id
+use feed.workspace_view
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn wc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wc_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn wc_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wc_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wc_clone_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn wc_is_ws_char(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160 || cp == 65279
+}
+
+fn wc_trim(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && wc_is_ws_char(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var stop = n
+    while stop > start && wc_is_ws_char(s.char_at(stop - 1).to_codepoint()) {
+        stop = stop - 1
+    }
+    return s.sub(start, stop)
+}
+
+fn wc_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    if err.tag() == TAG_INT {
+        return err.as_int().to(Str)
+    }
+    if err.tag() == TAG_OBJECT {
+        var msg = wc_gp(err.share(), "message")
+        if msg.tag() == TAG_STR {
+            return msg.as_str()
+        }
+    }
+    return js_json_stringify(err)
+}
+
+fn wc_err_name(err JsVal) Str {
+    if err.tag() != TAG_OBJECT {
+        return ""
+    }
+    var nm = wc_gp(err, "name")
+    if nm.tag() == TAG_STR {
+        return nm.as_str()
+    }
+    return ""
+}
+
+fn wc_not_found(wid Str) JsVal {
+    var details = JsVal.of_object()
+    details.set_str("workspaceId", JsVal.of_str(wid.clone()))
+    return remote_error_create("workspace/not-found", "Workspace \"" + wid + "\" not found", details, JsVal.of_undefined())
+}
+
+fn wc_require_workspace(ctx_js JsVal, wid Str) JsVal {
+    var reg = wc_gp(ctx_js, "workspaceRegistry")
+    var ws = wc_call_1(wc_gp(reg.share(), "get"), reg, JsVal.of_str(workspace_id(wid.clone())))
+    if is_nullable(ws.share()) {
+        return JsVal.of_undefined()
+    }
+    return ws
+}
+
+fn wc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WcCb { op: op, st: st })
+}
+
+fn wc_enqueue(st JsVal, op_cb JsVal) JsVal {
+    var tail = wc_gp(st.share(), "tail")
+    var result = promise_then(tail, op_cb, JsVal.of_undefined())
+    var swallow = wc_mk_cb("noop", JsVal.of_undefined())
+    var next_tail = promise_then(result.share(), swallow.share(), swallow)
+    st.set_str("tail", next_tail)
+    return result
+}
+
+fn wc_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "create_op" {
+        var ctx_js = wc_gp(st.share(), "ctx")
+        var req = wc_gp(st, "req")
+        var path_v = wc_gp(req, "path")
+        var path_s = path_v.as_str()
+        var reg = wc_gp(ctx_js, "workspaceRegistry")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = wc_call_1(wc_gp(reg.share(), "resolveByPath"), reg.share(), path_v.share())
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            if !is_nullable(remote_error_of(err.share())) {
+                return promise_reject(err)
+            }
+            var details = JsVal.of_object()
+            details.set_str("path", JsVal.of_str(path_s.clone()))
+            var opts = JsVal.of_object()
+            opts.set_str("cause", err.share())
+            return promise_reject(remote_error_create("workspace/invalid-path", "cannot create a Workspace at \"" + path_s + "\": " + wc_err_msg(err), details, opts))
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("reg", reg)
+        cst.set_str("path", path_v)
+        return promise_then(p, wc_mk_cb("create_resolved", cst.share()), wc_mk_cb("create_err", cst))
+    }
+    if op == "create_resolved" {
+        var existing = wc_arg(args, 0)
+        if !is_nullable(existing.share()) {
+            var out = JsVal.of_object()
+            out.set_str("workspace", workspace_view(existing))
+            out.set_str("created", JsVal.of_bool(false))
+            return promise_resolve(out)
+        }
+        var reg = wc_gp(st.share(), "reg")
+        var path_v = wc_gp(st.share(), "path")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = wc_call_1(wc_gp(reg.share(), "create"), reg, path_v)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            var ea = List<JsVal>.new()
+            ea.push(err)
+            return wc_dispatch("create_err", st, JsVal.of_undefined(), ea)
+        }
+        return promise_then(p, wc_mk_cb("create_done", st.share()), wc_mk_cb("create_err", st))
+    }
+    if op == "create_done" {
+        var ws = wc_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("workspace", workspace_view(ws))
+        out.set_str("created", JsVal.of_bool(true))
+        return promise_resolve(out)
+    }
+    if op == "create_err" {
+        var err = wc_arg(args, 0)
+        if !is_nullable(remote_error_of(err.share())) {
+            return promise_reject(err)
+        }
+        var path_s = wc_gp(st, "path").as_str()
+        var details = JsVal.of_object()
+        details.set_str("path", JsVal.of_str(path_s.clone()))
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        return promise_reject(remote_error_create("workspace/invalid-path", "cannot create a Workspace at \"" + path_s + "\": " + wc_err_msg(err), details, opts))
+    }
+    if op == "rename_op" {
+        var ctx_js = wc_gp(st.share(), "ctx")
+        var wid = wc_gp(st.share(), "wid").as_str()
+        var title = wc_gp(st, "title").as_str()
+        var ws = wc_require_workspace(ctx_js.share(), wid.clone())
+        if is_nullable(ws.share()) {
+            return promise_reject(wc_not_found(wid))
+        }
+        var cur_title = wc_gp(ws.share(), "title").as_str()
+        if title == cur_title {
+            var out = JsVal.of_object()
+            out.set_str("workspace", workspace_view(ws))
+            return promise_resolve(out)
+        }
+        var reg = wc_gp(ctx_js, "workspaceRegistry")
+        var all_ws = wc_call_0(wc_gp(reg.share(), "list"), reg)
+        var ws_id_s = wc_gp(ws.share(), "id").as_str()
+        var i = 0
+        while i < all_ws.arr_len() {
+            var cand = all_ws.arr_get(i)
+            var cid = wc_gp(cand.share(), "id").as_str()
+            var ct = wc_gp(cand, "title").as_str()
+            if cid != ws_id_s && ct == title {
+                var details = JsVal.of_object()
+                details.set_str("name", JsVal.of_str(title.clone()))
+                return promise_reject(remote_error_create("workspace/name-conflict", "Workspace name '" + title + "' is already in use", details, JsVal.of_undefined()))
+            }
+            i = i + 1
+        }
+        var p = wc_call_1(wc_gp(ws.share(), "setTitle"), ws.share(), JsVal.of_str(title))
+        var rst = JsVal.of_object()
+        rst.set_str("ws", ws)
+        return promise_then(p, wc_mk_cb("rename_done", rst), JsVal.of_undefined())
+    }
+    if op == "rename_done" {
+        var out = JsVal.of_object()
+        out.set_str("workspace", workspace_view(wc_gp(st, "ws")))
+        return promise_resolve(out)
+    }
+    if op == "delete_op" {
+        var ctx_js = wc_gp(st.share(), "ctx")
+        var wid = wc_gp(st, "wid").as_str()
+        var reg = wc_gp(ctx_js, "workspaceRegistry")
+        var p = wc_call_1(wc_gp(reg.share(), "delete"), reg, JsVal.of_str(workspace_id(wid.clone())))
+        var dst = JsVal.of_object()
+        dst.set_str("wid", JsVal.of_str(wid))
+        return promise_then(p, wc_mk_cb("delete_done", dst), JsVal.of_undefined())
+    }
+    if op == "delete_done" {
+        var ok_v = wc_arg(args, 0)
+        if !(ok_v.tag() == TAG_BOOL && ok_v.as_bool()) {
+            return promise_reject(wc_not_found(wc_gp(st, "wid").as_str()))
+        }
+        var out = JsVal.of_object()
+        out.set_str("deleted", JsVal.of_bool(true))
+        return promise_resolve(out)
+    }
+    if op == "insert_before_ok" {
+        var ids = wc_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("workspaceIds", wc_clone_arr(ids))
+        return promise_resolve(out)
+    }
+    if op == "insert_before_err" {
+        var err = wc_arg(args, 0)
+        if wc_err_name(err.share()) != "WorkspaceOrderInvalidError" {
+            return promise_reject(err)
+        }
+        return promise_reject(wc_not_found(wc_gp(err, "workspaceId").as_str()))
+    }
+    if op == "insert_session_ok" {
+        var out = JsVal.of_object()
+        out.set_str("workspace", workspace_view(wc_gp(st, "ws")))
+        return promise_resolve(out)
+    }
+    if op == "insert_session_err" {
+        var err = wc_arg(args, 0)
+        if !is_workspace_move_invalid_error(err.share()) {
+            return promise_reject(err)
+        }
+        var req = wc_gp(st, "req")
+        var details = JsVal.of_object()
+        details.set_str("workspaceId", wc_gp(req.share(), "workspaceId"))
+        details.set_str("sessionId", wc_gp(req.share(), "sessionId"))
+        var bsid = wc_gp(req, "beforeSessionId")
+        if bsid.tag() != 0 {
+            details.set_str("beforeSessionId", bsid)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        return promise_reject(remote_error_create("workspace/move-invalid", wc_err_msg(err), details, opts))
+    }
+    if op == "archive_ok" {
+        var reg = wc_gp(st, "ctx")
+        var out = JsVal.of_object()
+        out.set_str("archivedSessionIds", wc_clone_arr(wc_gp(reg, "archivedSessionIds")))
+        return promise_resolve(out)
+    }
+    if op == "archive_err" {
+        var err = wc_arg(args, 0)
+        var nm = wc_err_name(err.share())
+        var sid = wc_gp(st, "sessionId")
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        if nm == "WorkspaceUnknownSessionError" {
+            var details = JsVal.of_object()
+            details.set_str("sessionId", sid)
+            return promise_reject(remote_error_create("session/not-found", wc_err_msg(err), details, opts))
+        }
+        if nm == "WorkspaceActiveSessionError" {
+            var details2 = JsVal.of_object()
+            details2.set_str("sessionId", sid)
+            details2.set_str("activity", wc_gp(err.share(), "activity"))
+            return promise_reject(remote_error_create("workspace/session-active", wc_err_msg(err), details2, opts))
+        }
+        return promise_reject(err)
+    }
+    if op == "pin_ok" {
+        var reg = wc_gp(st, "ctx")
+        var out = JsVal.of_object()
+        out.set_str("pinnedSessionIds", wc_clone_arr(wc_gp(reg, "pinnedSessionIds")))
+        return promise_resolve(out)
+    }
+    if op == "pin_err" {
+        var err = wc_arg(args, 0)
+        var nm = wc_err_name(err.share())
+        var sid = wc_gp(st, "sessionId")
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        if nm == "WorkspaceUnknownSessionError" {
+            var details = JsVal.of_object()
+            details.set_str("sessionId", sid)
+            return promise_reject(remote_error_create("session/not-found", wc_err_msg(err), details, opts))
+        }
+        if nm == "WorkspaceArchivedSessionPinError" {
+            return promise_reject(remote_error_create("gateway/bad-request", wc_err_msg(err), JsVal.of_object(), opts))
+        }
+        return promise_reject(err)
+    }
+    if op == "create" {
+        var ost = JsVal.of_object()
+        ost.set_str("ctx", wc_gp(st.share(), "ctx"))
+        ost.set_str("req", wc_arg(args, 0))
+        return wc_enqueue(st, wc_mk_cb("create_op", ost))
+    }
+    if op == "rename" {
+        var req = wc_arg(args, 0)
+        var title = wc_trim(wc_gp(req.share(), "title").as_str())
+        if title.len() == 0 {
+            return promise_reject(remote_error_create("gateway/bad-request", "Workspace rename requires a non-blank title", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        var ost = JsVal.of_object()
+        ost.set_str("ctx", wc_gp(st.share(), "ctx"))
+        ost.set_str("wid", wc_gp(req, "workspaceId"))
+        ost.set_str("title", JsVal.of_str(title))
+        return wc_enqueue(st, wc_mk_cb("rename_op", ost))
+    }
+    if op == "delete" {
+        var req = wc_arg(args, 0)
+        var ost = JsVal.of_object()
+        ost.set_str("ctx", wc_gp(st.share(), "ctx"))
+        ost.set_str("wid", wc_gp(req, "workspaceId"))
+        return wc_enqueue(st, wc_mk_cb("delete_op", ost))
+    }
+    if op == "insertBefore" {
+        var req = wc_arg(args, 0)
+        var reg = wc_gp(wc_gp(st, "ctx"), "workspaceRegistry")
+        var wid_s = wc_gp(req.share(), "workspaceId").as_str()
+        var before_v = wc_gp(req, "beforeWorkspaceId")
+        var before_arg = JsVal.of_undefined()
+        if before_v.tag() != 0 {
+            before_arg = JsVal.of_str(workspace_id(before_v.as_str()))
+        }
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = wc_call_2(wc_gp(reg.share(), "insertBefore"), reg, JsVal.of_str(workspace_id(wid_s)), before_arg)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            if wc_err_name(err.share()) != "WorkspaceOrderInvalidError" {
+                return promise_reject(err)
+            }
+            return promise_reject(wc_not_found(wc_gp(err, "workspaceId").as_str()))
+        }
+        return promise_then(p, wc_mk_cb("insert_before_ok", JsVal.of_undefined()), wc_mk_cb("insert_before_err", JsVal.of_undefined()))
+    }
+    if op == "insertSessionBefore" {
+        var req = wc_arg(args, 0)
+        var wid_s = wc_gp(req.share(), "workspaceId").as_str()
+        var ws = wc_require_workspace(wc_gp(st, "ctx"), wid_s.clone())
+        if is_nullable(ws.share()) {
+            return promise_reject(wc_not_found(wid_s))
+        }
+        var sid = wc_gp(req.share(), "sessionId")
+        var bsid = wc_gp(req.share(), "beforeSessionId")
+        var ist = JsVal.of_object()
+        ist.set_str("ws", ws.share())
+        ist.set_str("req", req)
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = wc_call_2(wc_gp(ws.share(), "insertSessionBefore"), ws, sid, bsid)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            var ea = List<JsVal>.new()
+            ea.push(err)
+            return wc_dispatch("insert_session_err", ist, JsVal.of_undefined(), ea)
+        }
+        return promise_then(p, wc_mk_cb("insert_session_ok", ist.share()), wc_mk_cb("insert_session_err", ist))
+    }
+    if op == "archiveSession" {
+        var req = wc_arg(args, 0)
+        var reg = wc_gp(wc_gp(st, "ctx"), "workspaceRegistry")
+        var sid = wc_gp(req.share(), "sessionId")
+        var stop_v = wc_gp(req, "stopActivity")
+        var opts = JsVal.of_object()
+        if stop_v.tag() == TAG_BOOL && stop_v.as_bool() {
+            opts.set_str("stopActivity", JsVal.of_bool(true))
+        }
+        var ast = JsVal.of_object()
+        ast.set_str("ctx", reg.share())
+        ast.set_str("sessionId", sid.share())
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = wc_call_2(wc_gp(reg.share(), "archiveSession"), reg, sid, opts)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            var ea = List<JsVal>.new()
+            ea.push(err)
+            return wc_dispatch("archive_err", ast, JsVal.of_undefined(), ea)
+        }
+        return promise_then(p, wc_mk_cb("archive_ok", ast.share()), wc_mk_cb("archive_err", ast))
+    }
+    if op == "unarchiveSession" {
+        var req = wc_arg(args, 0)
+        var reg = wc_gp(wc_gp(st, "ctx"), "workspaceRegistry")
+        var sid = wc_gp(req, "sessionId")
+        var ast = JsVal.of_object()
+        ast.set_str("ctx", reg.share())
+        var p = wc_call_1(wc_gp(reg.share(), "unarchiveSession"), reg, sid)
+        return promise_then(p, wc_mk_cb("archive_ok", ast), JsVal.of_undefined())
+    }
+    if op == "pinSession" {
+        var req = wc_arg(args, 0)
+        var reg = wc_gp(wc_gp(st, "ctx"), "workspaceRegistry")
+        var sid = wc_gp(req, "sessionId")
+        var pst = JsVal.of_object()
+        pst.set_str("ctx", reg.share())
+        pst.set_str("sessionId", sid.share())
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = wc_call_1(wc_gp(reg.share(), "pinSession"), reg, sid)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            var ea = List<JsVal>.new()
+            ea.push(err)
+            return wc_dispatch("pin_err", pst, JsVal.of_undefined(), ea)
+        }
+        return promise_then(p, wc_mk_cb("pin_ok", pst.share()), wc_mk_cb("pin_err", pst))
+    }
+    if op == "unpinSession" {
+        var req = wc_arg(args, 0)
+        var reg = wc_gp(wc_gp(st, "ctx"), "workspaceRegistry")
+        var sid = wc_gp(req, "sessionId")
+        var pst = JsVal.of_object()
+        pst.set_str("ctx", reg.share())
+        var p = wc_call_1(wc_gp(reg.share(), "unpinSession"), reg, sid)
+        return promise_then(p, wc_mk_cb("pin_ok", pst), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type WcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Implements Workspace mutations against the authoritative registry (`WorkspaceCommands`).
+pub type WorkspaceCommands {
+    pub raw JsVal
+
+    static fn create(ctx Context) WorkspaceCommands {
+        var st = JsVal.of_object()
+        st.set_str("ctx", ctx.js_val)
+        st.set_str("tail", promise_resolve(JsVal.of_undefined()))
+        var obj = JsVal.of_object()
+        obj.set_str("create", wc_mk_cb("create", st.share()))
+        obj.set_str("rename", wc_mk_cb("rename", st.share()))
+        obj.set_str("delete", wc_mk_cb("delete", st.share()))
+        obj.set_str("insertBefore", wc_mk_cb("insertBefore", st.share()))
+        obj.set_str("insertSessionBefore", wc_mk_cb("insertSessionBefore", st.share()))
+        obj.set_str("archiveSession", wc_mk_cb("archiveSession", st.share()))
+        obj.set_str("unarchiveSession", wc_mk_cb("unarchiveSession", st.share()))
+        obj.set_str("pinSession", wc_mk_cb("pinSession", st.share()))
+        obj.set_str("unpinSession", wc_mk_cb("unpinSession", st))
+        return WorkspaceCommands { raw: obj }
+    }
+}
