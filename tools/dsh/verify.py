@@ -10194,6 +10194,71 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_3_runner_failure_and_abort", (1, 2)),
         ),
     ),
+    "187": PlanSpec(
+        plan_id="187",
+        lock_key="187",
+        map_rel="upstream/maps/packages/terminal/terminal-bash/src/config.toml",
+        target_module="config",
+        target_rel="packages/terminal/terminal-bash/src/config.at",
+        test_rel="packages/terminal/terminal-bash/tests/dsh_terminal_bash_core.spec.at",
+        upstream_filter="@deepseek-ai/dsh-terminal-bash...",
+        upstream_spec_rel=(
+            ""
+            if sys.platform == "win32"
+            else "packages/terminal/terminal-bash/tests/config.spec.ts"
+        ),
+        extra_upstream_specs=(
+            ()
+            if sys.platform == "win32"
+            else ("packages/terminal/terminal-bash/tests/sanitize.spec.ts",)
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-terminal-bash",
+        tsconfig_expected_path="./packages/terminal/terminal-bash/src",
+        expected_vitest_count=0 if sys.platform == "win32" else 16,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=0 if sys.platform == "win32" else 16,
+        vitest_extra_args=("--testTimeout=30000", "--no-file-parallelism", "--maxWorkers=1"),
+        expected_auto_cases=3,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_brand", "packages/util/brand"),
+            ("dsh_error", "packages/util/error"),
+            ("dsh_http_proxy", "packages/util/http-proxy"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("util_values", "packages/util/values"),
+            ("util_crypto", "packages/util/crypto"),
+            ("home_paths", "packages/util/home-paths"),
+            ("dsh_typert_protocol", "packages/typert/protocol"),
+            ("dsh_output_retention", "packages/util/output-retention"),
+            ("dsh_llm", "packages/llm/llm"),
+            ("dsh_subprocess", "packages/subprocess/subprocess"),
+            ("dsh_shell", "packages/shell/shell"),
+            ("dsh_pwsh_local", "packages/shell/pwsh-local"),
+            ("dsh_terminal_bash", "packages/terminal/terminal-bash"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-terminal-bash-core.ts",
+        type_probe_rel="tools/dsh/probes/dsh-terminal-bash-core-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-terminal-bash...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_cordis_dts=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_config_resolve_and_validate", (1, 2)),
+            ("case_2_sanitizer_osc_and_csi", (1, 2)),
+            ("case_3_sanitizer_overflow_and_split", (1, 2)),
+        ),
+    ),
     "201": PlanSpec(
         plan_id="201",
         lock_key="201",

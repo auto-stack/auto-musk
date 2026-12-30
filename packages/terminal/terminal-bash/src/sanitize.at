@@ -1,0 +1,349 @@
+// Pure Auto `@deepseek-ai/dsh-terminal-bash` sanitizer mirrored from
+// `packages/terminal/terminal-bash/src/sanitize.ts`
+// (blob 1f28315fb11c67a03053b40ef0533f6839b3bc88) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+
+pub const PROMPT_MARKER_PREFIX Str = "133;D;"
+pub const CONTROLLED_PROMPT Str = "dsh> "
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn ts_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ts_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ts_index_of_cp(s Str, target_cp int, start int) int {
+    var i = start
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ts_index_of_st(s Str, start int) int {
+    var i = start
+    while i + 1 < s.len() {
+        if s.char_at(i).to_codepoint() == 27 && s.char_at(i + 1).to_codepoint() == 92 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ts_starts_with(s Str, pfx Str) bool {
+    if pfx.len() > s.len() {
+        return false
+    }
+    return s.slice(0, pfx.len()).to(Str) == pfx
+}
+
+fn ts_ends_with_cr(s Str) bool {
+    if s.len() == 0 {
+        return false
+    }
+    return s.char_at(s.len() - 1).to_codepoint() == 13
+}
+
+/// Compute exact UTF-8 byte length of a string (`Buffer.byteLength`).
+pub fn utf8_byte_length(s Str) int {
+    var bytes = 0
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp <= 0x7f {
+            bytes = bytes + 1
+        } else if cp <= 0x7ff {
+            bytes = bytes + 2
+        } else if cp >= 0xd800 && cp <= 0xdbff && i + 1 < n {
+            var lo = s.char_at(i + 1).to_codepoint()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                bytes = bytes + 4
+                i = i + 1
+            } else {
+                bytes = bytes + 3
+            }
+        } else if cp <= 0xffff {
+            bytes = bytes + 3
+        } else {
+            bytes = bytes + 4
+        }
+        i = i + 1
+    }
+    return bytes
+}
+
+/// Normalize CRLF and standalone carriage returns and strip BEL (`normalizeTerminalText`).
+pub fn normalize_terminal_text(text Str) Str {
+    var out = ""
+    var i = 0
+    var n = text.len()
+    while i < n {
+        var cp = text.char_at(i).to_codepoint()
+        if cp == 13 {
+            if i + 1 < n && text.char_at(i + 1).to_codepoint() == 10 {
+                i = i + 1
+            }
+            out = out + "\n"
+        } else if cp == 7 {
+            // strip BEL
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ts_discard_prefix(st JsVal, chunk Str) Str {
+    var mode = ts_gp(st.share(), "discardMode").as_str()
+    if mode == "" {
+        return chunk
+    }
+    if mode == "csi" {
+        var i = 0
+        while i < chunk.len() {
+            var cp = chunk.char_at(i).to_codepoint()
+            if cp >= 64 && cp <= 126 {
+                st.set_str("discardMode", JsVal.of_str(""))
+                return chunk.slice(i + 1, chunk.len()).to(Str)
+            }
+            i = i + 1
+        }
+        return ""
+    }
+    var idx = 0
+    if ts_gp(st.share(), "discardOscEscape").as_bool() {
+        st.set_str("discardOscEscape", JsVal.of_bool(false))
+        if ts_starts_with(chunk.clone(), "\\") {
+            st.set_str("discardMode", JsVal.of_str(""))
+            return chunk.slice(1, chunk.len()).to(Str)
+        }
+    }
+    while idx < chunk.len() {
+        var cp2 = chunk.char_at(idx).to_codepoint()
+        if cp2 == 7 {
+            st.set_str("discardMode", JsVal.of_str(""))
+            return chunk.slice(idx + 1, chunk.len()).to(Str)
+        }
+        if cp2 == 27 {
+            if idx + 1 < chunk.len() && chunk.char_at(idx + 1).to_codepoint() == 92 {
+                st.set_str("discardMode", JsVal.of_str(""))
+                return chunk.slice(idx + 2, chunk.len()).to(Str)
+            }
+            if idx + 1 == chunk.len() {
+                st.set_str("discardOscEscape", JsVal.of_bool(true))
+            }
+        }
+        idx = idx + 1
+    }
+    return ""
+}
+
+fn ts_normalize_with_carry(st JsVal, text Str) Str {
+    var complete = text
+    if ts_gp(st.share(), "trailingCR").as_bool() {
+        complete = "\r" + complete
+    }
+    st.set_str("trailingCR", JsVal.of_bool(false))
+    if ts_ends_with_cr(complete.clone()) {
+        complete = complete.slice(0, complete.len() - 1).to(Str)
+        st.set_str("trailingCR", JsVal.of_bool(true))
+    }
+    return normalize_terminal_text(complete)
+}
+
+fn ts_enforce_pending_bound(st JsVal) void {
+    var pending = ts_gp(st.share(), "pending").as_str()
+    var max_b = ts_gp(st.share(), "maxPendingBytes").as_int()
+    if utf8_byte_length(pending.clone()) <= max_b {
+        return
+    }
+    var mode = "csi"
+    if pending.len() >= 2 && pending.char_at(1).to_codepoint() == 93 {
+        mode = "osc"
+    }
+    st.set_str("discardMode", JsVal.of_str(mode))
+    st.set_str("pending", JsVal.of_str(""))
+}
+
+fn ts_push(st JsVal, chunk Str) JsVal {
+    var kept = ts_discard_prefix(st.share(), chunk)
+    var pending = ts_gp(st.share(), "pending").as_str() + kept
+    var text = ""
+    var prompt = false
+    var tracking = ts_gp(st.share(), "trackingPromptTail").as_bool()
+    var include_tail = tracking
+    var prompt_tail = ""
+    var idx = 0
+    var plen = pending.len()
+
+    while idx < plen {
+        var esc = ts_index_of_cp(pending.clone(), 27, idx)
+        if esc < 0 {
+            var seg = pending.slice(idx, plen).to(Str)
+            text = text + seg.clone()
+            if tracking {
+                prompt_tail = prompt_tail + seg
+            }
+            idx = plen
+            break
+        }
+        var pre = pending.slice(idx, esc).to(Str)
+        text = text + pre.clone()
+        if tracking {
+            prompt_tail = prompt_tail + pre
+        }
+        if esc + 1 >= plen {
+            idx = esc
+            break
+        }
+        var kind = pending.char_at(esc + 1).to_codepoint()
+        if kind == 93 {
+            var bel = ts_index_of_cp(pending.clone(), 7, esc + 2)
+            var st_i = ts_index_of_st(pending.clone(), esc + 2)
+            var end = -1
+            if bel >= 0 && st_i >= 0 {
+                if bel + 1 < st_i + 2 {
+                    end = bel + 1
+                } else {
+                    end = st_i + 2
+                }
+            } else if bel >= 0 {
+                end = bel + 1
+            } else if st_i >= 0 {
+                end = st_i + 2
+            }
+            if end < 0 {
+                idx = esc
+                break
+            }
+            var term_bytes = 2
+            if pending.char_at(end - 1).to_codepoint() == 7 {
+                term_bytes = 1
+            }
+            var content = pending.slice(esc + 2, end - term_bytes).to(Str)
+            if ts_starts_with(content, PROMPT_MARKER_PREFIX) {
+                prompt = true
+                tracking = true
+                include_tail = true
+                prompt_tail = ""
+            }
+            idx = end
+        } else if kind == 91 {
+            var end2 = esc + 2
+            while end2 < plen {
+                var c2 = pending.char_at(end2).to_codepoint()
+                if c2 >= 64 && c2 <= 126 {
+                    break
+                }
+                end2 = end2 + 1
+            }
+            if end2 >= plen {
+                idx = esc
+                break
+            }
+            idx = end2 + 1
+        } else {
+            idx = esc + 2
+        }
+    }
+
+    st.set_str("trackingPromptTail", JsVal.of_bool(tracking))
+    st.set_str("pending", JsVal.of_str(pending.slice(idx, plen).to(Str)))
+    ts_enforce_pending_bound(st.share())
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(ts_normalize_with_carry(st, text)))
+    out.set_str("prompt", JsVal.of_bool(prompt))
+    if include_tail {
+        out.set_str("promptTail", JsVal.of_str(prompt_tail))
+    }
+    return out
+}
+
+fn ts_flush(st JsVal) Str {
+    var pending = ts_gp(st.share(), "pending").as_str()
+    var text = pending.clone()
+    if pending.len() > 0 && pending.char_at(0).to_codepoint() == 27 {
+        text = ""
+    }
+    st.set_str("pending", JsVal.of_str(""))
+    st.set_str("discardMode", JsVal.of_str(""))
+    st.set_str("discardOscEscape", JsVal.of_bool(false))
+    st.set_str("trackingPromptTail", JsVal.of_bool(false))
+    var norm = ts_normalize_with_carry(st.share(), text)
+    var had_tcr = ts_gp(st.share(), "trailingCR").as_bool()
+    if !had_tcr {
+        return norm
+    }
+    st.set_str("trailingCR", JsVal.of_bool(false))
+    return norm + "\n"
+}
+
+fn ts_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "push" {
+        return ts_push(st, ts_arg(args, 0).as_str())
+    }
+    if op == "flush" {
+        return JsVal.of_str(ts_flush(st))
+    }
+    return JsVal.of_undefined()
+}
+
+type TsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ts_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ts_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TsCb { op: op, st: st })
+}
+
+/// Construct a streaming `TerminalSanitizer` (`new TerminalSanitizer(maxPendingBytes)`).
+pub fn create_terminal_sanitizer(max_pending_bytes int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("maxPendingBytes", JsVal.of_int(max_pending_bytes))
+    st.set_str("pending", JsVal.of_str(""))
+    st.set_str("discardMode", JsVal.of_str(""))
+    st.set_str("discardOscEscape", JsVal.of_bool(false))
+    st.set_str("trailingCR", JsVal.of_bool(false))
+    st.set_str("trackingPromptTail", JsVal.of_bool(false))
+    var obj = JsVal.of_object()
+    obj.set_str("push", ts_mk_cb("push", st.share()))
+    obj.set_str("flush", ts_mk_cb("flush", st))
+    return obj
+}
