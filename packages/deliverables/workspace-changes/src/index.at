@@ -1,0 +1,598 @@
+// Pure Auto `@deepseek-ai/dsh-workspace-changes` plugin entrypoint mirrored from
+// `packages/deliverables/workspace-changes/src/index.ts`
+// (blob 1448153ef9152655ac4fcb96622509c9460c5c4c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_all
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_timeout.index.create_abort_controller
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use git.create_git_runner
+use paths.get_wc_fs_host
+use recorder.create_turn_recorder
+
+pub const NAME Str = "workspace-changes"
+
+const DEFAULT_TIMEOUT_MS int = 30000
+const DEFAULT_OUTPUT_MAX_BYTES int = 8388608
+const DEFAULT_MAX_FILES int = 500
+const DEFAULT_MAX_FILE_BYTES int = 2097152
+const DEFAULT_DIFF_TIMEOUT_MS int = 100
+const MAX_SAFE_INT f64 = 9007199254740991.0d
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Validated plugin configuration marker (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Required Cordis services (`inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("subprocess"))
+    out.arr_push(JsVal.of_str("fs"))
+    return out
+}
+
+/// Schemastery configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var dict = JsVal.of_object()
+    dict.set_str("timeoutMs", schema_number().default_val(JsVal.of_int(DEFAULT_TIMEOUT_MS)).raw)
+    dict.set_str("outputMaxBytes", schema_number().default_val(JsVal.of_int(DEFAULT_OUTPUT_MAX_BYTES)).raw)
+    dict.set_str("maxFiles", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_FILES)).raw)
+    dict.set_str("maxFileBytes", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_FILE_BYTES)).raw)
+    dict.set_str("diffTimeoutMs", schema_number().default_val(JsVal.of_int(DEFAULT_DIFF_TIMEOUT_MS)).raw)
+    return schema_object(dict).raw
+}
+
+fn wc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wc_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn wc_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wc_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wc_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wc_is_positive_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 1
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < 1.0d || f > MAX_SAFE_INT {
+            return false
+        }
+        return f == (f.to(i64)).to(f64)
+    }
+    return false
+}
+
+fn wc_tmpdir() Str {
+    var h = get_wc_fs_host()
+    var td = wc_gp(h.share(), "tmpdir")
+    if td.tag() == TAG_FUNC {
+        return wc_call_0(td, h).as_str()
+    }
+    if td.tag() == TAG_STR {
+        return td.as_str()
+    }
+    return "/tmp"
+}
+
+fn wc_homedir() Str {
+    var h = get_wc_fs_host()
+    var hd = wc_gp(h.share(), "homedir")
+    if hd.tag() == TAG_FUNC {
+        return wc_call_0(hd, h).as_str()
+    }
+    if hd.tag() == TAG_STR {
+        return hd.as_str()
+    }
+    return ""
+}
+
+fn wc_platform() Str {
+    var h = get_wc_fs_host()
+    var pf = wc_gp(h, "platform")
+    if pf.tag() == TAG_STR {
+        return pf.as_str()
+    }
+    return ""
+}
+
+/// Top-level turn eligibility check (`eligible(session)`): returns `cwd` or `undefined`.
+pub fn eligible(session JsVal) JsVal {
+    var header = wc_gp(session, "header")
+    var origin = wc_gp(header.share(), "origin")
+    if origin.tag() == TAG_STR && origin.as_str() == "subagent" {
+        return JsVal.of_undefined()
+    }
+    var depth = wc_gp(header.share(), "delegationDepth")
+    if depth.tag() == TAG_INT && depth.as_int() > 0 {
+        return JsVal.of_undefined()
+    }
+    if depth.tag() == TAG_FLOAT && depth.as_f64() > 0.0d {
+        return JsVal.of_undefined()
+    }
+    return wc_gp(header, "cwd")
+}
+
+// Reference-identity map helpers (entries: `{ k, v }`).
+fn wc_ref_get(entries JsVal, key JsVal) JsVal {
+    var i = 0
+    while i < entries.arr_len() {
+        var e = entries.arr_get(i)
+        if wc_gp(e.share(), "k").same_ref(key.share()) {
+            return wc_gp(e, "v")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn wc_ref_set(entries JsVal, key JsVal, val JsVal) void {
+    var i = 0
+    while i < entries.arr_len() {
+        var e = entries.arr_get(i)
+        if wc_gp(e.share(), "k").same_ref(key.share()) {
+            e.set_str("v", val)
+            return
+        }
+        i = i + 1
+    }
+    var item = JsVal.of_object()
+    item.set_str("k", key)
+    item.set_str("v", val)
+    entries.arr_push(item)
+}
+
+fn wc_ref_remove_in_place(entries JsVal, key JsVal) JsVal {
+    var found = -1
+    var removed = JsVal.of_undefined()
+    var i = 0
+    while i < entries.arr_len() {
+        var e = entries.arr_get(i)
+        if wc_gp(e.share(), "k").same_ref(key.share()) {
+            found = i
+            removed = wc_gp(e, "v")
+        }
+        i = i + 1
+    }
+    if found >= 0 {
+        var last = entries.arr_len() - 1
+        if found < last {
+            entries.arr_set(found, entries.arr_get(last))
+        }
+        var dummy = JsVal.of_object()
+        dummy.set_str("k", JsVal.of_null())
+        dummy.set_str("v", JsVal.of_undefined())
+        entries.arr_set(last, dummy)
+    }
+    return removed
+}
+
+fn wc_id_find(entries JsVal, id Str) int {
+    var i = 0
+    while i < entries.arr_len() {
+        if wc_gp(entries.arr_get(i), "k").as_str() == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn wc_id_get(entries JsVal, id Str) JsVal {
+    var idx = wc_id_find(entries.share(), id)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return wc_gp(entries.arr_get(idx), "v")
+}
+
+fn wc_id_set(entries JsVal, id Str, val JsVal) void {
+    var idx = wc_id_find(entries.share(), id.clone())
+    if idx >= 0 {
+        entries.arr_get(idx).set_str("v", val)
+        return
+    }
+    var item = JsVal.of_object()
+    item.set_str("k", JsVal.of_str(id))
+    item.set_str("v", val)
+    entries.arr_push(item)
+}
+
+fn wc_id_delete(entries JsVal, id Str) void {
+    var idx = wc_id_find(entries.share(), id)
+    if idx >= 0 {
+        entries.arr_get(idx).set_str("k", JsVal.of_str(""))
+        entries.arr_get(idx).set_str("v", JsVal.of_undefined())
+    }
+}
+
+fn wc_log_info(ctx JsVal, msg Str) void {
+    var logger = wc_gp(ctx, "logger")
+    var info = wc_gp(logger.share(), "info")
+    if info.tag() == TAG_FUNC {
+        var _r = wc_call_1(info, logger, JsVal.of_str(msg))
+    }
+}
+
+fn wc_log_warn(ctx JsVal, msg Str) void {
+    var logger = wc_gp(ctx, "logger")
+    var warn = wc_gp(logger.share(), "warn")
+    if warn.tag() == TAG_FUNC {
+        var _r = wc_call_1(warn, logger, JsVal.of_str(msg))
+    }
+}
+
+fn wc_forget(st JsVal, session JsVal) JsVal {
+    var recorder = wc_ref_remove_in_place(wc_gp(st.share(), "recorders"), session.share())
+    var sid = wc_gp(session, "id")
+    if sid.tag() == TAG_STR {
+        wc_id_delete(wc_gp(st, "byId"), sid.as_str())
+    }
+    if recorder.tag() == TAG_UNDEF {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return wc_call_0(wc_gp(recorder.share(), "dispose"), recorder)
+}
+
+fn wc_resolve_git(ctx JsVal, sig JsVal) JsVal {
+    var sub = wc_gp(ctx, "subprocess")
+    var res_fn = wc_gp(sub.share(), "resolveExecutable")
+    var st = JsVal.of_object()
+    st.set_str("sub", sub.share())
+    st.set_str("signal", sig.share())
+    try {
+        var p = promise_resolve(wc_call_3(res_fn, sub, JsVal.of_str("git"), JsVal.of_undefined(), sig))
+        return promise_then(p, wc_mk_cb("git_exe_ok", st), wc_mk_cb("ret_null", JsVal.of_undefined()))
+    } catch _m {
+        return promise_resolve(JsVal.of_null())
+    }
+}
+
+fn wc_git_runner(st JsVal) JsVal {
+    var cached = wc_gp(st.share(), "runner")
+    if cached.tag() != TAG_UNDEF {
+        return cached
+    }
+    var ctx = wc_gp(st.share(), "ctx")
+    var sig = wc_gp(wc_gp(st.share(), "lifetime"), "signal")
+    var p = promise_then(wc_resolve_git(ctx, sig), wc_mk_cb("git_resolved", st.share()), JsVal.of_undefined())
+    st.set_str("runner", p.share())
+    return p
+}
+
+fn wc_recorder_for(st JsVal, session JsVal, cwd Str) JsVal {
+    var recs = wc_gp(st.share(), "recorders")
+    var existing = wc_ref_get(recs.share(), session.share())
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    var cfg = wc_gp(st.share(), "config")
+    var env = JsVal.of_object()
+    env.set_str("git", wc_git_runner(st.share()))
+    env.set_str("tempRoot", JsVal.of_str(wc_tmpdir()))
+    env.set_str("maxFiles", wc_gp(cfg.share(), "maxFiles"))
+    env.set_str("maxFileBytes", wc_gp(cfg.share(), "maxFileBytes"))
+    env.set_str("diffTimeoutMs", wc_gp(cfg, "diffTimeoutMs"))
+    env.set_str("warn", wc_mk_cb("env_warn", wc_gp(st.share(), "ctx")))
+    var recorder = create_turn_recorder(session.share(), cwd, env)
+    wc_ref_set(recs, session.share(), recorder.share())
+    var sid = wc_gp(session, "id")
+    if sid.tag() == TAG_STR {
+        wc_id_set(wc_gp(st, "byId"), sid.as_str(), recorder.share())
+    }
+    return recorder
+}
+
+fn wc_capture_intent(st JsVal, target JsVal, actor JsVal) JsVal {
+    if is_nullable(actor.share()) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var recorder = wc_ref_get(wc_gp(st.share(), "mutations"), actor)
+    if recorder.tag() == TAG_UNDEF {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var fs = wc_gp(wc_gp(st, "ctx"), "fs")
+    var proc_path = wc_call_1(wc_gp(fs.share(), "processPath"), fs, target)
+    var _c = wc_call_1(wc_gp(recorder.share(), "capture"), recorder.share(), proc_path)
+    return wc_call_0(wc_gp(recorder.share(), "settled"), recorder)
+}
+
+fn wc_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "ret_null" {
+        return JsVal.of_null()
+    }
+    if op == "env_warn" {
+        wc_log_warn(st, wc_arg(args, 0).as_str())
+        return JsVal.of_undefined()
+    }
+    if op == "git_exe_ok" {
+        var exe = wc_arg(args, 0).as_str()
+        if wc_platform() != "darwin" || exe != "/usr/bin/git" {
+            return JsVal.of_str(exe)
+        }
+        var sub = wc_gp(st.share(), "sub")
+        var argv = JsVal.of_array()
+        argv.arr_push(JsVal.of_str("/usr/bin/xcode-select"))
+        argv.arr_push(JsVal.of_str("-p"))
+        var out_c = JsVal.of_object()
+        out_c.set_str("maxBytes", JsVal.of_int(4096))
+        var err_c = JsVal.of_object()
+        err_c.set_str("maxBytes", JsVal.of_int(4096))
+        var stdio = JsVal.of_object()
+        stdio.set_str("stdin", JsVal.of_str("ignore"))
+        stdio.set_str("stdout", out_c)
+        stdio.set_str("stderr", err_c)
+        var sp = JsVal.of_object()
+        sp.set_str("argv", argv)
+        sp.set_str("cwd", JsVal.of_str(wc_homedir()))
+        sp.set_str("stdio", stdio)
+        sp.set_str("graceMs", JsVal.of_int(1000))
+        sp.set_str("signal", wc_gp(st, "signal"))
+        var probe = wc_call_1(wc_gp(sub.share(), "spawn"), sub, sp)
+        var pst = JsVal.of_object()
+        pst.set_str("exe", JsVal.of_str(exe))
+        return promise_then(wc_gp(probe, "done"), wc_mk_cb("xcode_done", pst), wc_mk_cb("ret_null", JsVal.of_undefined()))
+    }
+    if op == "xcode_done" {
+        var outcome = wc_arg(args, 0)
+        var code = wc_gp(outcome, "exitCode")
+        if code.tag() == TAG_INT && code.as_int() == 0 {
+            return wc_gp(st, "exe")
+        }
+        return JsVal.of_null()
+    }
+    if op == "git_resolved" {
+        var exe = wc_arg(args, 0)
+        var ctx = wc_gp(st.share(), "ctx")
+        if is_nullable(exe.share()) {
+            wc_log_info(ctx, "workspace-changes: git is unavailable; only file-tool edits are summarized")
+            return JsVal.of_null()
+        }
+        var cfg = wc_gp(st, "config")
+        var limits = JsVal.of_object()
+        limits.set_str("timeoutMs", wc_gp(cfg.share(), "timeoutMs"))
+        limits.set_str("outputMaxBytes", wc_gp(cfg, "outputMaxBytes"))
+        return create_git_runner(wc_gp(ctx, "subprocess"), exe.as_str(), limits)
+    }
+    if op == "svc_summary" {
+        var sid = wc_arg(args, 0).as_str()
+        var seq = wc_arg(args, 1)
+        var rec = wc_id_get(wc_gp(st, "byId"), sid)
+        if rec.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        return wc_call_1(wc_gp(rec.share(), "summary"), rec, seq)
+    }
+    if op == "svc_diff" {
+        var sid = wc_arg(args, 0).as_str()
+        var seq = wc_arg(args, 1)
+        var idx = wc_arg(args, 2)
+        var sig = wc_arg(args, 3)
+        var rec = wc_id_get(wc_gp(st, "byId"), sid)
+        if rec.tag() == TAG_UNDEF {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return wc_call_3(wc_gp(rec.share(), "diff"), rec, seq, idx, sig)
+    }
+    if op == "effect_setup" {
+        return wc_mk_cb("effect_dispose", st)
+    }
+    if op == "effect_dispose" {
+        var life = wc_gp(st.share(), "lifetime")
+        var _ab = wc_call_0(wc_gp(life.share(), "abort"), life)
+        var recs = wc_gp(st.share(), "recorders")
+        var keys = JsVal.of_array()
+        var i = 0
+        while i < recs.arr_len() {
+            var k = wc_gp(recs.arr_get(i), "k")
+            if !is_nullable(k.share()) {
+                keys.arr_push(k)
+            }
+            i = i + 1
+        }
+        var ps = JsVal.of_array()
+        var j = 0
+        while j < keys.arr_len() {
+            ps.arr_push(wc_forget(st.share(), keys.arr_get(j)))
+            j = j + 1
+        }
+        return promise_all(ps)
+    }
+    if op == "on_session_event" {
+        var session = wc_arg(args, 0)
+        var ev = wc_arg(args, 1)
+        var ev_type = wc_gp(ev.share(), "type").as_str()
+        if ev_type == "turn/start" {
+            var cwd = eligible(session.share())
+            if cwd.tag() == TAG_STR {
+                var r = wc_recorder_for(st, session, cwd.as_str())
+                var _s = wc_call_1(wc_gp(r.share(), "start"), r, wc_gp(wc_gp(ev, "data"), "turn"))
+            }
+            return JsVal.of_undefined()
+        }
+        var r2 = wc_ref_get(wc_gp(st, "recorders"), session)
+        if r2.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        if ev_type == "tool/result" {
+            var _o = wc_call_1(wc_gp(r2.share(), "observe"), r2, ev)
+        } else if ev_type == "turn/end" {
+            var _e = wc_call_1(wc_gp(r2.share(), "end"), r2, wc_gp(wc_gp(ev, "data"), "turn"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_disposed" {
+        var _f = wc_forget(st, wc_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_turn_stopping" {
+        var payload = wc_arg(args, 0)
+        var session = wc_gp(wc_gp(payload.share(), "agent"), "session")
+        var r = wc_ref_get(wc_gp(st, "recorders"), session)
+        if r.tag() == TAG_UNDEF {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return wc_call_1(wc_gp(r.share(), "stopping"), r, wc_gp(payload, "turn"))
+    }
+    if op == "on_intent" {
+        var target = wc_arg(args, 0)
+        var actor = wc_arg(args, 1)
+        var next_fn = wc_arg(args, 2)
+        var ist = JsVal.of_object()
+        ist.set_str("st", st)
+        ist.set_str("target", target)
+        ist.set_str("actor", actor)
+        return promise_then(
+            promise_resolve(wc_call_0(next_fn, JsVal.of_undefined())),
+            wc_mk_cb("intent_after_next", ist),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "intent_after_next" {
+        var intent = wc_arg(args, 0)
+        var rst = JsVal.of_object()
+        rst.set_str("intent", intent)
+        return promise_then(
+            wc_capture_intent(wc_gp(st.share(), "st"), wc_gp(st.share(), "target"), wc_gp(st, "actor")),
+            wc_mk_cb("ret_intent", rst),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "ret_intent" {
+        return wc_gp(st, "intent")
+    }
+    if op == "on_pre_execute" {
+        var exec = wc_arg(args, 0)
+        var next_fn = wc_arg(args, 1)
+        var session = wc_gp(wc_gp(exec.share(), "agent"), "session")
+        if is_nullable(session.share()) {
+            return wc_call_0(next_fn, JsVal.of_undefined())
+        }
+        var r = wc_ref_get(wc_gp(st.share(), "recorders"), session)
+        if r.tag() == TAG_UNDEF {
+            return wc_call_0(next_fn, JsVal.of_undefined())
+        }
+        wc_ref_set(wc_gp(st, "mutations"), exec, r.share())
+        var nst = JsVal.of_object()
+        nst.set_str("next", next_fn)
+        return promise_then(wc_call_0(wc_gp(r.share(), "settled"), r), wc_mk_cb("call_next", nst), JsVal.of_undefined())
+    }
+    if op == "call_next" {
+        return wc_call_0(wc_gp(st, "next"), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type WcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WcCb { op: op, st: st })
+}
+
+fn wc_validate_positive_int(cfg JsVal, field Str) void {
+    if !wc_is_positive_safe_int(wc_gp(cfg, field.clone())) {
+        throw_plain_error("Error", "workspace-changes requires a positive integer " + field)
+    }
+}
+
+/// Mount the `workspace-changes` Cordis plugin (`apply(ctx, config)`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    wc_validate_positive_int(config.share(), "timeoutMs")
+    wc_validate_positive_int(config.share(), "outputMaxBytes")
+    wc_validate_positive_int(config.share(), "maxFiles")
+    wc_validate_positive_int(config.share(), "maxFileBytes")
+    wc_validate_positive_int(config.share(), "diffTimeoutMs")
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("config", config)
+    st.set_str("lifetime", create_abort_controller())
+    st.set_str("recorders", JsVal.of_array())
+    st.set_str("mutations", JsVal.of_array())
+    st.set_str("byId", JsVal.of_array())
+    st.set_str("runner", JsVal.of_undefined())
+
+    var _eff = wc_call_1(wc_gp(ctx.share(), "effect"), ctx.share(), wc_mk_cb("effect_setup", st.share()))
+
+    var svc = JsVal.of_object()
+    svc.set_str("summary", wc_mk_cb("svc_summary", st.share()))
+    svc.set_str("diff", wc_mk_cb("svc_diff", st.share()))
+    var _prv = wc_call_2(wc_gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("workspaceChanges"), svc)
+
+    var on_fn = wc_gp(ctx.share(), "on")
+    var _o1 = wc_call_2(on_fn.share(), ctx.share(), JsVal.of_str("session/event"), wc_mk_cb("on_session_event", st.share()))
+    var _o2 = wc_call_2(on_fn.share(), ctx.share(), JsVal.of_str("session/disposed"), wc_mk_cb("on_session_disposed", st.share()))
+    var _o3 = wc_call_2(on_fn.share(), ctx.share(), JsVal.of_str("agent/turn-stopping"), wc_mk_cb("on_turn_stopping", st.share()))
+
+    var prepend_opts = JsVal.of_object()
+    prepend_opts.set_str("prepend", JsVal.of_bool(true))
+    var _o4 = wc_call_3(on_fn.share(), ctx.share(), JsVal.of_str("fs/write-intent"), wc_mk_cb("on_intent", st.share()), prepend_opts.share())
+    var _o5 = wc_call_3(on_fn.share(), ctx.share(), JsVal.of_str("fs/edit-intent"), wc_mk_cb("on_intent", st.share()), prepend_opts.share())
+    var _o6 = wc_call_3(on_fn.share(), ctx.share(), JsVal.of_str("fs/delete-intent"), wc_mk_cb("on_intent", st.share()), prepend_opts)
+    var _o7 = wc_call_2(on_fn, ctx, JsVal.of_str("tools/pre-execute"), wc_mk_cb("on_pre_execute", st))
+}
