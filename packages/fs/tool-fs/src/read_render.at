@@ -1,0 +1,435 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/read-render` mirrored from
+// `packages/fs/tool-fs/src/read-render.ts`
+// (blob 13a849f01159f882504870e68138883548605345) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use dsh_fs.types.fs_error_create
+use dsh_util_code_language.index.read_lang_hint_for_path
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default maximum characters returned for a single line (`READ_MAX_LINE_LENGTH`).
+pub const READ_MAX_LINE_LENGTH int = 2000
+
+/// Default maximum bytes returned for selected file lines (`READ_MAX_BYTES`).
+pub const READ_MAX_BYTES int = 51200
+
+fn rr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rr_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn rr_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn rr_is_int_ge(v JsVal, min_val int) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= min_val
+    }
+    if t == TAG_NEG_ZERO {
+        return 0 >= min_val
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f < min_val.to(f64) || f > 2147483647.0d {
+            return false
+        }
+        return f.to(int).to(f64) == f
+    }
+    return false
+}
+
+fn rr_to_int(v JsVal, fallback int) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(int)
+    }
+    return fallback
+}
+
+fn rr_utf16_slice(units List<int>, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < end {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                var cp = 65536 + (u - 0xD800) * 1024 + (lo - 0xDC00)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            out = out + char.from_codepoint(0xFFFD).to(Str)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn rr_utf8_byte_len(s Str) int {
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var bytes = 0
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u <= 0x7F {
+            bytes = bytes + 1
+            i = i + 1
+        } else if u <= 0x7FF {
+            bytes = bytes + 2
+            i = i + 1
+        } else if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                bytes = bytes + 4
+                i = i + 2
+            } else {
+                bytes = bytes + 3
+                i = i + 1
+            }
+        } else {
+            bytes = bytes + 3
+            i = i + 1
+        }
+    }
+    return bytes
+}
+
+fn rr_truncate_line(line Str, max_line_length int) Str {
+    var units = str_to_utf16(line.clone())
+    if units.len() > max_line_length {
+        return rr_utf16_slice(units, 0, max_line_length) + "... (line truncated to " + max_line_length.to(Str) + " chars)"
+    }
+    return line
+}
+
+fn rr_strip_cr(line Str) Str {
+    var units = str_to_utf16(line.clone())
+    var n = units.len()
+    if n > 0 && units.get(n - 1) == 13 {
+        return rr_utf16_slice(units, 0, n - 1)
+    }
+    return line
+}
+
+fn rr_append_buf(st JsVal, segment Str, cap int) void {
+    var cur = rr_str_or(rr_gp(st.share(), "buf"), "")
+    var cur_u = str_to_utf16(cur.clone())
+    if cur_u.len() >= cap {
+        return
+    }
+    var seg_u = str_to_utf16(segment)
+    var need = cap - cur_u.len()
+    var take = seg_u.len()
+    if take > need {
+        take = need
+    }
+    var next_s = cur + rr_utf16_slice(seg_u, 0, take)
+    st.set_str("buf", JsVal.of_str(next_s))
+}
+
+fn rr_consume_line(st JsVal, raw_line Str) void {
+    var total = rr_to_int(rr_gp(st.share(), "totalLines"), 0) + 1
+    st.set_str("totalLines", JsVal.of_int(total))
+    var trunc = rr_is_true(rr_gp(st.share(), "truncatedByBytes"))
+    var offset = rr_to_int(rr_gp(st.share(), "offset"), 1)
+    var limit = rr_to_int(rr_gp(st.share(), "limit"), 2000)
+    var lines = rr_gp(st.share(), "lines")
+    if trunc || total < offset || lines.arr_len() >= limit {
+        return
+    }
+    var max_len = rr_to_int(rr_gp(st.share(), "maxLineLength"), READ_MAX_LINE_LENGTH)
+    var max_bytes = rr_to_int(rr_gp(st.share(), "maxBytes"), READ_MAX_BYTES)
+    var text = rr_truncate_line(raw_line, max_len)
+    var line_bytes = rr_utf8_byte_len(text.clone())
+    if lines.arr_len() > 0 {
+        line_bytes = line_bytes + 1
+    }
+    var out_bytes = rr_to_int(rr_gp(st.share(), "outputBytes"), 0)
+    if out_bytes + line_bytes > max_bytes {
+        st.set_str("truncatedByBytes", JsVal.of_bool(true))
+        return
+    }
+    st.set_str("outputBytes", JsVal.of_int(out_bytes + line_bytes))
+    var entry = JsVal.of_object()
+    entry.set_str("number", JsVal.of_int(total))
+    entry.set_str("text", JsVal.of_str(text))
+    lines.arr_push(entry)
+}
+
+fn rr_flush_line(st JsVal) void {
+    var buf = rr_str_or(rr_gp(st.share(), "buf"), "")
+    st.set_str("buf", JsVal.of_str(""))
+    rr_consume_line(st, rr_strip_cr(buf))
+}
+
+fn rr_process_chunk(st JsVal, chunk Str) void {
+    var cap = rr_to_int(rr_gp(st.share(), "lineBufferCap"), READ_MAX_LINE_LENGTH + 1)
+    var units = str_to_utf16(chunk)
+    var n = units.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if units.get(i) == 10 {
+            rr_append_buf(st.share(), rr_utf16_slice(units, start, i), cap)
+            rr_flush_line(st.share())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n {
+        rr_append_buf(st, rr_utf16_slice(units, start, n), cap)
+    }
+}
+
+fn rr_finish(st JsVal) JsVal {
+    var buf = rr_str_or(rr_gp(st.share(), "buf"), "")
+    if buf.len() > 0 {
+        rr_flush_line(st.share())
+    }
+    var trunc = rr_is_true(rr_gp(st.share(), "truncatedByBytes"))
+    var offset = rr_to_int(rr_gp(st.share(), "offset"), 1)
+    var total = rr_to_int(rr_gp(st.share(), "totalLines"), 0)
+    var disp = rr_str_or(rr_gp(st.share(), "displayPath"), "")
+    if !trunc && offset > total && !(total == 0 && offset == 1) {
+        var msg = "offset " + offset.to(Str) + " is out of range for \"" + disp + "\" (" + total.to(Str) + " lines)"
+        return promise_reject(fs_error_create(msg, "FS_NOT_FOUND", JsVal.of_undefined()))
+    }
+    var out = JsVal.of_object()
+    out.set_str("lines", rr_gp(st, "lines"))
+    out.set_str("totalLines", JsVal.of_int(total))
+    out.set_str("truncatedByBytes", JsVal.of_bool(trunc))
+    return promise_resolve(out)
+}
+
+fn rr_pump_next(st JsVal) JsVal {
+    var iter = rr_gp(st.share(), "iter")
+    var next_fn = rr_gp(iter.share(), "next")
+    var res_p = promise_resolve(proxy_apply(next_fn, iter, List<JsVal>.new()))
+    return promise_then(res_p, rr_mk_cb("step", st), JsVal.of_undefined())
+}
+
+fn rr_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "step" {
+        var res = rr_arg(args, 0)
+        if rr_is_true(rr_gp(res.share(), "done")) {
+            return rr_finish(st)
+        }
+        var val = rr_gp(res, "value")
+        if val.tag() == TAG_STR {
+            rr_process_chunk(st.share(), val.as_str())
+        }
+        return rr_pump_next(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type RrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return rr_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RrCb { op: op, st: st })
+}
+
+/// Build one window from streamed or array text chunks (`buildWindow`).
+pub fn build_window(chunks JsVal, request JsVal, display_path Str) JsVal {
+    var max_len = rr_to_int(rr_gp(request.share(), "maxLineLength"), READ_MAX_LINE_LENGTH)
+    var st = JsVal.of_object()
+    st.set_str("lines", JsVal.of_array())
+    st.set_str("totalLines", JsVal.of_int(0))
+    st.set_str("outputBytes", JsVal.of_int(0))
+    st.set_str("truncatedByBytes", JsVal.of_bool(false))
+    st.set_str("buf", JsVal.of_str(""))
+    st.set_str("offset", JsVal.of_int(rr_to_int(rr_gp(request.share(), "offset"), 1)))
+    st.set_str("limit", JsVal.of_int(rr_to_int(rr_gp(request.share(), "limit"), 2000)))
+    st.set_str("maxLineLength", JsVal.of_int(max_len))
+    st.set_str("maxBytes", JsVal.of_int(rr_to_int(rr_gp(request, "maxBytes"), READ_MAX_BYTES)))
+    st.set_str("lineBufferCap", JsVal.of_int(max_len + 1))
+    st.set_str("displayPath", JsVal.of_str(display_path))
+
+    if chunks.tag() == TAG_ARRAY {
+        var i = 0
+        while i < chunks.arr_len() {
+            var ch = chunks.arr_get(i)
+            if ch.tag() == TAG_STR {
+                rr_process_chunk(st.share(), ch.as_str())
+            }
+            i = i + 1
+        }
+        return rr_finish(st)
+    }
+
+    var next_fn = rr_gp(chunks.share(), "next")
+    if next_fn.tag() == TAG_FUNC {
+        st.set_str("iter", chunks)
+        return rr_pump_next(st)
+    }
+    return rr_finish(st)
+}
+
+/// Format a read outcome as one OpenCode-style line-numbered text block (`formatReadOutput`).
+pub fn format_read_output(display_path Str, outcome JsVal) Str {
+    var lines = rr_gp(outcome.share(), "lines")
+    var offset = rr_to_int(rr_gp(outcome.share(), "offset"), 1)
+    var total_lines = rr_to_int(rr_gp(outcome.share(), "totalLines"), 0)
+    var trunc = rr_is_true(rr_gp(outcome, "truncatedByBytes"))
+    var end_line = offset - 1
+    if end_line < 0 {
+        end_line = 0
+    }
+    var n = lines.arr_len()
+    if n > 0 {
+        end_line = rr_to_int(rr_gp(lines.arr_get(n - 1), "number"), end_line)
+    }
+    var footer = ""
+    if trunc {
+        footer = "(Output capped. Showing lines " + offset.to(Str) + "-" + end_line.to(Str) + ". Use offset=" + (end_line + 1).to(Str) + " to continue.)"
+    } else if end_line < total_lines {
+        footer = "(Showing lines " + offset.to(Str) + "-" + end_line.to(Str) + " of " + total_lines.to(Str) + ". Use offset=" + (end_line + 1).to(Str) + " to continue.)"
+    } else {
+        footer = "(End of file - total " + total_lines.to(Str) + " lines)"
+    }
+    var body = footer.clone()
+    if n > 0 {
+        var acc = ""
+        var i = 0
+        while i < n {
+            var ln = lines.arr_get(i)
+            var num = rr_to_int(rr_gp(ln.share(), "number"), 0)
+            var txt = rr_str_or(rr_gp(ln, "text"), "")
+            if i > 0 {
+                acc = acc + "\n"
+            }
+            acc = acc + num.to(Str) + ": " + txt
+            i = i + 1
+        }
+        body = acc + "\n\n" + footer
+    }
+    return "<path>" + display_path + "</path>\n<type>file</type>\n<content>\n" + body + "\n</content>"
+}
+
+/// Derive the persisted `lang` hint from a read path's file extension (`langFromPath`).
+pub fn lang_from_path(path Str) JsVal {
+    return read_lang_hint_for_path(path)
+}
+
+fn rr_is_file_text_line(v JsVal) bool {
+    if is_nullable(v.share()) || v.tag() != TAG_OBJECT {
+        return false
+    }
+    var num = rr_gp(v.share(), "number")
+    var txt = rr_gp(v, "text")
+    return rr_is_int_ge(num, 1) && txt.tag() == TAG_STR
+}
+
+/// Narrow opaque live or replayed result metadata to a validated read window (`readMetaFromMeta`).
+pub fn read_meta_from_meta(meta JsVal) JsVal {
+    if is_nullable(meta.share()) || meta.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var path = rr_gp(meta.share(), "path")
+    var offset_v = rr_gp(meta.share(), "offset")
+    var lines = rr_gp(meta.share(), "lines")
+    var total_v = rr_gp(meta.share(), "totalLines")
+    var lang = rr_gp(meta, "lang")
+    if path.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    if !rr_is_int_ge(offset_v.share(), 1) {
+        return JsVal.of_undefined()
+    }
+    if !rr_is_int_ge(total_v.share(), 0) {
+        return JsVal.of_undefined()
+    }
+    if lines.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    if !is_nullable(lang.share()) && lang.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var offset = rr_to_int(offset_v, 1)
+    var total_lines = rr_to_int(total_v, 0)
+    var prev = offset - 1
+    var i = 0
+    var n = lines.arr_len()
+    while i < n {
+        var ln = lines.arr_get(i)
+        if !rr_is_file_text_line(ln.share()) {
+            return JsVal.of_undefined()
+        }
+        var num = rr_to_int(rr_gp(ln, "number"), 0)
+        if num <= prev || num > total_lines {
+            return JsVal.of_undefined()
+        }
+        prev = num
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("path", path)
+    out.set_str("offset", JsVal.of_int(offset))
+    out.set_str("lines", lines)
+    out.set_str("totalLines", JsVal.of_int(total_lines))
+    if !is_nullable(lang.share()) {
+        out.set_str("lang", lang)
+    }
+    return out
+}

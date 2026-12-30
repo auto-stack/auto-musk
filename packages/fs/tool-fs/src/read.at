@@ -1,0 +1,556 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/read` mirrored from
+// `packages/fs/tool-fs/src/read.ts`
+// (blob fcd42c3e071db237b89bbfe94e7cca3aed4d4f2a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_tools.schema.create_tool_args_error
+use dsh_tools.schema.define_tool
+use read_render.build_window
+use read_render.format_read_output
+use read_render.lang_from_path
+use read_render.read_meta_from_meta
+use read_target.resolve_regular_read_target
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default and maximum number of lines returned by one `read` call (`READ_LIMIT`).
+pub const READ_LIMIT int = 2000
+
+/// Default streaming threshold (`STREAM_MIN_SIZE`).
+pub const STREAM_MIN_SIZE int = 10485760
+
+fn rd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rd_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rd_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn rd_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn rd_is_pos_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 1
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f < 1.0d || f > 2147483647.0d {
+            return false
+        }
+        return f.to(int).to(f64) == f
+    }
+    return false
+}
+
+fn rd_to_int(v JsVal, fallback int) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(int)
+    }
+    return fallback
+}
+
+fn rd_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+fn rd_trim(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && rd_is_ws(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && rd_is_ws(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn rd_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn rd_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn rd_starts_with(s Str, pre Str) bool {
+    if pre.len() > s.len() {
+        return false
+    }
+    return s.slice(0, pre.len()).to(Str) == pre
+}
+
+fn rd_ends_with(s Str, suf Str) bool {
+    if suf.len() > s.len() {
+        return false
+    }
+    return s.slice(s.len() - suf.len(), s.len()).to(Str) == suf
+}
+
+fn rd_find_char(s Str, cp int, start int) int {
+    var i = start
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Strip the exact `<path>...</path>\n<type>file</type>\n<content>\n([\s\S]*)\n</content>` envelope.
+fn rd_extract_envelope_body(text Str) JsVal {
+    if !rd_starts_with(text.clone(), "<path>") {
+        return JsVal.of_undefined()
+    }
+    var nl = rd_find_char(text.clone(), 10, 6)
+    if nl < 0 {
+        return JsVal.of_undefined()
+    }
+    var path_end_tag = "</path>"
+    if nl < 6 + path_end_tag.len() {
+        return JsVal.of_undefined()
+    }
+    if text.slice(nl - path_end_tag.len(), nl).to(Str) != path_end_tag {
+        return JsVal.of_undefined()
+    }
+    var mid = "\n<type>file</type>\n<content>\n"
+    var mid_end = nl + mid.len()
+    if mid_end > text.len() || text.slice(nl, mid_end).to(Str) != mid {
+        return JsVal.of_undefined()
+    }
+    var suf = "\n</content>"
+    if !rd_ends_with(text.clone(), suf.clone()) {
+        return JsVal.of_undefined()
+    }
+    var body_end = text.len() - suf.len()
+    if body_end < mid_end {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(text.slice(mid_end, body_end).to(Str))
+}
+
+/// Validate `read` tool arguments (`parseReadArgs`).
+pub fn parse_read_args(args JsVal, max_limit int) JsVal {
+    var fp = rd_str_or(rd_gp(args.share(), "file_path"), "")
+    if rd_trim(fp.clone()).len() == 0 {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("file_path must be a non-empty string"))
+        throw_js_val(create_tool_args_error(errs))
+        return JsVal.of_undefined()
+    }
+    var off_v = rd_gp(args.share(), "offset")
+    var offset = 1
+    if !is_nullable(off_v.share()) {
+        if !rd_is_pos_int(off_v.share()) {
+            var errs = JsVal.of_array()
+            errs.arr_push(JsVal.of_str("offset must be a positive integer"))
+            throw_js_val(create_tool_args_error(errs))
+            return JsVal.of_undefined()
+        }
+        offset = rd_to_int(off_v, 1)
+    }
+    var lim_v = rd_gp(args, "limit")
+    var limit = max_limit
+    if !is_nullable(lim_v.share()) {
+        if !rd_is_pos_int(lim_v.share()) {
+            var errs = JsVal.of_array()
+            errs.arr_push(JsVal.of_str("limit must be a positive integer"))
+            throw_js_val(create_tool_args_error(errs))
+            return JsVal.of_undefined()
+        }
+        limit = rd_to_int(lim_v, max_limit)
+    }
+    if limit > max_limit {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("limit must be less than or equal to " + max_limit.to(Str)))
+        throw_js_val(create_tool_args_error(errs))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("filePath", JsVal.of_str(fp))
+    out.set_str("offset", JsVal.of_int(offset))
+    out.set_str("limit", JsVal.of_int(limit))
+    return out
+}
+
+fn rd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "prompt_text" {
+        var ctx = rd_gp(st, "ctx")
+        var scope = rd_gp(rd_arg(args, 0), "scope")
+        var tools = rd_gp(ctx, "tools")
+        var found = rd_call_2(rd_gp(tools.share(), "get"), tools, JsVal.of_str("read"), scope)
+        if is_nullable(found) {
+            return JsVal.of_str("")
+        }
+        return JsVal.of_str("Use the read tool \u{2014} not shell commands like cat, sed, head, or tail \u{2014} to inspect text files. Use offset and limit to read a line range or continue a large file.")
+    }
+    if op == "render" {
+        var call_args = rd_arg(args, 0)
+        var value = rd_arg(args, 1)
+        var max_lim = rd_to_int(rd_gp(st, "limit"), READ_LIMIT)
+        var input = parse_read_args(call_args, max_lim)
+        var lines = rd_gp(value.share(), "lines")
+        var offset = rd_to_int(rd_gp(value.share(), "offset"), 1)
+        var total = rd_to_int(rd_gp(value.share(), "totalLines"), 0)
+        var end_line = offset - 1
+        if end_line < 0 {
+            end_line = 0
+        }
+        if lines.arr_len() > 0 {
+            end_line = rd_to_int(rd_gp(lines.arr_get(lines.arr_len() - 1), "number"), end_line)
+        }
+        var trunc = lines.arr_len() < rd_to_int(rd_gp(input, "limit"), max_lim) && end_line < total
+        var outcome = JsVal.of_object()
+        outcome.set_str("offset", JsVal.of_int(offset))
+        outcome.set_str("lines", lines)
+        outcome.set_str("totalLines", JsVal.of_int(total))
+        if trunc {
+            outcome.set_str("truncatedByBytes", JsVal.of_bool(true))
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(format_read_output(rd_str_or(rd_gp(value, "path"), ""), outcome)))
+        var out = JsVal.of_array()
+        out.arr_push(blk)
+        return out
+    }
+    if op == "pres_meta" {
+        var value = rd_arg(args, 1)
+        var path_s = rd_str_or(rd_gp(value.share(), "path"), "")
+        var lang = lang_from_path(path_s.clone())
+        var lines_in = rd_gp(value.share(), "lines")
+        var lines_out = JsVal.of_array()
+        var i = 0
+        while i < lines_in.arr_len() {
+            var ln = lines_in.arr_get(i)
+            var item = JsVal.of_object()
+            item.set_str("number", rd_gp(ln.share(), "number"))
+            item.set_str("text", rd_gp(ln, "text"))
+            lines_out.arr_push(item)
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("path", JsVal.of_str(path_s))
+        out.set_str("offset", rd_gp(value.share(), "offset"))
+        out.set_str("lines", lines_out)
+        out.set_str("totalLines", rd_gp(value, "totalLines"))
+        if !is_nullable(lang.share()) {
+            out.set_str("lang", lang)
+        }
+        return out
+    }
+    if op == "is_safe" {
+        return JsVal.of_bool(true)
+    }
+    if op == "pres_result" {
+        var result = rd_arg(args, 1)
+        if rd_is_true(rd_gp(result.share(), "isError")) {
+            return JsVal.of_undefined()
+        }
+        var meta = read_meta_from_meta(rd_gp(result.share(), "meta"))
+        if is_nullable(meta.share()) {
+            return JsVal.of_undefined()
+        }
+        var content = rd_gp(result, "content")
+        if content.tag() != TAG_ARRAY || content.arr_len() != 1 {
+            return JsVal.of_undefined()
+        }
+        var only = content.arr_get(0)
+        if rd_str_or(rd_gp(only.share(), "type"), "") != "text" {
+            return JsVal.of_undefined()
+        }
+        var text_v = rd_gp(only, "text")
+        if text_v.tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        var body = rd_extract_envelope_body(text_v.as_str())
+        if is_nullable(body.share()) {
+            return JsVal.of_undefined()
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", body)
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("read"))
+        v_out.set_str("path", rd_gp(meta.share(), "path"))
+        v_out.set_str("offset", rd_gp(meta.share(), "offset"))
+        v_out.set_str("lines", rd_gp(meta.share(), "lines"))
+        v_out.set_str("totalLines", rd_gp(meta.share(), "totalLines"))
+        var lang = rd_gp(meta, "lang")
+        if !is_nullable(lang.share()) {
+            v_out.set_str("lang", lang)
+        }
+        v_out.set_str("content", arr)
+        return v_out
+    }
+    if op == "pres_call" {
+        var call_args = rd_arg(args, 0)
+        var fp = rd_str_or(rd_gp(call_args.share(), "file_path"), "")
+        var off_v = rd_gp(call_args.share(), "offset")
+        var lim_v = rd_gp(call_args, "limit")
+        var off_has = !is_nullable(off_v.share())
+        var off_num = 1
+        if off_has {
+            off_num = rd_to_int(off_v, 1)
+        }
+        var lim_has = !is_nullable(lim_v.share()) && rd_to_int(lim_v.share(), 0) > 0
+        var win = ""
+        if lim_has {
+            var lim_num = rd_to_int(lim_v, 0)
+            win = " (" + off_num.to(Str) + " - " + (off_num + lim_num - 1).to(Str) + ")"
+        } else if off_has {
+            win = " (from line " + off_num.to(Str) + ")"
+        }
+        var loc = JsVal.of_object()
+        loc.set_str("path", JsVal.of_str(fp.clone()))
+        loc.set_str("line", JsVal.of_int(off_num))
+        var locs = JsVal.of_array()
+        locs.arr_push(loc)
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("generic"))
+        v_out.set_str("title", JsVal.of_str("Read " + fp + win))
+        v_out.set_str("kind", JsVal.of_str("read"))
+        v_out.set_str("locations", locs)
+        return v_out
+    }
+    if op == "exec" {
+        var ctx = rd_gp(st.share(), "ctx")
+        var caps = rd_gp(st, "caps")
+        var call_args = rd_arg(args, 0)
+        var exec = rd_arg(args, 1)
+        var input = JsVal.of_undefined()
+        try {
+            input = parse_read_args(call_args, rd_to_int(rd_gp(caps.share(), "limit"), READ_LIMIT))
+        } catch m {
+            return promise_reject(take_thrown_val(m))
+        }
+        var est = JsVal.of_object()
+        est.set_str("ctx", ctx.share())
+        est.set_str("caps", caps)
+        est.set_str("exec", exec.share())
+        est.set_str("input", input.share())
+        var tp = resolve_regular_read_target(ctx, exec, rd_str_or(rd_gp(input, "filePath"), ""))
+        return promise_then(tp, rd_mk_cb("after_target", est), JsVal.of_undefined())
+    }
+    if op == "after_target" {
+        var res = rd_arg(args, 0)
+        var target = rd_gp(res.share(), "target")
+        var info = rd_gp(res, "info")
+        st.set_str("target", target.share())
+        st.set_str("info", info.share())
+        var ctx = rd_gp(st.share(), "ctx")
+        var exec = rd_gp(st.share(), "exec")
+        var caps = rd_gp(st.share(), "caps")
+        var fs = rd_gp(ctx, "fs")
+        var size_v = rd_gp(info, "size")
+        var stream_min = rd_to_int(rd_gp(caps, "streamMinSize"), STREAM_MIN_SIZE)
+        var use_stream = is_nullable(size_v.share()) || rd_to_int(size_v, 0) >= stream_min
+        if use_stream {
+            var sp = rd_call_2(rd_gp(fs.share(), "streamText"), fs, target, rd_gp(exec, "signal"))
+            return promise_then(sp, rd_mk_cb("after_chunks", st), JsVal.of_undefined())
+        }
+        var rp = rd_call_2(rd_gp(fs.share(), "readText"), fs, target, rd_gp(exec, "signal"))
+        return promise_then(rp, rd_mk_cb("after_text", st), JsVal.of_undefined())
+    }
+    if op == "after_text" {
+        var text = rd_arg(args, 0)
+        var arr = JsVal.of_array()
+        arr.arr_push(text)
+        var a2 = List<JsVal>.new()
+        a2.push(arr)
+        return rd_dispatch("after_chunks", st, a2)
+    }
+    if op == "after_chunks" {
+        var chunks = rd_arg(args, 0)
+        var target = rd_gp(st.share(), "target")
+        var input = rd_gp(st.share(), "input")
+        var caps = rd_gp(st.share(), "caps")
+        var req = JsVal.of_object()
+        req.set_str("offset", rd_gp(input.share(), "offset"))
+        req.set_str("limit", rd_gp(input, "limit"))
+        req.set_str("maxLineLength", rd_gp(caps.share(), "maxLineLength"))
+        req.set_str("maxBytes", rd_gp(caps, "maxBytes"))
+        var wp = build_window(chunks, req, rd_str_or(rd_gp(target, "displayPath"), ""))
+        return promise_then(wp, rd_mk_cb("after_window", st), JsVal.of_undefined())
+    }
+    if op == "after_window" {
+        var win = rd_arg(args, 0)
+        var ctx = rd_gp(st.share(), "ctx")
+        var exec = rd_gp(st.share(), "exec")
+        var target = rd_gp(st.share(), "target")
+        var info = rd_gp(st.share(), "info")
+        var input = rd_gp(st, "input")
+        var fs = rd_gp(ctx.share(), "fs")
+        var proc_path = rd_call_1(rd_gp(fs.share(), "processPath"), fs, target.share())
+        var outcome = JsVal.of_object()
+        outcome.set_str("path", proc_path)
+        outcome.set_str("offset", rd_gp(input, "offset"))
+        outcome.set_str("lines", rd_gp(win.share(), "lines"))
+        outcome.set_str("totalLines", rd_gp(win, "totalLines"))
+        var obs = JsVal.of_object()
+        obs.set_str("kind", JsVal.of_str("present"))
+        obs.set_str("version", rd_gp(info, "version"))
+        var em_a = List<JsVal>.new()
+        em_a.push(JsVal.of_str("fs/observed"))
+        em_a.push(target.move)
+        em_a.push(obs.move)
+        em_a.push(exec.move)
+        var _em = proxy_apply(rd_gp(ctx.share(), "emit"), ctx, em_a)
+        return outcome
+    }
+    return JsVal.of_undefined()
+}
+
+type RdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return rd_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rd_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RdCb { op: op, st: st })
+}
+
+/// Register the `read` tool and its scope-aware system prompt guidance (`applyReadTool`).
+pub fn apply_read_tool(ctx JsVal, caps JsVal) void {
+    var limit = rd_to_int(rd_gp(caps.share(), "limit"), READ_LIMIT)
+    var sp = rd_gp(ctx.share(), "systemPrompt")
+    var order = rd_call_1(rd_gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_READ"))
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx.share())
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:read"))
+    sec.set_str("order", order)
+    sec.set_str("text", rd_mk_cb("prompt_text", p_st))
+    var _s = rd_call_1(rd_gp(sp.share(), "section"), sp, sec)
+
+    var p_fp = JsVal.of_object()
+    p_fp.set_str("type", JsVal.of_str("string"))
+    p_fp.set_str("required", JsVal.of_bool(true))
+    p_fp.set_str("description", JsVal.of_str("Path to read, resolved by the filesystem backend."))
+    var p_off = JsVal.of_object()
+    p_off.set_str("type", JsVal.of_str("number"))
+    p_off.set_str("description", JsVal.of_str("1-based first line to return. Defaults to 1."))
+    var p_lim = JsVal.of_object()
+    p_lim.set_str("type", JsVal.of_str("number"))
+    p_lim.set_str("description", JsVal.of_str("Maximum number of lines to return. Defaults to " + limit.to(Str) + "."))
+    var params = JsVal.of_object()
+    params.set_str("file_path", p_fp)
+    params.set_str("offset", p_off)
+    params.set_str("limit", p_lim)
+
+    var s_str_req = JsVal.of_object()
+    s_str_req.set_str("type", JsVal.of_str("string"))
+    s_str_req.set_str("required", JsVal.of_bool(true))
+    var s_int_req = JsVal.of_object()
+    s_int_req.set_str("type", JsVal.of_str("integer"))
+    s_int_req.set_str("required", JsVal.of_bool(true))
+    var line_props = JsVal.of_object()
+    line_props.set_str("number", s_int_req.share())
+    line_props.set_str("text", s_str_req)
+    var line_item = JsVal.of_object()
+    line_item.set_str("type", JsVal.of_str("object"))
+    line_item.set_str("additionalProperties", JsVal.of_bool(false))
+    line_item.set_str("properties", line_props)
+    var s_lines = JsVal.of_object()
+    s_lines.set_str("type", JsVal.of_str("array"))
+    s_lines.set_str("required", JsVal.of_bool(true))
+    s_lines.set_str("items", line_item)
+    var s_path = JsVal.of_object()
+    s_path.set_str("type", JsVal.of_str("string"))
+    s_path.set_str("required", JsVal.of_bool(true))
+    s_path.set_str("description", JsVal.of_str("Canonical absolute path in the filesystem execution world."))
+    var out_props = JsVal.of_object()
+    out_props.set_str("path", s_path)
+    out_props.set_str("offset", s_int_req.share())
+    out_props.set_str("lines", s_lines)
+    out_props.set_str("totalLines", s_int_req)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", out_props)
+
+    var r_st = JsVal.of_object()
+    r_st.set_str("limit", JsVal.of_int(limit))
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", rd_mk_cb("render", r_st))
+    output.set_str("presentationMeta", rd_mk_cb("pres_meta", JsVal.of_undefined()))
+
+    var e_st = JsVal.of_object()
+    e_st.set_str("ctx", ctx.share())
+    e_st.set_str("caps", caps)
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("read"))
+    def.set_str("description", JsVal.of_str("Read a UTF-8 text file and return line-numbered content."))
+    def.set_str("parameters", params)
+    def.set_str("output", output)
+    def.set_str("isConcurrencySafe", rd_mk_cb("is_safe", JsVal.of_undefined()))
+    def.set_str("execute", rd_mk_cb("exec", e_st))
+    def.set_str("presentResult", rd_mk_cb("pres_result", JsVal.of_undefined()))
+    def.set_str("presentCall", rd_mk_cb("pres_call", JsVal.of_undefined()))
+
+    var tools = rd_gp(ctx, "tools")
+    var _r = rd_call_1(rd_gp(tools.share(), "register"), tools, define_tool(def))
+}

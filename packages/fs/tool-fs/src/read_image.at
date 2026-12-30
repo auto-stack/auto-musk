@@ -1,0 +1,755 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs/src/read-image` mirrored from
+// `packages/fs/tool-fs/src/read-image.ts`
+// (blob be422b38aa3d849a4c299a10b3b1ac43f4cb0f1c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use dsh_attachment.brand.attachment_id
+use dsh_attachment.error.attachment_error_create
+use dsh_attachment.error.is_attachment_error
+use dsh_tools.contracts.create_tool_context_unavailable_error
+use dsh_tools.schema.create_tool_args_error
+use dsh_tools.schema.define_tool
+use image_error.make_image_input_error
+use read_target.resolve_regular_read_target
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+fn ri_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ri_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ri_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn ri_to_int(v JsVal, fallback int) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(int)
+    }
+    return fallback
+}
+
+fn ri_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ri_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ri_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ri_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+fn ri_trim(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && ri_is_ws(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && ri_is_ws(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn ri_utf16_to_str(units List<int>, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < end {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                var cp = 65536 + (u - 0xD800) * 1024 + (lo - 0xDC00)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            out = out + char.from_codepoint(0xFFFD).to(Str)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ri_basename(path Str) Str {
+    var units = str_to_utf16(path)
+    var end = units.len()
+    while end > 0 && (units.get(end - 1) == 47 || units.get(end - 1) == 92) {
+        end = end - 1
+    }
+    if end == 0 {
+        return ""
+    }
+    var i = end - 1
+    while i >= 0 {
+        var c = units.get(i)
+        if c == 47 || c == 92 {
+            return ri_utf16_to_str(units, i + 1, end)
+        }
+        i = i - 1
+    }
+    return ri_utf16_to_str(units, 0, end)
+}
+
+fn ri_extname_lower(path Str) Str {
+    var base = ri_basename(path)
+    var units = str_to_utf16(base)
+    var n = units.len()
+    var last_dot = -1
+    var i = 0
+    while i < n {
+        if units.get(i) == 46 {
+            last_dot = i
+        }
+        i = i + 1
+    }
+    if last_dot <= 0 {
+        return ""
+    }
+    var out = ""
+    i = last_dot
+    while i < n {
+        var c = units.get(i)
+        if c >= 65 && c <= 90 {
+            out = out + char.from_codepoint(c + 32).to(Str)
+        } else {
+            out = out + char.from_codepoint(c).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ri_extract_bytes(data JsVal) List<int> {
+    var out = List<int>.new()
+    if data.is_array_buffer_view() {
+        var backing = data.view_backing()
+        var off = data.view_byte_offset()
+        var len = data.view_byte_length()
+        return backing.slice_bytes(off, off + len)
+    }
+    if data.tag() == TAG_ARRAY {
+        var i = 0
+        var n = data.arr_len()
+        while i < n {
+            out.push(ri_to_int(data.arr_get(i), 0))
+            i = i + 1
+        }
+        return out
+    }
+    return out
+}
+
+fn ri_match_ascii(bytes List<int>, offset int, ascii Str) bool {
+    var n = ascii.len()
+    if bytes.len() < offset + n {
+        return false
+    }
+    var i = 0
+    while i < n {
+        if bytes.get(offset + i) != ascii.char_at(i).to_codepoint() {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ri_arr_includes_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ri_ascii_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.char_at(i).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ri_contains_ci(hay Str, needle_lower Str) bool {
+    var h = ri_ascii_lower(hay)
+    var hn = h.len()
+    var nn = needle_lower.len()
+    var i = 0
+    while i + nn <= hn {
+        if h.slice(i, i + nn).to(Str) == needle_lower {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ri_to_fixed_2(num int, den int) Str {
+    var scaled = ((num.to(f64) / den.to(f64)) * 100.0d + 0.5d).to(int)
+    var whole = scaled / 100
+    var frac = scaled % 100
+    var frac_s = frac.to(Str)
+    if frac < 10 {
+        frac_s = "0" + frac_s
+    }
+    return whole.to(Str) + "." + frac_s
+}
+
+/// Identify the media type declared by a supported image file signature (`sniffImageMediaType`).
+pub fn sniff_image_media_type(data JsVal) JsVal {
+    var bytes = ri_extract_bytes(data)
+    if bytes.len() >= 8 {
+        if bytes.get(0) == 0x89 && bytes.get(1) == 0x50 && bytes.get(2) == 0x4E && bytes.get(3) == 0x47 && bytes.get(4) == 0x0D && bytes.get(5) == 0x0A && bytes.get(6) == 0x1A && bytes.get(7) == 0x0A {
+            return JsVal.of_str("image/png")
+        }
+    }
+    if bytes.len() >= 3 {
+        if bytes.get(0) == 0xFF && bytes.get(1) == 0xD8 && bytes.get(2) == 0xFF {
+            return JsVal.of_str("image/jpeg")
+        }
+    }
+    if ri_match_ascii(bytes, 0, "GIF87a") || ri_match_ascii(bytes, 0, "GIF89a") {
+        return JsVal.of_str("image/gif")
+    }
+    if ri_match_ascii(bytes, 0, "RIFF") && ri_match_ascii(bytes, 8, "WEBP") {
+        return JsVal.of_str("image/webp")
+    }
+    return JsVal.of_undefined()
+}
+
+/// Map a model-supplied path to its declared image media type by extension (`imageMediaTypeForPath`).
+pub fn image_media_type_for_path(file_path Str) JsVal {
+    var ext_s = ri_extname_lower(file_path)
+    if ext_s == ".png" {
+        return JsVal.of_str("image/png")
+    }
+    if ext_s == ".jpg" || ext_s == ".jpeg" {
+        return JsVal.of_str("image/jpeg")
+    }
+    if ext_s == ".webp" {
+        return JsVal.of_str("image/webp")
+    }
+    if ext_s == ".gif" {
+        return JsVal.of_str("image/gif")
+    }
+    return JsVal.of_undefined()
+}
+
+fn ri_copy_dims(dims JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("width", ri_gp(dims.share(), "width"))
+    out.set_str("height", ri_gp(dims, "height"))
+    return out
+}
+
+/// Re-brand a structured image outcome into an attachment reference (`imageRefFromValue`).
+pub fn image_ref_from_value(image JsVal) JsVal {
+    var out = JsVal.of_object()
+    var aid = ri_str_or(ri_gp(image.share(), "attachmentId"), "")
+    out.set_str("attachmentId", JsVal.of_str(attachment_id(aid)))
+    out.set_str("mediaType", ri_gp(image.share(), "mediaType"))
+    out.set_str("bytes", ri_gp(image.share(), "bytes"))
+    out.set_str("width", ri_gp(image.share(), "width"))
+    out.set_str("height", ri_gp(image.share(), "height"))
+    var nm = ri_gp(image.share(), "name")
+    if !is_nullable(nm.share()) {
+        out.set_str("name", nm)
+    }
+    var orig = ri_gp(image, "originalDimensions")
+    if !is_nullable(orig.share()) {
+        out.set_str("originalDimensions", ri_copy_dims(orig))
+    }
+    return out
+}
+
+/// Format an image read as the model-facing envelope (`formatImageReadOutput`).
+pub fn format_image_read_output(display_path Str, image JsVal) Str {
+    var media_type = ri_str_or(ri_gp(image.share(), "mediaType"), "")
+    var width = ri_to_int(ri_gp(image.share(), "width"), 1)
+    var height = ri_to_int(ri_gp(image.share(), "height"), 1)
+    var bytes = ri_to_int(ri_gp(image.share(), "bytes"), 0)
+    var orig = ri_gp(image, "originalDimensions")
+    var scaled = ""
+    if !is_nullable(orig.share()) && orig.tag() == TAG_OBJECT {
+        var ow = ri_to_int(ri_gp(orig.share(), "width"), width)
+        var oh = ri_to_int(ri_gp(orig, "height"), height)
+        var x = ri_to_fixed_2(ow, width)
+        var y = ri_to_fixed_2(oh, height)
+        var advice = "multiply x coordinates by " + x + " and y coordinates by " + y
+        if x == y {
+            advice = "multiply coordinates by " + x
+        }
+        scaled = " (downscaled from " + ow.to(Str) + "x" + oh.to(Str) + " px; " + advice + " to locate features in the original file)"
+    }
+    return "<path>" + display_path + "</path>\n<type>image</type>\n<content>\n" + media_type + " image, " + width.to(Str) + "x" + height.to(Str) + " px, " + bytes.to(Str) + " bytes" + scaled + "\n</content>"
+}
+
+fn ri_image_read_content(value JsVal) JsVal {
+    var t = JsVal.of_object()
+    t.set_str("type", JsVal.of_str("text"))
+    t.set_str("text", JsVal.of_str(format_image_read_output(ri_str_or(ri_gp(value.share(), "path"), ""), ri_gp(value.share(), "image"))))
+    var img = JsVal.of_object()
+    img.set_str("type", JsVal.of_str("image"))
+    img.set_str("attachment", image_ref_from_value(ri_gp(value, "image")))
+    var out = JsVal.of_array()
+    out.arr_push(t)
+    out.arr_push(img)
+    return out
+}
+
+fn ri_save_failure_detail(err JsVal, attachments JsVal, ext_s Str, media_type Str, sniffed bool) JsVal {
+    var code = ri_str_or(ri_gp(err.share(), "code"), "")
+    var limits = ri_gp(attachments, "imageLimits")
+    if code == "IMAGE_DIMENSION_TOO_LARGE" {
+        var mx = ri_to_int(ri_gp(limits, "maxImageDimension"), 0)
+        return JsVal.of_str("at least one image side exceeds the " + mx.to(Str) + "px limit; downscale the image and read the smaller copy")
+    }
+    if code == "IMAGE_TOO_MANY_PIXELS" {
+        var mp = ri_to_int(ri_gp(limits, "maxImagePixels"), 0)
+        return JsVal.of_str("the image exceeds the " + mp.to(Str) + "-pixel decoded-size limit; downscale the image and read the smaller copy")
+    }
+    if code == "IMAGE_TOO_LARGE" || code == "IMAGES_TOO_LARGE" {
+        return JsVal.of_str("the image cannot be stored within the deployment's byte limits; downscale the image and read the smaller copy")
+    }
+    if code == "UNSUPPORTED_IMAGE_TYPE" {
+        return JsVal.of_str(media_type + " images are not accepted by this deployment")
+    }
+    if code == "INVALID_IMAGE" {
+        return JsVal.of_str("the bytes do not decode as a supported PNG/JPEG/WebP/GIF image; the file may be truncated or corrupt")
+    }
+    if code == "IMAGE_TYPE_MISMATCH" {
+        if sniffed {
+            return JsVal.of_str("the file signature claims " + media_type + ", but the bytes decode as a different image format; the file may be corrupt")
+        }
+        return JsVal.of_str("the " + ext_s + " extension declares " + media_type + ", but the bytes use a different image format; rename the file to match its actual format if it is PNG/JPEG/WebP/GIF, or convert it to one of those formats")
+    }
+    if code == "ATTACHMENT_WRITE_FAILED" {
+        var msg = ri_str_or(ri_gp(err, "message"), "")
+        if ri_contains_ci(msg, "16-bit png") {
+            return JsVal.of_str("the 16-bit PNG could not be converted to the normalized 8-bit sRGB form; convert it to an 8-bit PNG/JPEG/WebP and retry")
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn ri_save_failure(err JsVal, attachments JsVal, disp Str, ext_s Str, media_type Str, sniffed bool) JsVal {
+    if !is_attachment_error(err.share()) {
+        return err
+    }
+    var detail = ri_save_failure_detail(err.share(), attachments, ext_s, media_type, sniffed)
+    if is_nullable(detail.share()) {
+        return err
+    }
+    var code = ri_str_or(ri_gp(err.share(), "code"), "")
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err)
+    return attachment_error_create("cannot read \"" + disp + "\": " + detail.as_str(), code, opts)
+}
+
+fn ri_check_deployment_accepts(attachments JsVal, media_type Str, disp Str) JsVal {
+    var limits = ri_gp(attachments, "imageLimits")
+    var mtypes = ri_gp(limits, "mediaTypes")
+    if !ri_arr_includes_str(mtypes, media_type.clone()) {
+        return make_image_input_error("cannot read \"" + disp + "\": " + media_type + " images are not accepted by this deployment", "IMAGE_UNSUPPORTED_FORMAT", JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+fn ri_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "route_after" {
+        var active = ri_arg(args, 0)
+        var req = ri_str_or(ri_gp(st.share(), "requestedPath"), "")
+        var model = ri_str_or(ri_gp(st, "model"), "")
+        var mods = ri_gp(active, "inputModalities")
+        if is_nullable(mods.share()) || !ri_arr_includes_str(mods, "image") {
+            return promise_reject(make_image_input_error(
+                "cannot read \"" + req + "\" as an image: model \"" + model + "\" does not declare image input; switch to an image-capable model to read images",
+                "IMAGE_UNSUPPORTED_MODEL",
+                JsVal.of_undefined(),
+            ))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "render" {
+        return ri_image_read_content(ri_arg(args, 1))
+    }
+    if op == "pres_meta" {
+        var out = JsVal.of_object()
+        out.set_str("path", ri_gp(ri_arg(args, 1), "path"))
+        return out
+    }
+    if op == "is_safe" {
+        return JsVal.of_bool(true)
+    }
+    if op == "pres_call" {
+        var fp = ri_str_or(ri_gp(ri_arg(args, 0), "file_path"), "")
+        var loc = JsVal.of_object()
+        loc.set_str("path", JsVal.of_str(fp.clone()))
+        var locs = JsVal.of_array()
+        locs.arr_push(loc)
+        var v_out = JsVal.of_object()
+        v_out.set_str("card", JsVal.of_str("generic"))
+        v_out.set_str("title", JsVal.of_str("Read image " + fp))
+        v_out.set_str("kind", JsVal.of_str("read"))
+        v_out.set_str("locations", locs)
+        return v_out
+    }
+    if op == "exec" {
+        var ctx = ri_gp(st, "ctx")
+        var call_args = ri_arg(args, 0)
+        var exec = ri_arg(args, 1)
+        var fp = ri_str_or(ri_gp(call_args, "file_path"), "")
+        if ri_trim(fp.clone()).len() == 0 {
+            var errs = JsVal.of_array()
+            errs.arr_push(JsVal.of_str("file_path must be a non-empty string"))
+            return promise_reject(create_tool_args_error(errs))
+        }
+        var ext_s = ri_extname_lower(fp.clone())
+        var declared = image_media_type_for_path(fp.clone())
+        if is_nullable(declared.share()) && ext_s != "" {
+            return promise_reject(make_image_input_error(
+                "cannot read \"" + fp + "\": the " + ext_s + " extension does not declare a supported image format; read_image accepts PNG/JPEG/WebP/GIF files, including extension-less files in those formats",
+                "IMAGE_UNSUPPORTED_FORMAT",
+                JsVal.of_undefined(),
+            ))
+        }
+        var attachments = ri_call_1(ri_gp(ctx.share(), "get"), ctx.share(), JsVal.of_str("attachments"))
+        if is_nullable(attachments.share()) {
+            return promise_reject(create_tool_context_unavailable_error("cannot read \"" + fp + "\" as an image: no attachment service is mounted", JsVal.of_undefined()))
+        }
+        if !is_nullable(declared.share()) {
+            var acc_err = ri_check_deployment_accepts(attachments.share(), declared.as_str(), fp.clone())
+            if !is_nullable(acc_err.share()) {
+                return promise_reject(acc_err)
+            }
+        }
+        var est = JsVal.of_object()
+        est.set_str("ctx", ctx.share())
+        est.set_str("exec", exec.share())
+        est.set_str("filePath", JsVal.of_str(fp.clone()))
+        est.set_str("ext", JsVal.of_str(ext_s))
+        est.set_str("declared", declared)
+        est.set_str("attachments", attachments)
+        var route_p = assert_image_capable_route(ctx, exec, fp)
+        return promise_then(route_p, ri_mk_cb("after_route", est), JsVal.of_undefined())
+    }
+    if op == "after_route" {
+        var ctx = ri_gp(st.share(), "ctx")
+        var exec = ri_gp(st.share(), "exec")
+        var fp = ri_str_or(ri_gp(st.share(), "filePath"), "")
+        var tp = resolve_regular_read_target(ctx, exec, fp)
+        return promise_then(tp, ri_mk_cb("after_target", st), JsVal.of_undefined())
+    }
+    if op == "after_target" {
+        var res = ri_arg(args, 0)
+        var target = ri_gp(res.share(), "target")
+        var info = ri_gp(res, "info")
+        st.set_str("target", target.share())
+        st.set_str("info", info)
+        var att = ri_gp(st.share(), "attachments")
+        var limits = ri_gp(att, "imageLimits")
+        var m1 = ri_to_int(ri_gp(limits.share(), "maxImageBytes"), 0)
+        var m2 = ri_to_int(ri_gp(limits, "maxMessageImageBytes"), m1)
+        var byte_cap = m1
+        if m2 < byte_cap {
+            byte_cap = m2
+        }
+        var ctx = ri_gp(st.share(), "ctx")
+        var exec = ri_gp(st.share(), "exec")
+        var fs = ri_gp(ctx, "fs")
+        var rp = ri_call_3(ri_gp(fs.share(), "readBytes"), fs, target, ri_gp(exec, "signal"), JsVal.of_int(byte_cap))
+        return promise_then(rp, ri_mk_cb("after_bytes", st), JsVal.of_undefined())
+    }
+    if op == "after_bytes" {
+        var data = ri_arg(args, 0)
+        var declared = ri_gp(st.share(), "declared")
+        var target = ri_gp(st.share(), "target")
+        var disp = ri_str_or(ri_gp(target, "displayPath"), "")
+        var media_v = declared.share()
+        if is_nullable(media_v.share()) {
+            media_v = sniff_image_media_type(data.share())
+        }
+        if is_nullable(media_v.share()) {
+            return promise_reject(make_image_input_error(
+                "cannot read \"" + disp + "\": the file content is not a supported image format; read_image accepts PNG/JPEG/WebP/GIF",
+                "IMAGE_UNSUPPORTED_FORMAT",
+                JsVal.of_undefined(),
+            ))
+        }
+        var media_type = media_v.as_str()
+        var att = ri_gp(st.share(), "attachments")
+        if is_nullable(declared.share()) {
+            var acc_err = ri_check_deployment_accepts(att.share(), media_type.clone(), disp.clone())
+            if !is_nullable(acc_err.share()) {
+                return promise_reject(acc_err)
+            }
+        }
+        st.set_str("mediaType", JsVal.of_str(media_type.clone()))
+        var save_req = JsVal.of_object()
+        save_req.set_str("data", data)
+        save_req.set_str("mediaType", JsVal.of_str(media_type))
+        save_req.set_str("name", JsVal.of_str(ri_basename(disp)))
+        var sp = promise_resolve(ri_call_1(ri_gp(att.share(), "saveImage"), att, save_req))
+        return promise_then(sp, ri_mk_cb("after_save", st.share()), ri_mk_cb("save_err", st))
+    }
+    if op == "save_err" {
+        var err = ri_arg(args, 0)
+        var att = ri_gp(st.share(), "attachments")
+        var target = ri_gp(st.share(), "target")
+        var disp = ri_str_or(ri_gp(target, "displayPath"), "")
+        var ext_s = ri_str_or(ri_gp(st.share(), "ext"), "")
+        var media_type = ri_str_or(ri_gp(st.share(), "mediaType"), "")
+        var sniffed = is_nullable(ri_gp(st, "declared"))
+        return promise_reject(ri_save_failure(err, att, disp, ext_s, media_type, sniffed))
+    }
+    if op == "after_save" {
+        var img_ref = ri_arg(args, 0)
+        var ctx = ri_gp(st.share(), "ctx")
+        var exec = ri_gp(st.share(), "exec")
+        var target = ri_gp(st.share(), "target")
+        var info = ri_gp(st, "info")
+        var obs = JsVal.of_object()
+        obs.set_str("kind", JsVal.of_str("present"))
+        obs.set_str("version", ri_gp(info, "version"))
+        var em_a = List<JsVal>.new()
+        em_a.push(JsVal.of_str("fs/observed"))
+        em_a.push(target.share())
+        em_a.push(obs.move)
+        em_a.push(exec.move)
+        var _em = proxy_apply(ri_gp(ctx.share(), "emit"), ctx.share(), em_a)
+        var fs = ri_gp(ctx, "fs")
+        var proc_path = ri_call_1(ri_gp(fs.share(), "processPath"), fs, target)
+        var img_out = JsVal.of_object()
+        img_out.set_str("attachmentId", ri_gp(img_ref.share(), "attachmentId"))
+        img_out.set_str("mediaType", ri_gp(img_ref.share(), "mediaType"))
+        img_out.set_str("bytes", ri_gp(img_ref.share(), "bytes"))
+        img_out.set_str("width", ri_gp(img_ref.share(), "width"))
+        img_out.set_str("height", ri_gp(img_ref.share(), "height"))
+        var nm = ri_gp(img_ref.share(), "name")
+        if !is_nullable(nm.share()) {
+            img_out.set_str("name", nm)
+        }
+        var orig = ri_gp(img_ref, "originalDimensions")
+        if !is_nullable(orig.share()) {
+            img_out.set_str("originalDimensions", ri_copy_dims(orig))
+        }
+        var val = JsVal.of_object()
+        val.set_str("path", proc_path)
+        val.set_str("image", img_out)
+        return val
+    }
+    return JsVal.of_undefined()
+}
+
+type RiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ri_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ri_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RiCb { op: op, st: st })
+}
+
+/// Enforce the strict image-capability gate for the calling route (`assertImageCapableRoute`).
+pub fn assert_image_capable_route(ctx JsVal, exec JsVal, requested_path Str) JsVal {
+    var agent = ri_gp(exec.share(), "agent")
+    var session = ri_gp(agent.share(), "session")
+    var rh_fn = ri_gp(session.share(), "requestHeader")
+    var header = JsVal.of_undefined()
+    if rh_fn.tag() == TAG_FUNC {
+        header = proxy_apply(rh_fn, session, List<JsVal>.new())
+    }
+    var routed = ri_gp(header, "config")
+    var opts = ri_gp(agent, "options")
+    var provider = ri_gp(routed.share(), "provider")
+    if is_nullable(provider.share()) {
+        provider = ri_gp(opts.share(), "provider")
+    }
+    var model = ri_gp(routed, "model")
+    if is_nullable(model.share()) {
+        model = ri_gp(opts, "model")
+    }
+    var llm = ri_call_1(ri_gp(ctx.share(), "get"), ctx, JsVal.of_str("llm"))
+    if is_nullable(provider.share()) || is_nullable(model.share()) || is_nullable(llm.share()) {
+        return promise_reject(create_tool_context_unavailable_error(
+            "cannot read \"" + requested_path + "\" as an image: the current model route could not be resolved",
+            JsVal.of_undefined(),
+        ))
+    }
+    var st = JsVal.of_object()
+    st.set_str("requestedPath", JsVal.of_str(requested_path))
+    st.set_str("model", model.share())
+    var mp = ri_call_3(ri_gp(llm.share(), "resolveModelInfo"), llm, provider, model, ri_gp(exec, "signal"))
+    return promise_then(mp, ri_mk_cb("route_after", st), JsVal.of_undefined())
+}
+
+fn ri_image_value_schema() JsVal {
+    var enum_a = JsVal.of_array()
+    enum_a.arr_push(JsVal.of_str("image/png"))
+    enum_a.arr_push(JsVal.of_str("image/jpeg"))
+    enum_a.arr_push(JsVal.of_str("image/webp"))
+    enum_a.arr_push(JsVal.of_str("image/gif"))
+
+    var s_str_req = JsVal.of_object()
+    s_str_req.set_str("type", JsVal.of_str("string"))
+    s_str_req.set_str("required", JsVal.of_bool(true))
+
+    var s_int_req = JsVal.of_object()
+    s_int_req.set_str("type", JsVal.of_str("integer"))
+    s_int_req.set_str("required", JsVal.of_bool(true))
+
+    var s_mt = JsVal.of_object()
+    s_mt.set_str("type", JsVal.of_str("string"))
+    s_mt.set_str("enum", enum_a)
+    s_mt.set_str("required", JsVal.of_bool(true))
+
+    var s_name = JsVal.of_object()
+    s_name.set_str("type", JsVal.of_str("string"))
+
+    var orig_props = JsVal.of_object()
+    orig_props.set_str("width", s_int_req.share())
+    orig_props.set_str("height", s_int_req.share())
+    var s_orig = JsVal.of_object()
+    s_orig.set_str("type", JsVal.of_str("object"))
+    s_orig.set_str("additionalProperties", JsVal.of_bool(false))
+    s_orig.set_str("properties", orig_props)
+
+    var props = JsVal.of_object()
+    props.set_str("attachmentId", s_str_req)
+    props.set_str("mediaType", s_mt)
+    props.set_str("bytes", s_int_req.share())
+    props.set_str("width", s_int_req.share())
+    props.set_str("height", s_int_req)
+    props.set_str("name", s_name)
+    props.set_str("originalDimensions", s_orig)
+
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("object"))
+    out.set_str("additionalProperties", JsVal.of_bool(false))
+    out.set_str("required", JsVal.of_bool(true))
+    out.set_str("properties", props)
+    return out
+}
+
+/// Register the `read_image` tool into `ctx` (`applyReadImageTool`).
+pub fn apply_read_image_tool(ctx JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+
+    var fp_param = JsVal.of_object()
+    fp_param.set_str("type", JsVal.of_str("string"))
+    fp_param.set_str("required", JsVal.of_bool(true))
+    fp_param.set_str("description", JsVal.of_str("Path to the image file, resolved by the filesystem backend."))
+    var params = JsVal.of_object()
+    params.set_str("file_path", fp_param)
+
+    var path_out = JsVal.of_object()
+    path_out.set_str("type", JsVal.of_str("string"))
+    path_out.set_str("required", JsVal.of_bool(true))
+    path_out.set_str("description", JsVal.of_str("Canonical absolute path in the filesystem execution world."))
+    var out_props = JsVal.of_object()
+    out_props.set_str("path", path_out)
+    out_props.set_str("image", ri_image_value_schema())
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", out_props)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", ri_mk_cb("render", JsVal.of_undefined()))
+    output.set_str("presentationMeta", ri_mk_cb("pres_meta", JsVal.of_undefined()))
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("read_image"))
+    def.set_str("description", JsVal.of_str("Read a PNG/JPEG/WebP/GIF file and return the image itself. Large images are downscaled automatically; do not install image libraries or create thumbnails to inspect an image."))
+    def.set_str("parameters", params)
+    def.set_str("output", output)
+    def.set_str("isConcurrencySafe", ri_mk_cb("is_safe", JsVal.of_undefined()))
+    def.set_str("execute", ri_mk_cb("exec", st))
+    def.set_str("presentCall", ri_mk_cb("pres_call", JsVal.of_undefined()))
+
+    var tools = ri_gp(ctx, "tools")
+    var _r = ri_call_1(ri_gp(tools.share(), "register"), tools, define_tool(def))
+}
