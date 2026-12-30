@@ -1,8 +1,9 @@
 # PLAN-213 · `@deepseek-ai/dsh-api-workspace-files` 客户端变更订阅、资源提供者与入口（**第 2/2 片，整包闭合 9/9**）
 
-> 状态：实施中（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 实现提交：`b86b09b` · 复审：[reviews/213](../reviews/213-dsh-api-workspace-files-client.md)（Round 1 `PASS`，`blocking_findings: 0`） · 报告：[reports/213](../reports/213-dsh-api-workspace-files-client.md)
 > 上游包：`@deepseek-ai/dsh-api-workspace-files`（Client 5 份源文件；闭合 `PLAN-212` 遗留 `scc_deferred_sources`，**整包闭合 9/9**）
-> 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-182~199` 物理隔离）
+> 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-163~199` 物理隔离）
 
 ## 范围
 
