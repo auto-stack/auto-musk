@@ -36,8 +36,8 @@ MUTATIONS = [
     (
         "wrong_write_call_title",
         "packages/fs/tool-fs/src/write.at",
-        'v_out.set_str("title", JsVal.of_str("Write " + fp))',
-        'v_out.set_str("title", JsVal.of_str("Save " + fp))',
+        '        v_out.set_str("title", JsVal.of_str("Write " + fp))\n        v_out.set_str("diffs", diffs)\n        v_out.set_str("locations", locs)',
+        '        v_out.set_str("title", JsVal.of_str("Save " + fp))\n        v_out.set_str("diffs", diffs)\n        v_out.set_str("locations", locs)',
     ),
     (
         "wrong_edit_single_msg",
@@ -48,8 +48,8 @@ MUTATIONS = [
     (
         "wrong_edit_call_title",
         "packages/fs/tool-fs/src/edit.at",
-        'v_out.set_str("title", JsVal.of_str("Edit " + fp))',
-        'v_out.set_str("title", JsVal.of_str("Modify " + fp))',
+        '        v_out.set_str("title", JsVal.of_str("Edit " + fp))\n        v_out.set_str("diffs", diffs)\n        v_out.set_str("locations", locs)',
+        '        v_out.set_str("title", JsVal.of_str("Modify " + fp))\n        v_out.set_str("diffs", diffs)\n        v_out.set_str("locations", locs)',
     ),
 ]
 
