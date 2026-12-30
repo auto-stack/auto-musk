@@ -1,0 +1,326 @@
+// Behavioral trace spec for PLAN-178 (`@deepseek-ai/dsh-skill-office`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_skill_office.index.apply
+use dsh_skill_office.index.inject
+use dsh_skill_office.index.name
+use dsh_skill_office.index.set_skill_office_fs_ops
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(fn_v JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_1(fn_v JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_2(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn ctx_provide(ctx_js JsVal, k Str, v JsVal) void {
+    var _r = call_2(gp(ctx_js.share(), "provide"), ctx_js, JsVal.of_str(k), v)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn contains(s Str, sub Str) bool {
+    var sl = s.len()
+    var nl = sub.len()
+    if nl == 0 { return true }
+    if nl > sl { return false }
+    var i = 0
+    while i <= sl - nl {
+        if s.slice(i, i + nl).to(Str) == sub { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn starts_with(s Str, p Str) bool {
+    if s.len() < p.len() { return false }
+    return s.slice(0, p.len()).to(Str) == p
+}
+
+fn settle_val(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SoSpecCb { op: op.clone(), st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn spec_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn mk_err_code(code Str, msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), "Error: " + msg)
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+fn spec_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "reg_provider" {
+        var factory = spec_arg(args, 0)
+        var prov = call_1(factory, JsVal.of_undefined(), gp(st.share(), "control"))
+        st.set_str("provider", prov)
+        return mk_cb("noop", JsVal.of_undefined())
+    }
+    if op == "invalidate" {
+        var n = gp(st.share(), "invalidations").as_int()
+        st.set_str("invalidations", JsVal.of_int(n + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "warn" {
+        var warns = gp(st, "warnings")
+        warns.arr_push(spec_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "read_file" {
+        var p = spec_arg(args, 0).as_str()
+        var files = gp(st, "files")
+        var v = gp(files, p)
+        if v.tag() == TAG_STR {
+            return promise_resolve(v)
+        }
+        return promise_reject(mk_err_code("ENOENT", "ENOENT: no such file " + p))
+    }
+    return JsVal.of_undefined()
+}
+
+type SoSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SoSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_harness() JsVal {
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val
+    var st = JsVal.of_object()
+    st.set_str("invalidations", JsVal.of_int(0))
+    st.set_str("warnings", JsVal.of_array())
+    st.set_str("provider", JsVal.of_undefined())
+    var ctrl = JsVal.of_object()
+    ctrl.set_str("invalidate", mk_cb("invalidate", st.share()))
+    st.set_str("control", ctrl)
+
+    var skills = JsVal.of_object()
+    skills.set_str("registerProvider", mk_cb("reg_provider", st.share()))
+    ctx_provide(ctx_js.share(), "skills", skills)
+
+    var logger = JsVal.of_object()
+    logger.set_str("warn", mk_cb("warn", st.share()))
+    var _sl = proxy_set(ctx_js.share(), JsKey.str("logger"), logger, ctx_js.share())
+
+    var h = JsVal.of_object()
+    h.set_str("ctx", ctx_js)
+    h.set_str("st", st)
+    return h
+}
+
+fn spec_ctx_of_js(ctx_js JsVal) Context {
+    var rid = 0
+    var refl = gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl.share()) {
+        var rv = gp(refl, "_root_id")
+        if rv.tag() == 3 { rid = rv.as_int() }
+    }
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn find_cand(arr JsVal, target Str) JsVal {
+    var i = 0
+    while i < arr.arr_len() {
+        var it = arr.arr_get(i)
+        if gp(it.share(), "name").as_str() == target { return it }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn map_field(arr JsVal, field Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(gp(arr.arr_get(i), field.clone()))
+        i = i + 1
+    }
+    return out
+}
+
+fn no_backslash_all(arr JsVal) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var rb = gp(arr.arr_get(i), "resourceBase")
+        if contains(gp(rb, "path").as_str(), "\\") { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn main() int {
+    var files = JsVal.of_object()
+    files.set_str("C:\\assets\\office\\SKILL.md", JsVal.of_str("---\nname: office\ndescription: \"desc for office\"\n---\n\nBody of office.\n"))
+    files.set_str("C:\\assets\\office-docx\\SKILL.md", JsVal.of_str("---\nname: office-docx\ndescription: \"desc for office-docx\"\n---\n\nBody of office-docx.\n"))
+    files.set_str("C:\\assets\\office-pptx\\SKILL.md", JsVal.of_str("---\nname: office-pptx\ndescription: \"desc for office-pptx\"\n---\n\nBody of office-pptx.\n"))
+    files.set_str("C:\\assets\\office-xlsx\\SKILL.md", JsVal.of_str("---\nname: office-xlsx\ndescription: \"desc for office-xlsx\"\n---\n\nBody of office-xlsx.\n"))
+    var fs_st = JsVal.of_object(); fs_st.set_str("files", files.share())
+    var ops = JsVal.of_object()
+    ops.set_str("sep", JsVal.of_str("\\"))
+    ops.set_str("defaultAssetRoot", JsVal.of_str("C:\\assets"))
+    ops.set_str("readFile", mk_cb("read_file", fs_st.share()))
+    set_skill_office_fs_ops(ops)
+
+    // Case 1
+    var c1 = "case_1_metadata_and_discovery"
+    var rel_err_msg = ""
+    try {
+        var bad_cfg = JsVal.of_object()
+        bad_cfg.set_str("assetRoot", JsVal.of_str("relative/path"))
+        bad_cfg.set_str("pythonEnvironment", JsVal.of_str("workspace-dependencies"))
+        apply(Context.new(), bad_cfg)
+    } catch m {
+        var e = take_thrown_val(m)
+        rel_err_msg = gp(e, "message").as_str()
+    }
+    var f1a = JsVal.of_object()
+    f1a.set_str("name", JsVal.of_str(name))
+    f1a.set_str("inject", inject())
+    f1a.set_str("relErrMsg", JsVal.of_str(rel_err_msg))
+    emit_trace(c1, 1, "metadata_and_guard", f1a)
+
+    var h1 = mk_harness()
+    var cfg1 = JsVal.of_object()
+    cfg1.set_str("assetRoot", JsVal.of_str("C:\\assets"))
+    cfg1.set_str("pythonEnvironment", JsVal.of_str("workspace-dependencies"))
+    apply(spec_ctx_of_js(gp(h1.share(), "ctx")), cfg1)
+    var p1 = gp(gp(h1, "st"), "provider")
+    var cat1 = settle_val(call_1(gp(p1.share(), "list"), p1.share(), JsVal.of_object()))
+    var cands1 = gp(cat1.share(), "candidates")
+    var f1b = JsVal.of_object()
+    f1b.set_str("providerName", gp(p1.share(), "name"))
+    f1b.set_str("complete", gp(cat1, "complete"))
+    f1b.set_str("names", map_field(cands1.share(), "name"))
+    f1b.set_str("descs", map_field(cands1.share(), "description"))
+    f1b.set_str("ranks", map_field(cands1.share(), "rank"))
+    f1b.set_str("sources", map_field(cands1.share(), "source"))
+    f1b.set_str("noBackslash", JsVal.of_bool(no_backslash_all(cands1.share())))
+    emit_trace(c1, 2, "discovery_complete", f1b)
+    print("CASE_PASS|" + c1)
+
+    // Case 2
+    var c2 = "case_2_get_and_python_env"
+    var c_office = find_cand(cands1.share(), "office")
+    var c_docx = find_cand(cands1, "office-docx")
+    var g_office = settle_val(call_2(gp(p1.share(), "get"), p1.share(), c_office, JsVal.of_object()))
+    var g_docx_ws = settle_val(call_2(gp(p1.share(), "get"), p1, c_docx, JsVal.of_object()))
+    var o_content = gp(g_office.share(), "content").as_str()
+    var d_ws_content = gp(g_docx_ws, "content").as_str()
+    var f2a = JsVal.of_object()
+    f2a.set_str("officeHasPy", JsVal.of_bool(contains(o_content, "## Python environment")))
+    f2a.set_str("officeStrippedRank", JsVal.of_bool(gp(g_office.share(), "rank").tag() == TAG_UNDEF && gp(g_office, "locator").tag() == TAG_UNDEF))
+    f2a.set_str("docxHasPy", JsVal.of_bool(contains(d_ws_content.clone(), "## Python environment")))
+    f2a.set_str("docxMentionsTool", JsVal.of_bool(contains(d_ws_content, "load_workspace_dependencies")))
+    emit_trace(c2, 1, "get_workspace_deps", f2a)
+
+    var h2 = mk_harness()
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("assetRoot", JsVal.of_str("C:\\assets"))
+    cfg2.set_str("pythonEnvironment", JsVal.of_str("user"))
+    apply(spec_ctx_of_js(gp(h2.share(), "ctx")), cfg2)
+    var p2 = gp(gp(h2, "st"), "provider")
+    var cat2 = settle_val(call_1(gp(p2.share(), "list"), p2.share(), JsVal.of_object()))
+    var g_docx_u = settle_val(call_2(gp(p2.share(), "get"), p2, find_cand(gp(cat2, "candidates"), "office-docx"), JsVal.of_object()))
+    var d_u_content = gp(g_docx_u, "content").as_str()
+    var f2b = JsVal.of_object()
+    f2b.set_str("docxHasPy", JsVal.of_bool(contains(d_u_content.clone(), "## Python environment")))
+    f2b.set_str("docxMentionsPath", JsVal.of_bool(contains(d_u_content.clone(), "`python3` or `python` on PATH")))
+    f2b.set_str("docxNoBundledTool", JsVal.of_bool(!contains(d_u_content, "load_workspace_dependencies")))
+    emit_trace(c2, 2, "get_user_python", f2b)
+    print("CASE_PASS|" + c2)
+
+    // Case 3
+    var c3 = "case_3_failures_and_invalidation"
+    var files3 = JsVal.of_object()
+    files3.set_str("C:\\miss\\office\\SKILL.md", JsVal.of_str("---\ndescription: ok\n---\n\nGood body.\n"))
+    files3.set_str("C:\\miss\\office-docx\\SKILL.md", JsVal.of_str("---\ndescription: bad\n---\n\nBefore break.\n"))
+    fs_st.set_str("files", files3.share())
+    var h3 = mk_harness()
+    var cfg3 = JsVal.of_object()
+    cfg3.set_str("assetRoot", JsVal.of_str("C:\\miss"))
+    cfg3.set_str("pythonEnvironment", JsVal.of_str("workspace-dependencies"))
+    apply(spec_ctx_of_js(gp(h3.share(), "ctx")), cfg3)
+    var st3 = gp(h3, "st")
+    var p3 = gp(st3.share(), "provider")
+    var first_list = settle_val(call_1(gp(p3.share(), "list"), p3.share(), JsVal.of_object()))
+    var _second_list = settle_val(call_1(gp(p3.share(), "list"), p3.share(), JsVal.of_object()))
+    var cands3 = gp(first_list.share(), "candidates")
+    var f3a = JsVal.of_object()
+    f3a.set_str("complete", gp(first_list, "complete"))
+    f3a.set_str("names", map_field(cands3.share(), "name"))
+    f3a.set_str("warnCountAfterTwoLists", JsVal.of_int(gp(st3.share(), "warnings").arr_len()))
+    emit_trace(c3, 1, "missing_omitted_and_dedup", f3a)
+
+    var docx_cand = find_cand(cands3, "office-docx")
+    files3.set_str("C:\\miss\\office-docx\\SKILL.md", JsVal.of_str("---\ndescription: [unclosed\n---\n\nBroken.\n"))
+    var after_break = settle_val(call_2(gp(p3.share(), "get"), p3.share(), docx_cand.share(), JsVal.of_object()))
+    var inv_count = gp(st3, "invalidations").as_int()
+    files3.set_str("C:\\miss\\office-docx\\SKILL.md", JsVal.of_str("---\ndescription: recovered\n---\n\nRecovered.\n"))
+    var after_recover = settle_val(call_2(gp(p3.share(), "get"), p3, docx_cand, JsVal.of_object()))
+    var rec_ok = after_recover.tag() != TAG_UNDEF && starts_with(gp(after_recover, "content").as_str(), "Recovered.")
+    var f3b = JsVal.of_object()
+    f3b.set_str("afterBreakUndef", JsVal.of_bool(after_break.tag() == TAG_UNDEF))
+    f3b.set_str("invCount", JsVal.of_int(inv_count))
+    f3b.set_str("afterRecoverOk", JsVal.of_bool(rec_ok))
+    emit_trace(c3, 2, "invalidate_and_recover", f3b)
+    print("CASE_PASS|" + c3)
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
