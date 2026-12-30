@@ -102,6 +102,9 @@ async function case1PolicyRules(): Promise<void> {
     maxUrlLength: WEB_FETCH_MAX_URL_LENGTH,
     parsedOrigin: parsed.origin,
     parsedPathname: parsed.pathname,
+    trailingSlashPath: parseFetchUrl('https://example.com/dir/').pathname,
+    dotSlashPath: parseFetchUrl('https://example.com/a/./').pathname,
+    dotDotSlashPath: parseFetchUrl('https://example.com/a/b/../').pathname,
     parsedSearch: parsed.search,
     parsedHash: parsed.hash,
     parsedPort: parsed.port,
@@ -232,6 +235,16 @@ async function case2ProviderFetchAndRedirects(): Promise<void> {
       res.end('x')
       return
     }
+    if (path === '/dir/') {
+      res.writeHead(302, { location: 'sub' })
+      res.end()
+      return
+    }
+    if (path === '/dir/sub') {
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('in-dir')
+      return
+    }
     if (path === '/r1') {
       res.writeHead(302, { location: `${base}/r2` })
       res.end()
@@ -332,6 +345,7 @@ async function case2ProviderFetchAndRedirects(): Promise<void> {
     })
 
     const rRedir = await prov.fetch({ url: `${base}/r1` })
+    const rDirRedir = await prov.fetch({ url: `${base}/dir/` })
     const crossCode = await asyncErrCode(() => prov.fetch({ url: `${base}/cross` }))
     const noLoc = await asyncErrInfo(() => prov.fetch({ url: `${base}/noloc` }))
     const credRedirCode = await asyncErrCode(() => prov.fetch({ url: `${base}/cred-redir` }))
@@ -345,6 +359,8 @@ async function case2ProviderFetchAndRedirects(): Promise<void> {
       step: 2,
       redirPath: new URL(rRedir.url).pathname,
       redirContent: rRedir.body.content,
+      dirRedirPath: new URL(rDirRedir.url).pathname,
+      dirRedirContent: rDirRedir.body.content,
       crossCode,
       noLocCode: noLoc.code,
       noLocHas302: noLoc.message.includes('HTTP 302'),
