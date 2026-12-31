@@ -1,0 +1,237 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` credential templates mirrored from
+// `packages/mcp/mcp-client/src/templates.ts`
+// (blob 3a919bb80ff0aea1e23354bc20f5e256e05a3598) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use diagnostic.mcp_local_error_create
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Type marker for `MissingTemplateValue`.
+pub type MissingTemplateValue {
+    pub js_val JsVal
+}
+
+/// Construct a `MissingTemplateValue` error (`extends McpLocalError`).
+pub fn missing_template_value_create(message Str) JsVal {
+    var e = mcp_local_error_create(message)
+    e.set_str("name", JsVal.of_str("MissingTemplateValue"))
+    e.set_str("__isMissingTemplateValue", JsVal.of_bool(true))
+    return e
+}
+
+fn tm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tm_is_ident_start(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
+}
+
+fn tm_is_ident_cont(cp int) bool {
+    return tm_is_ident_start(cp) || (cp >= 48 && cp <= 57)
+}
+
+fn tm_is_valid_ref(ref Str) bool {
+    if ref.len() == 0 { return false }
+    if !tm_is_ident_start(ref.char_at(0).to_codepoint()) { return false }
+    var i = 1
+    while i < ref.len() {
+        if !tm_is_ident_cont(ref.char_at(i).to_codepoint()) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn tm_parse_token_name(token Str) Str {
+    // Expect exact `${credential:<IDENT>}`
+    var prefix = "${credential:"
+    if token.len() <= prefix.len() + 1 { return "" }
+    if token.slice(0, prefix.len()).to(Str) != prefix { return "" }
+    if token.char_at(token.len() - 1).to_codepoint() != 125 { return "" }
+    var name = token.slice(prefix.len(), token.len() - 1).to(Str)
+    if tm_is_valid_ref(name.clone()) { return name }
+    return ""
+}
+
+fn tm_scan_suspects(value Str) List<Str> {
+    var out = List<Str>.new()
+    var n = value.len()
+    var i = 0
+    while i + 1 < n {
+        if value.char_at(i).to_codepoint() == 36 && value.char_at(i + 1).to_codepoint() == 123 {
+            var j = i + 2
+            var found = -1
+            while j < n {
+                if value.char_at(j).to_codepoint() == 125 {
+                    found = j
+                    break
+                }
+                j = j + 1
+            }
+            if found >= 0 {
+                out.push(value.slice(i, found + 1).to(Str))
+                i = found + 1
+                continue
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn tm_find_valid_tokens(value Str) List<JsVal> {
+    // Returns array of { start, end, name } matching /\$\{credential:([A-Za-z_][A-Za-z0-9_]*)\}/g
+    var out = List<JsVal>.new()
+    var prefix = "${credential:"
+    var plen = prefix.len()
+    var n = value.len()
+    var i = 0
+    while i + plen < n {
+        if value.slice(i, i + plen).to(Str) == prefix {
+            var j = i + plen
+            if j < n && tm_is_ident_start(value.char_at(j).to_codepoint()) {
+                j = j + 1
+                while j < n && tm_is_ident_cont(value.char_at(j).to_codepoint()) {
+                    j = j + 1
+                }
+                if j < n && value.char_at(j).to_codepoint() == 125 {
+                    var tok = JsVal.of_object()
+                    tok.set_str("start", JsVal.of_int(i))
+                    tok.set_str("end", JsVal.of_int(j + 1))
+                    tok.set_str("name", JsVal.of_str(value.slice(i + plen, j).to(Str)))
+                    out.push(tok)
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Extract referenced credential names in template order (`credentialRefsIn`).
+pub fn credential_refs_in(value Str) List<Str> {
+    var toks = tm_find_valid_tokens(value)
+    var out = List<Str>.new()
+    var i = 0
+    while i < toks.len() {
+        out.push(tm_gp(toks.get(i).share(), "name").as_str())
+        i = i + 1
+    }
+    return out
+}
+
+/// Reject a string whose `${...}` occurrences are not all well-formed template tokens (`assertTemplateSyntax`).
+pub fn assert_template_syntax(value Str, where Str) void {
+    var suspects = tm_scan_suspects(value)
+    var i = 0
+    while i < suspects.len() {
+        var occ = suspects.get(i).clone()
+        if tm_parse_token_name(occ.clone()).len() == 0 {
+            throw_plain_error("Error", where + ": \"" + occ + "\" is not a template token — use ${credential:REF}")
+        }
+        i = i + 1
+    }
+}
+
+fn tm_step(st JsVal) JsVal {
+    var tokens = tm_gp(st.share(), "tokens")
+    var idx = tm_gp(st.share(), "idx").as_int()
+    var value = tm_gp(st.share(), "value").as_str()
+    var cursor = tm_gp(st.share(), "cursor").as_int()
+    var out = tm_gp(st.share(), "out").as_str()
+    if idx >= tokens.arr_len() {
+        return promise_resolve(JsVal.of_str(out + value.slice(cursor, value.len()).to(Str)))
+    }
+    var tok = tokens.arr_get(idx)
+    var name = tm_gp(tok.share(), "name").as_str()
+    var cred_fn = tm_gp(st.share(), "credential")
+    var ca = List<JsVal>.new()
+    ca.push(JsVal.of_str(name))
+    var cp = proxy_apply(cred_fn, JsVal.of_undefined(), ca)
+    return promise_then(cp, tm_mk_cb("after_lookup", st), JsVal.of_undefined())
+}
+
+fn tm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "after_lookup" {
+        var resolved = JsVal.of_undefined()
+        if args.len() > 0 { resolved = args.get(0).share() }
+        var tokens = tm_gp(st.share(), "tokens")
+        var idx = tm_gp(st.share(), "idx").as_int()
+        var tok = tokens.arr_get(idx)
+        var name = tm_gp(tok.share(), "name").as_str()
+        if resolved.tag() == TAG_UNDEF {
+            var where = tm_gp(st, "where").as_str()
+            var msg = where + ": credential \"" + name + "\" is not configured — store it through the credential seam or remove the ${credential:" + name + "} template"
+            return promise_reject(missing_template_value_create(msg))
+        }
+        var value = tm_gp(st.share(), "value").as_str()
+        var cursor = tm_gp(st.share(), "cursor").as_int()
+        var start = tm_gp(tok.share(), "start").as_int()
+        var end = tm_gp(tok, "end").as_int()
+        var out = tm_gp(st.share(), "out").as_str()
+        var rstr = ""
+        if resolved.tag() == TAG_STR { rstr = resolved.as_str() }
+        st.set_str("out", JsVal.of_str(out + value.slice(cursor, start).to(Str) + rstr))
+        st.set_str("cursor", JsVal.of_int(end))
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        return tm_step(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type TmCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tm_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TmCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn tm_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TmCb { op: op, st: st })
+}
+
+/// Resolve every `${credential:REF}` token in one string (`resolveTemplateString`).
+pub fn resolve_template_string(value Str, where Str, credential JsVal) JsVal {
+    var toks_list = tm_find_valid_tokens(value.clone())
+    var toks = JsVal.of_array()
+    var i = 0
+    while i < toks_list.len() {
+        toks.arr_push(toks_list.get(i).share())
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("value", JsVal.of_str(value))
+    st.set_str("where", JsVal.of_str(where))
+    st.set_str("credential", credential)
+    st.set_str("tokens", toks)
+    st.set_str("idx", JsVal.of_int(0))
+    st.set_str("cursor", JsVal.of_int(0))
+    st.set_str("out", JsVal.of_str(""))
+    return tm_step(st)
+}

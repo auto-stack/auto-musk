@@ -1,0 +1,115 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` server context mirrored from
+// `packages/mcp/mcp-client/src/server-context.ts`
+// (blob b0ba4ccd78883ac4730c3facc35b7e4b609c7fd6) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Type marker for `ServerContext`.
+pub type ServerContext {
+    pub raw JsVal
+}
+
+fn sc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sc_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    var inner = JsVal.of_undefined()
+    if args.len() > 0 { inner = args.get(0).share() }
+    var server = sc_gp(st.share(), "server").as_str()
+    var conn = sc_gp(st, "connection")
+    if op == "inject_mcp_resources" {
+        var mr = sc_gp(inner, "mcpResources")
+        var rf = sc_gp(mr.share(), "register")
+        if rf.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(server))
+            a.push(sc_gp(conn, "resources"))
+            var _r = proxy_apply(rf, mr, a)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "inject_system_prompt" {
+        var sp = sc_gp(inner, "systemPrompt")
+        var gof = sc_gp(sp.share(), "getSectionOrder")
+        var order = JsVal.of_int(0)
+        if gof.tag() == TAG_FUNC {
+            var oa = List<JsVal>.new()
+            oa.push(JsVal.of_str("MCP_SERVERS"))
+            order = proxy_apply(gof, sp.share(), oa)
+        }
+        var sec = JsVal.of_object()
+        sec.set_str("name", JsVal.of_str("mcp:" + server))
+        sec.set_str("order", order)
+        sec.set_str("interpolate", JsVal.of_bool(false))
+        sec.set_str("text", sc_mk_cb("read_instructions", conn))
+        var sf = sc_gp(sp.share(), "section")
+        if sf.tag() == TAG_FUNC {
+            var sa = List<JsVal>.new()
+            sa.push(sec)
+            var _r = proxy_apply(sf, sp, sa)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "read_instructions" {
+        var inf = sc_gp(st.share(), "instructions")
+        if inf.tag() == TAG_FUNC {
+            return proxy_apply(inf, st, List<JsVal>.new())
+        }
+        return JsVal.of_str("")
+    }
+    return JsVal.of_undefined()
+}
+
+type ScCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sc_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ScCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ScCb { op: op, st: st })
+}
+
+/// Contribute server context to `mcpResources` and `systemPrompt` (`registerServerContext`).
+pub fn register_server_context(ctx JsVal, server Str, connection JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("server", JsVal.of_str(server))
+    st.set_str("connection", connection)
+    var inj = sc_gp(ctx.share(), "inject")
+    if inj.tag() != TAG_FUNC { return }
+
+    var deps1 = JsVal.of_array()
+    deps1.arr_push(JsVal.of_str("mcpResources"))
+    var a1 = List<JsVal>.new()
+    a1.push(deps1)
+    a1.push(sc_mk_cb("inject_mcp_resources", st.share()))
+    var _r1 = proxy_apply(inj.share(), ctx.share(), a1)
+
+    var deps2 = JsVal.of_array()
+    deps2.arr_push(JsVal.of_str("systemPrompt"))
+    var a2 = List<JsVal>.new()
+    a2.push(deps2)
+    a2.push(sc_mk_cb("inject_system_prompt", st))
+    var _r2 = proxy_apply(inj, ctx, a2)
+}

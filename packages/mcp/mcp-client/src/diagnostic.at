@@ -1,0 +1,208 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` diagnostics mirrored from
+// `packages/mcp/mcp-client/src/diagnostic.ts`
+// (blob 860c4eece2f2c9193deda89553947a5cb4a9ef7d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.proxy_get
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const REDACTED Str = "[redacted]"
+
+/// Type marker for `McpLocalError`.
+pub type McpLocalError {
+    pub js_val JsVal
+}
+
+/// Construct a local error whose message contains no expanded configuration or upstream text.
+pub fn mcp_local_error_create(message Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("McpLocalError"))
+    e.set_str("message", JsVal.of_str(message))
+    e.set_str("__isMcpLocalError", JsVal.of_bool(true))
+    e.set_str("__isError", JsVal.of_bool(true))
+    return e
+}
+
+fn dg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dg_replace_all(hay Str, needle Str, repl Str) Str {
+    var nn = needle.len()
+    if nn == 0 { return hay }
+    var hn = hay.len()
+    if nn > hn { return hay }
+    var out = ""
+    var i = 0
+    while i < hn {
+        if i <= hn - nn && hay.slice(i, i + nn).to(Str) == needle {
+            out = out + repl
+            i = i + nn
+        } else {
+            out = out + hay.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn dg_sort_desc(items List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < items.len() {
+        out.push(items.get(i).clone())
+        i = i + 1
+    }
+    var n = out.len()
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            if out.get(b).len() > out.get(a).len() {
+                var tmp = out.get(a).clone()
+                out.set(a, out.get(b).clone())
+                out.set(b, tmp.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return out
+}
+
+/// Replace every occurrence of known secret values, longest first (`redactSecrets`).
+pub fn redact_secrets(text Str, secrets List<Str>) Str {
+    var sorted = dg_sort_desc(secrets)
+    var out = text
+    var i = 0
+    while i < sorted.len() {
+        var s = sorted.get(i).clone()
+        if s.len() > 0 {
+            out = dg_replace_all(out, s, REDACTED)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn dg_is_error(v JsVal) bool {
+    if v.tag() != TAG_OBJECT { return false }
+    var flag = dg_gp(v.share(), "__isError")
+    if flag.tag() == TAG_BOOL && flag.as_bool() {
+        return true
+    }
+    var name_v = dg_gp(v.share(), "name")
+    var msg_v = dg_gp(v, "message")
+    if name_v.tag() == TAG_STR && msg_v.tag() == TAG_STR {
+        return true
+    }
+    return false
+}
+
+fn dg_val_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_FLOAT { return v.as_f64().to(Str) }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_UNDEF { return "undefined" }
+    if dg_is_error(v.share()) {
+        var nv = dg_gp(v.share(), "name")
+        var mv = dg_gp(v, "message")
+        var name = "Error"
+        if nv.tag() == TAG_STR && nv.as_str().len() > 0 { name = nv.as_str() }
+        var msg = ""
+        if mv.tag() == TAG_STR { msg = mv.as_str() }
+        if msg.len() == 0 { return name }
+        return name + ": " + msg
+    }
+    return "[object Object]"
+}
+
+fn dg_segment_of(v JsVal) Str {
+    if !dg_is_error(v.share()) {
+        return dg_val_to_str(v)
+    }
+    var nv = dg_gp(v.share(), "name")
+    var mv = dg_gp(v.share(), "message")
+    var name = "Error"
+    if nv.tag() == TAG_STR { name = nv.as_str() }
+    var msg = ""
+    if mv.tag() == TAG_STR { msg = mv.as_str() }
+    var base = ""
+    if name == "Error" || msg.len() == 0 {
+        if msg.len() == 0 {
+            base = name
+        } else {
+            base = msg
+        }
+    } else {
+        base = name + ": " + msg
+    }
+    if base.len() > 0 && base != "Error" {
+        return base
+    }
+    var code = dg_gp(v, "code")
+    if code.tag() == TAG_STR {
+        return code.as_str()
+    }
+    return name
+}
+
+fn dg_seen_has(seen List<JsVal>, candidate JsVal) bool {
+    var i = 0
+    while i < seen.len() {
+        if js_strict_equal(seen.get(i).share(), candidate.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Flatten an error and its `cause` chain into `outer, cause: inner, ...` (`describeError`).
+pub fn describe_error(error JsVal) Str {
+    var seen = List<JsVal>.new()
+    var segments = List<Str>.new()
+    var cur = error.share()
+    while !is_nullable(cur.share()) && !dg_seen_has(seen, cur.share()) {
+        seen.push(cur.share())
+        if segments.len() == 0 && dg_is_error(cur.share()) {
+            segments.push(dg_val_to_str(cur.share()))
+        } else {
+            segments.push(dg_segment_of(cur.share()))
+        }
+        if dg_is_error(cur.share()) {
+            cur = dg_gp(cur, "cause")
+        } else {
+            cur = JsVal.of_undefined()
+        }
+    }
+    if segments.len() == 0 {
+        return dg_val_to_str(error)
+    }
+    var out = segments.get(0).clone()
+    var i = 1
+    while i < segments.len() {
+        out = out + ", cause: " + segments.get(i).clone()
+        i = i + 1
+    }
+    return out
+}

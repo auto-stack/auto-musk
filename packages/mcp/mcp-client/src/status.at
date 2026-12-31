@@ -1,0 +1,255 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` Fiber-keyed status cell mirrored from
+// `packages/mcp/mcp-client/src/status.ts`
+// (blob d0d36314e9bbb20fc7a850619664ad2896bb2d24) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Type marker for `McpConnectionStatusHandle`.
+pub type McpConnectionStatusHandle {
+    pub js_val JsVal
+}
+
+/// Type marker for `McpStatusCell`.
+pub type McpStatusCell {
+    pub js_val JsVal
+}
+
+var _status_fibers List<JsVal> = List<JsVal>.new()
+var _status_cells List<JsVal> = List<JsVal>.new()
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_warn(cell_st JsVal, msg Str, err JsVal) void {
+    var wf = st_gp(cell_st, "warn")
+    if wf.tag() != TAG_FUNC { return }
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(msg))
+    a.push(err)
+    var _r = proxy_apply(wf, JsVal.of_undefined(), a)
+}
+
+fn st_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "current" {
+        return st_gp(st, "value")
+    }
+    if op == "closure" {
+        return st_gp(st, "closeResult")
+    }
+    if op == "opened" {
+        var r = JsVal.of_object()
+        r.set_str("closeConfirmed", JsVal.of_bool(false))
+        st.set_str("closeResult", r)
+        return JsVal.of_undefined()
+    }
+    if op == "record_closure" {
+        if args.len() > 0 {
+            st.set_str("closeResult", args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "detach" {
+        st.set_str("listeners", JsVal.of_array())
+        return JsVal.of_undefined()
+    }
+    if op == "set_warning_sink" {
+        if args.len() > 0 {
+            st.set_str("warn", args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_change" {
+        var cb = JsVal.of_undefined()
+        if args.len() > 0 { cb = args.get(0).share() }
+        var ls = st_gp(st.share(), "listeners")
+        var exists = false
+        var li = 0
+        while li < ls.arr_len() {
+            if js_strict_equal(ls.arr_get(li), cb.share()) {
+                exists = true
+                break
+            }
+            li = li + 1
+        }
+        if !exists {
+            ls.arr_push(cb.share())
+        }
+        var dst = JsVal.of_object()
+        dst.set_str("st", st)
+        dst.set_str("cb", cb)
+        return st_mk_cb("dispose_listener", dst)
+    }
+    if op == "dispose_listener" {
+        var cell_st = st_gp(st.share(), "st")
+        var target = st_gp(st, "cb")
+        var ls = st_gp(cell_st.share(), "listeners")
+        var next = JsVal.of_array()
+        var i = 0
+        while i < ls.arr_len() {
+            var item = ls.arr_get(i)
+            if !js_strict_equal(item.share(), target.share()) {
+                next.arr_push(item)
+            }
+            i = i + 1
+        }
+        cell_st.set_str("listeners", next)
+        return JsVal.of_undefined()
+    }
+    if op == "update" {
+        var next_v = JsVal.of_undefined()
+        if args.len() > 0 { next_v = args.get(0).share() }
+        st.set_str("value", next_v.share())
+        var ls = st_gp(st.share(), "listeners")
+        var snap = JsVal.of_array()
+        var si = 0
+        while si < ls.arr_len() {
+            snap.arr_push(ls.arr_get(si))
+            si = si + 1
+        }
+        var i = 0
+        while i < snap.arr_len() {
+            var cb = snap.arr_get(i)
+            if cb.tag() == TAG_FUNC {
+                var threw = false
+                var err_v = JsVal.of_undefined()
+                var ret = JsVal.of_undefined()
+                try {
+                    var ca = List<JsVal>.new()
+                    ca.push(next_v.share())
+                    ret = proxy_apply(cb, JsVal.of_undefined(), ca)
+                } catch m {
+                    threw = true
+                    err_v = take_thrown_val(m)
+                }
+                if threw {
+                    st_warn(st.share(), "an onChange status observer failed", err_v)
+                } else if ret.tag() == TAG_OBJECT && st_gp(ret.share(), "then").tag() == TAG_FUNC {
+                    var _pt = promise_then(
+                        promise_resolve(ret),
+                        st_mk_cb("noop", st.share()),
+                        st_mk_cb("on_async_warn", st.share())
+                    )
+                }
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_async_warn" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        st_warn(st, "an onChange status observer failed", err)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type StCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return st_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn st_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), StCb { op: op, st: st })
+}
+
+/// Construct a writable `McpStatusCell`.
+pub fn mcp_status_cell_create(warn JsVal) JsVal {
+    var init_v = JsVal.of_object()
+    init_v.set_str("state", JsVal.of_str("connecting"))
+    init_v.set_str("attempt", JsVal.of_int(0))
+
+    var init_c = JsVal.of_object()
+    init_c.set_str("closeConfirmed", JsVal.of_bool(true))
+
+    var st = JsVal.of_object()
+    st.set_str("value", init_v)
+    st.set_str("closeResult", init_c)
+    st.set_str("listeners", JsVal.of_array())
+    st.set_str("warn", warn)
+
+    var cell = JsVal.of_object()
+    cell.set_str("current", st_mk_cb("current", st.share()))
+    cell.set_str("closure", st_mk_cb("closure", st.share()))
+    cell.set_str("opened", st_mk_cb("opened", st.share()))
+    cell.set_str("recordClosure", st_mk_cb("record_closure", st.share()))
+    cell.set_str("detach", st_mk_cb("detach", st.share()))
+    cell.set_str("setWarningSink", st_mk_cb("set_warning_sink", st.share()))
+    cell.set_str("onChange", st_mk_cb("on_change", st.share()))
+    cell.set_str("update", st_mk_cb("update", st))
+    return cell
+}
+
+fn st_find_cell(fiber JsVal) int {
+    var i = 0
+    while i < _status_fibers.len() {
+        if js_strict_equal(_status_fibers.get(i).share(), fiber.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Create or reuse a Fiber's status cell without discarding prior cleanup results (`registerStatusCell`).
+pub fn register_status_cell(fiber JsVal, warn JsVal) JsVal {
+    var idx = st_find_cell(fiber.share())
+    if idx >= 0 {
+        var existing = _status_cells.get(idx).share()
+        var sf = st_gp(existing.share(), "setWarningSink")
+        if sf.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(warn)
+            var _r = proxy_apply(sf, existing.share(), a)
+        }
+        return existing
+    }
+    var cell = mcp_status_cell_create(warn)
+    _status_fibers.push(fiber)
+    _status_cells.push(cell.share())
+    return cell
+}
+
+/// Look up status through an actual Fiber or the handle returned by `ctx.plugin()` (`connectionStatusIn`).
+pub fn connection_status_in(fiber JsVal) JsVal {
+    var target = fiber.share()
+    var ctx_v = st_gp(fiber.share(), "ctx")
+    if ctx_v.tag() == TAG_OBJECT {
+        var inner_f = st_gp(ctx_v, "fiber")
+        if !is_nullable(inner_f.share()) {
+            target = inner_f
+        }
+    }
+    var idx = st_find_cell(target)
+    if idx >= 0 {
+        return _status_cells.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}

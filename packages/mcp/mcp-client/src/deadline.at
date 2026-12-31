@@ -1,0 +1,190 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` shared settlement deadline mirrored from
+// `packages/mcp/mcp-client/src/deadline.ts`
+// (blob 4cb5d83d40b7632f522a1663d638cd6ae09a6b09) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Timer scheduling is delegated to an optional injectable host seam (`mcp_client_set_host`
+// with `setTimeout(fn, ms)` / `clearTimeout(handle)`), defaulting to no-op handles for
+// deterministic pure-Auto testing.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use diagnostic.mcp_local_error_create
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+var _mcp_host_box List<JsVal> = List<JsVal>.new()
+
+/// Override optional MCP host hooks (`setTimeout`, `clearTimeout`, `createTransport`, `now`).
+pub fn mcp_client_set_host(host JsVal) void {
+    _mcp_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _mcp_host_box.push(host.move)
+    }
+}
+
+/// Reset optional MCP host hooks.
+pub fn mcp_client_reset_host() void {
+    _mcp_host_box = List<JsVal>.new()
+}
+
+/// Read the active MCP host seam object.
+pub fn mcp_client_get_host() JsVal {
+    if _mcp_host_box.len() > 0 {
+        return _mcp_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn dl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dl_ensure_error(v JsVal) JsVal {
+    if v.tag() == TAG_OBJECT {
+        var n = dl_gp(v.share(), "name")
+        var m = dl_gp(v.share(), "message")
+        if n.tag() == TAG_STR && m.tag() == TAG_STR {
+            return v
+        }
+    }
+    var msg = ""
+    if v.tag() == TAG_STR { msg = v.as_str() }
+    else if v.tag() == TAG_INT { msg = v.as_int().to(Str) }
+    else if v.tag() == TAG_FLOAT { msg = v.as_f64().to(Str) }
+    else if v.tag() == TAG_BOOL {
+        if v.as_bool() { msg = "true" } else { msg = "false" }
+    } else if v.tag() == 1 {
+        msg = "null"
+    } else if v.tag() == 0 {
+        msg = "undefined"
+    } else {
+        msg = "[object Object]"
+    }
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    e.set_str("__isError", JsVal.of_bool(true))
+    return e
+}
+
+fn dl_clear_timer(timer JsVal) void {
+    if is_nullable(timer.share()) { return }
+    var host = mcp_client_get_host()
+    var cf = dl_gp(host.share(), "clearTimeout")
+    if cf.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(timer)
+        var _r = proxy_apply(cf, host, a)
+    }
+}
+
+fn dl_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    var settled_v = dl_gp(st.share(), "settled")
+    var already = settled_v.tag() == TAG_BOOL && settled_v.as_bool()
+    if already {
+        return JsVal.of_undefined()
+    }
+    st.set_str("settled", JsVal.of_bool(true))
+    if op == "on_timeout" {
+        var msg = dl_gp(st.share(), "message").as_str()
+        var rej = dl_gp(st, "reject")
+        if rej.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(mcp_local_error_create(msg))
+            var _r = proxy_apply(rej, JsVal.of_undefined(), a)
+        }
+        return JsVal.of_undefined()
+    }
+    dl_clear_timer(dl_gp(st.share(), "timer"))
+    if op == "on_ok" {
+        var res = dl_gp(st, "resolve")
+        if res.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            if args.len() > 0 { a.push(args.get(0).share()) } else { a.push(JsVal.of_undefined()) }
+            var _r = proxy_apply(res, JsVal.of_undefined(), a)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var rej = dl_gp(st, "reject")
+        if rej.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(dl_ensure_error(err))
+            var _r = proxy_apply(rej, JsVal.of_undefined(), a)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type DlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dl_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn dl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), DlCb { op: op, st: st })
+}
+
+/// Settle with `promise`, or reject with `timeout_message` once `remaining_ms` elapses (`withDeadline`).
+pub fn with_deadline(promise JsVal, remaining_ms int, timeout_message Str) JsVal {
+    var clamped = remaining_ms
+    if clamped < 1 { clamped = 1 }
+    var pwr = promise_with_resolvers()
+    var out_p = dl_gp(pwr.share(), "promise")
+    var st = JsVal.of_object()
+    st.set_str("settled", JsVal.of_bool(false))
+    st.set_str("message", JsVal.of_str(timeout_message))
+    st.set_str("timer", JsVal.of_undefined())
+    st.set_str("resolve", dl_gp(pwr.share(), "resolve"))
+    st.set_str("reject", dl_gp(pwr, "reject"))
+
+    var host = mcp_client_get_host()
+    var stf = dl_gp(host.share(), "setTimeout")
+    if stf.tag() == TAG_FUNC {
+        var sa = List<JsVal>.new()
+        sa.push(dl_mk_cb("on_timeout", st.share()))
+        sa.push(JsVal.of_int(clamped))
+        var handle = proxy_apply(stf, host, sa)
+        st.set_str("timer", handle.share())
+        if handle.tag() == TAG_OBJECT {
+            var uf = dl_gp(handle.share(), "unref")
+            if uf.tag() == TAG_FUNC {
+                var _u = proxy_apply(uf, handle, List<JsVal>.new())
+            }
+        }
+    }
+    var _pt = promise_then(
+        promise,
+        dl_mk_cb("on_ok", st.share()),
+        dl_mk_cb("on_err", st)
+    )
+    return out_p
+}

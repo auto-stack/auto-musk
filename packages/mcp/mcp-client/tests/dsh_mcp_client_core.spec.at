@@ -1,0 +1,252 @@
+// Behavioral parity spec for PLAN-252 (`@deepseek-ai/dsh-mcp-client` Slice 1/2).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_mcp_client.diagnostic.describe_error
+use dsh_mcp_client.diagnostic.redact_secrets
+use dsh_mcp_client.templates.assert_template_syntax
+use dsh_mcp_client.templates.credential_refs_in
+use dsh_mcp_client.templates.resolve_template_string
+use dsh_mcp_client.status.mcp_status_cell_create
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn make_err(name Str, message Str, cause JsVal) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str(name))
+    e.set_str("message", JsVal.of_str(message))
+    e.set_str("cause", cause)
+    e.set_str("__isError", JsVal.of_bool(true))
+    return e
+}
+
+fn dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "lookup_cred" {
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { name = args.get(0).as_str() }
+        if name == "API_TOKEN" { return cordis.index.promise_resolve(JsVal.of_str("sec-1")) }
+        if name == "REGION" { return cordis.index.promise_resolve(JsVal.of_str("us-east")) }
+        return cordis.index.promise_resolve(JsVal.of_undefined())
+    }
+    if op == "push_warn" {
+        if args.len() > 0 { st.arr_push(args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "push_state" {
+        if args.len() > 0 { st.arr_push(gp(args.get(0).share(), "state")) }
+        return JsVal.of_undefined()
+    }
+    if op == "throw_obs" {
+        cordis.index.throw_plain_error("Error", "observer boom")
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type McpCoreSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = McpCoreSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), McpCoreSpecCb { op: op, st: st })
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn case_1_diagnostics() void {
+    var c = "case_1_diagnostics"
+    var inner = make_err("RangeError", "depth", JsVal.of_undefined())
+    var middle = make_err("Error", "middle", inner)
+    var outer = make_err("Error", "outer", middle)
+
+    var agg = make_err("Error", "", JsVal.of_undefined())
+    agg.set_str("code", JsVal.of_str("ECONNREFUSED"))
+    var fetch_err = make_err("TypeError", "fetch failed", agg)
+
+    var a = make_err("Error", "a", JsVal.of_undefined())
+    var b = make_err("Error", "b", a.share())
+    a.set_str("cause", b)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("nested", JsVal.of_str(describe_error(outer)))
+    f1.set_str("syscall", JsVal.of_str(describe_error(fetch_err)))
+    f1.set_str("cycle", JsVal.of_str(describe_error(a)))
+    f1.set_str("undef", JsVal.of_str(describe_error(JsVal.of_undefined())))
+    f1.set_str("nil", JsVal.of_str(describe_error(JsVal.of_null())))
+    emit(c, 1, "describe_error", f1)
+
+    var secs = List<Str>.new()
+    secs.push("token")
+    secs.push("token-long")
+    var f2 = JsVal.of_object()
+    f2.set_str("redacted", JsVal.of_str(redact_secrets("token token-long token", secs)))
+    f2.set_str("plain", JsVal.of_str(redact_secrets("plain", List<Str>.new())))
+    emit(c, 2, "redact_secrets", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_templates() void {
+    var c = "case_2_templates"
+    var refs_list = credential_refs_in("Bearer ${credential:API_TOKEN}/${credential:REGION}")
+    var refs_arr = JsVal.of_array()
+    var i = 0
+    while i < refs_list.len() {
+        refs_arr.arr_push(JsVal.of_str(refs_list.get(i).clone()))
+        i = i + 1
+    }
+    var bad_msg = ""
+    try {
+        assert_template_syntax("${x${credential:A}", "mcp-client(demo)")
+    } catch m {
+        bad_msg = err_msg(take_thrown_val(m))
+    }
+
+    var rp = resolve_template_string(
+        "Bearer ${credential:API_TOKEN} (${credential:REGION})",
+        "headers.Authorization",
+        mk_cb("lookup_cred", JsVal.of_object())
+    )
+    drain_microtasks()
+    var resolved = promise_value(rp)
+
+    var mp = resolve_template_string(
+        "${credential:NOPE}",
+        "url",
+        mk_cb("lookup_cred", JsVal.of_object())
+    )
+    drain_microtasks()
+    var missing_msg = err_msg(promise_reason(mp))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("refs", refs_arr)
+    f1.set_str("rejectedBadSyntax", JsVal.of_bool(str_contains(bad_msg, "is not a template token")))
+    emit(c, 1, "refs_and_syntax", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("resolved", resolved)
+    f2.set_str("missingHasName", JsVal.of_bool(str_contains(missing_msg, "credential \"NOPE\" is not configured")))
+    emit(c, 2, "resolve", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_status_cell() void {
+    var c = "case_3_status_cell"
+    var warnings = JsVal.of_array()
+    var seen = JsVal.of_array()
+    var cell = mcp_status_cell_create(mk_cb("push_warn", warnings.share()))
+    var init_state = gp(proxy_apply(gp(cell.share(), "current"), cell.share(), List<JsVal>.new()), "state")
+    var init_conf = gp(proxy_apply(gp(cell.share(), "closure"), cell.share(), List<JsVal>.new()), "closeConfirmed")
+    var _op = proxy_apply(gp(cell.share(), "opened"), cell.share(), List<JsVal>.new())
+    var open_conf = gp(proxy_apply(gp(cell.share(), "closure"), cell.share(), List<JsVal>.new()), "closeConfirmed")
+
+    var o1 = List<JsVal>.new()
+    o1.push(mk_cb("push_state", seen.share()))
+    var disp = proxy_apply(gp(cell.share(), "onChange"), cell.share(), o1)
+    var o2 = List<JsVal>.new()
+    o2.push(mk_cb("throw_obs", JsVal.of_object()))
+    var _d2 = proxy_apply(gp(cell.share(), "onChange"), cell.share(), o2)
+
+    var s1 = JsVal.of_object()
+    s1.set_str("state", JsVal.of_str("connected"))
+    s1.set_str("toolCount", JsVal.of_int(2))
+    s1.set_str("connectedAt", JsVal.of_int(100))
+    var u1 = List<JsVal>.new()
+    u1.push(s1)
+    var _ru1 = proxy_apply(gp(cell.share(), "update"), cell.share(), u1)
+
+    var _rd = proxy_apply(disp, JsVal.of_undefined(), List<JsVal>.new())
+    var rc = JsVal.of_object()
+    rc.set_str("closeConfirmed", JsVal.of_bool(true))
+    var rca = List<JsVal>.new()
+    rca.push(rc.share())
+    var _rrc = proxy_apply(gp(cell.share(), "recordClosure"), cell.share(), rca)
+
+    var s2 = JsVal.of_object()
+    s2.set_str("state", JsVal.of_str("closed"))
+    s2.set_str("result", rc)
+    var u2 = List<JsVal>.new()
+    u2.push(s2)
+    var _ru2 = proxy_apply(gp(cell.share(), "update"), cell.share(), u2)
+    var final_conf = gp(proxy_apply(gp(cell.share(), "closure"), cell, List<JsVal>.new()), "closeConfirmed")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("initialState", init_state)
+    f1.set_str("initialConfirmed", init_conf)
+    f1.set_str("openedConfirmed", open_conf)
+    f1.set_str("finalConfirmed", final_conf)
+    emit(c, 1, "transitions", f1)
+
+    var wmsg = JsVal.of_str("")
+    if warnings.arr_len() > 0 { wmsg = warnings.arr_get(0) }
+    var f2 = JsVal.of_object()
+    f2.set_str("seen", seen)
+    f2.set_str("warnCount", JsVal.of_int(warnings.arr_len()))
+    f2.set_str("warnMsg", wmsg)
+    emit(c, 2, "observers", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_diagnostics()
+    case_2_templates()
+    case_3_status_cell()
+    print("ALL_SPEC_PASS|3")
+}

@@ -1,0 +1,27 @@
+# PLAN-252 — `@deepseek-ai/dsh-mcp-client` Slice 1/2 (9/13 Core Files)
+
+- **Status**: In Progress (`plan-252-dev`)
+- **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
+- **Package**: `@deepseek-ai/dsh-mcp-client` (Slice 1/2; remaining 4 files in `PLAN-253`)
+- **Depends On**: `027`, `082` (`dsh-subprocess`), `dsh-timeout`
+
+## Scope
+Port 9/13 core files:
+- `src/types.ts` → `packages/mcp/mcp-client/src/types.at`
+- `src/diagnostic.ts` → `packages/mcp/mcp-client/src/diagnostic.at`
+- `src/deadline.ts` → `packages/mcp/mcp-client/src/deadline.at`
+- `src/templates.ts` → `packages/mcp/mcp-client/src/templates.at`
+- `src/server-context.ts` → `packages/mcp/mcp-client/src/server_context.at`
+- `src/credentials.ts` → `packages/mcp/mcp-client/src/credentials.at`
+- `src/status.ts` → `packages/mcp/mcp-client/src/status.at`
+- `src/transport.ts` → `packages/mcp/mcp-client/src/transport.at`
+- `src/generation.ts` → `packages/mcp/mcp-client/src/generation.at`
+
+Deferred to `PLAN-253`:
+- `src/tools.ts`, `src/probe.ts`, `src/connection.ts`, `src/index.ts`
+
+## Verification Contract
+- `tools/dsh/verify.py check-source 252`
+- `tools/dsh/verify.py compare 252` (upstream Vitest: `diagnostic.spec.ts`, `credentials.spec.ts`, `server-context.spec.ts`, `status.spec.ts`, `generation.spec.ts`)
+- `python -B -m unittest tests.test_dsh_252_mcp_client_core -v` (4/4 OK, 5/5 mutations killed)
+- Independent read-only review (`VERDICT: PASS`, 0 blockers)

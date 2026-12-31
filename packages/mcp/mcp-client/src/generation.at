@@ -1,0 +1,461 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` connection generation mirrored from
+// `packages/mcp/mcp-client/src/generation.ts`
+// (blob 7b13a06841bcf7c698a171d7a0dc8b5725799f41) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.create_abort_controller
+use deadline.with_deadline
+use diagnostic.mcp_local_error_create
+use transport.create_transport
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Type marker for `McpGeneration`.
+pub type McpGeneration {
+    pub js_val JsVal
+}
+
+fn gn_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn gn_check_aborted(sig JsVal) void {
+    if is_nullable(sig.share()) { return }
+    var tf = gn_gp(sig.share(), "throwIfAborted")
+    if tf.tag() == TAG_FUNC {
+        var _r = proxy_apply(tf, sig, List<JsVal>.new())
+        return
+    }
+    var ab = gn_gp(sig, "aborted")
+    if ab.tag() == TAG_BOOL && ab.as_bool() {
+        throw_js_val(mcp_local_error_create("MCP connection closed"))
+    }
+}
+
+fn gn_format_diag(st JsVal, err JsVal) Str {
+    var df = gn_gp(st, "diagnostic")
+    if df.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(err)
+        var r = proxy_apply(df, JsVal.of_undefined(), a)
+        if r.tag() == TAG_STR { return r.as_str() }
+    }
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = gn_gp(err, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return "MCP error"
+}
+
+fn gn_remove_pending(st JsVal, p JsVal) void {
+    var arr = gn_gp(st.share(), "pending")
+    var next = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if !js_strict_equal(item.share(), p.share()) {
+            next.arr_push(item)
+        }
+        i = i + 1
+    }
+    st.set_str("pending", next)
+}
+
+fn gn_settle_once(ist JsVal, is_err bool, val JsVal) void {
+    var sv = gn_gp(ist.share(), "settled")
+    var already = sv.tag() == TAG_BOOL && sv.as_bool()
+    if already { return }
+    ist.set_str("settled", JsVal.of_bool(true))
+    var sig = gn_gp(ist.share(), "signal")
+    var lst = gn_gp(ist.share(), "abortListener")
+    if !is_nullable(sig.share()) && lst.tag() == TAG_FUNC {
+        var rf = gn_gp(sig.share(), "removeEventListener")
+        if rf.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(JsVal.of_str("abort"))
+            ra.push(lst)
+            var _r = proxy_apply(rf, sig, ra)
+        }
+    }
+    if is_err {
+        var rej = gn_gp(ist, "reject")
+        if rej.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(val)
+            var _r = proxy_apply(rej, JsVal.of_undefined(), a)
+        }
+        return
+    }
+    var res = gn_gp(ist, "resolve")
+    if res.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(val)
+        var _r = proxy_apply(res, JsVal.of_undefined(), a)
+    }
+}
+
+fn gn_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "tr_close" {
+        var existing = gn_gp(st.share(), "closingPromise")
+        if existing.tag() != TAG_UNDEF { return existing }
+        var orig = gn_gp(st.share(), "origClose")
+        var tr = gn_gp(st.share(), "transport")
+        var p = promise_resolve(JsVal.of_undefined())
+        if orig.tag() == TAG_FUNC {
+            p = proxy_apply(orig, tr, List<JsVal>.new())
+        }
+        st.set_str("closingPromise", p.share())
+        return p
+    }
+    if op == "tr_start" {
+        var gen_st = gn_gp(st.share(), "gen")
+        var ac = gn_gp(gen_st.share(), "lifetime")
+        gn_check_aborted(gn_gp(ac, "signal"))
+        gen_st.set_str("started", JsVal.of_bool(true))
+        var orig = gn_gp(st.share(), "origStart")
+        var tr = gn_gp(st, "transport")
+        if orig.tag() == TAG_FUNC {
+            return proxy_apply(orig, tr, List<JsVal>.new())
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "tr_onclose" {
+        st.set_str("closeObserved", JsVal.of_bool(true))
+        var cr = gn_gp(st, "closedResolve")
+        if cr.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_undefined())
+            var _r = proxy_apply(cr, JsVal.of_undefined(), a)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "assert_open" {
+        var ac = gn_gp(st.share(), "lifetime")
+        gn_check_aborted(gn_gp(ac, "signal"))
+        var obs = gn_gp(st, "closeObserved")
+        var is_obs = obs.tag() == TAG_BOOL && obs.as_bool()
+        if is_obs {
+            throw_js_val(mcp_local_error_create("MCP transport closed"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "connect_op" {
+        var sig = JsVal.of_undefined()
+        if args.len() > 0 { sig = args.get(0).share() }
+        var gen_st = gn_gp(st.share(), "gen")
+        var client = gn_gp(gen_st.share(), "client")
+        var tr = gn_gp(st.share(), "transport")
+        var timeout_v = gn_gp(st, "timeoutMs")
+        var opts = JsVal.of_object()
+        opts.set_str("signal", sig)
+        if timeout_v.tag() == TAG_INT {
+            var t = timeout_v.as_int()
+            if t < 1 { t = 1 }
+            opts.set_str("timeout", JsVal.of_int(t))
+        }
+        var cf = gn_gp(client.share(), "connect")
+        var ca = List<JsVal>.new()
+        ca.push(tr)
+        ca.push(opts)
+        var cp = proxy_apply(cf, client, ca)
+        return promise_then(cp, gn_mk_cb("after_connect", gen_st), JsVal.of_undefined())
+    }
+    if op == "after_connect" {
+        var _ok = gn_dispatch("assert_open", st, List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+    if op == "connect" {
+        var config = JsVal.of_undefined()
+        if args.len() > 0 { config = args.get(0).share() }
+        var timeout_v = JsVal.of_undefined()
+        if args.len() > 1 { timeout_v = args.get(1).share() }
+        var ac = gn_gp(st.share(), "lifetime")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            gn_check_aborted(gn_gp(ac, "signal"))
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw { return promise_reject(err_v) }
+        var tr = create_transport(config)
+        st.set_str("transport", tr.share())
+        var tr_st = JsVal.of_object()
+        tr_st.set_str("gen", st.share())
+        tr_st.set_str("transport", tr.share())
+        tr_st.set_str("origClose", gn_gp(tr.share(), "close"))
+        tr_st.set_str("origStart", gn_gp(tr.share(), "start"))
+        tr_st.set_str("closingPromise", JsVal.of_undefined())
+        tr.set_str("close", gn_mk_cb("tr_close", tr_st.share()))
+        tr.set_str("start", gn_mk_cb("tr_start", tr_st))
+        tr.set_str("onclose", gn_mk_cb("tr_onclose", st.share()))
+
+        var cst = JsVal.of_object()
+        cst.set_str("gen", st.share())
+        cst.set_str("transport", tr)
+        cst.set_str("timeoutMs", timeout_v.share())
+        var ra = List<JsVal>.new()
+        ra.push(gn_mk_cb("connect_op", cst))
+        ra.push(timeout_v)
+        return gn_dispatch("run", st, ra)
+    }
+    if op == "run_body" {
+        var ac = gn_gp(st.share(), "lifetime")
+        var sig = gn_gp(ac, "signal")
+        gn_check_aborted(sig.share())
+        var op_fn = gn_gp(st, "operation")
+        var oa = List<JsVal>.new()
+        oa.push(sig)
+        return proxy_apply(op_fn, JsVal.of_undefined(), oa)
+    }
+    if op == "remove_pending" {
+        gn_remove_pending(gn_gp(st.share(), "gen"), gn_gp(st, "task"))
+        return JsVal.of_undefined()
+    }
+    if op == "run_abort" {
+        var sig = gn_gp(st.share(), "signal")
+        gn_settle_once(st, true, gn_gp(sig, "reason"))
+        return JsVal.of_undefined()
+    }
+    if op == "run_ok" {
+        var val = JsVal.of_undefined()
+        if args.len() > 0 { val = args.get(0).share() }
+        gn_settle_once(st, false, val)
+        return JsVal.of_undefined()
+    }
+    if op == "run_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        gn_settle_once(st, true, err)
+        return JsVal.of_undefined()
+    }
+    if op == "run" {
+        var operation = JsVal.of_undefined()
+        if args.len() > 0 { operation = args.get(0).share() }
+        var timeout_v = JsVal.of_undefined()
+        if args.len() > 1 { timeout_v = args.get(1).share() }
+        var ac = gn_gp(st.share(), "lifetime")
+        var sig = gn_gp(ac, "signal")
+        var rb_st = JsVal.of_object()
+        rb_st.set_str("lifetime", ac)
+        rb_st.set_str("operation", operation)
+        var work_p = promise_then(promise_resolve(JsVal.of_undefined()), gn_mk_cb("run_body", rb_st), JsVal.of_undefined())
+        gn_gp(st.share(), "pending").arr_push(work_p.share())
+        var rp_st = JsVal.of_object()
+        rp_st.set_str("gen", st)
+        rp_st.set_str("task", work_p.share())
+        var _rm = promise_then(work_p.share(), gn_mk_cb("remove_pending", rp_st.share()), gn_mk_cb("remove_pending", rp_st))
+
+        var pwr = promise_with_resolvers()
+        var interrupted = gn_gp(pwr.share(), "promise")
+        var ist = JsVal.of_object()
+        ist.set_str("signal", sig.share())
+        ist.set_str("resolve", gn_gp(pwr.share(), "resolve"))
+        ist.set_str("reject", gn_gp(pwr, "reject"))
+        ist.set_str("settled", JsVal.of_bool(false))
+        ist.set_str("abortListener", JsVal.of_undefined())
+
+        var add_fn = gn_gp(sig.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var al = gn_mk_cb("run_abort", ist.share())
+            ist.set_str("abortListener", al.share())
+            var opts = JsVal.of_object()
+            opts.set_str("once", JsVal.of_bool(true))
+            var aa = List<JsVal>.new()
+            aa.push(JsVal.of_str("abort"))
+            aa.push(al)
+            aa.push(opts)
+            var _ad = proxy_apply(add_fn, sig.share(), aa)
+        }
+        var ab = gn_gp(sig.share(), "aborted")
+        var is_ab = ab.tag() == TAG_BOOL && ab.as_bool()
+        if is_ab {
+            gn_settle_once(ist.share(), true, gn_gp(sig, "reason"))
+        }
+        var _pt = promise_then(work_p, gn_mk_cb("run_ok", ist.share()), gn_mk_cb("run_err", ist))
+        if timeout_v.tag() == TAG_INT {
+            return with_deadline(interrupted, timeout_v.as_int(), "MCP operation timed out")
+        }
+        return interrupted
+    }
+    if op == "close_wait_pending" {
+        var started_v = gn_gp(st.share(), "started")
+        var is_started = started_v.tag() == TAG_BOOL && started_v.as_bool()
+        var obs_v = gn_gp(st.share(), "closeObserved")
+        var is_obs = obs_v.tag() == TAG_BOOL && obs_v.as_bool()
+        if is_started && !is_obs {
+            return gn_gp(st, "closedPromise")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "close_capture_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var gen_st = gn_gp(st.share(), "gen")
+        st.set_str("cleanupError", JsVal.of_str(gn_format_diag(gen_st, err)))
+        return JsVal.of_undefined()
+    }
+    if op == "close_await_all" {
+        var pending = gn_gp(st.share(), "pending")
+        var cur = promise_resolve(JsVal.of_undefined())
+        var i = 0
+        while i < pending.arr_len() {
+            var p = pending.arr_get(i)
+            var _one = promise_then(p, gn_mk_cb("noop", st.share()), gn_mk_cb("noop", st.share()))
+            cur = promise_then(cur, gn_mk_cb("wait_next", _one), gn_mk_cb("wait_next", _one))
+            i = i + 1
+        }
+        return promise_then(cur, gn_mk_cb("close_wait_pending", st), JsVal.of_undefined())
+    }
+    if op == "wait_next" {
+        return st
+    }
+    if op == "close_ok" {
+        var r = JsVal.of_object()
+        r.set_str("closeConfirmed", JsVal.of_bool(true))
+        var ce = gn_gp(st, "cleanupError")
+        if ce.tag() == TAG_STR {
+            r.set_str("cleanupError", ce)
+        }
+        return r
+    }
+    if op == "close_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var gen_st = gn_gp(st.share(), "gen")
+        var tr = gn_gp(gen_st.share(), "transport")
+        var obs_v = gn_gp(gen_st.share(), "closeObserved")
+        var is_obs = obs_v.tag() == TAG_BOOL && obs_v.as_bool()
+        var confirmed = is_nullable(tr) || is_obs
+        var ce = gn_gp(st, "cleanupError")
+        var r = JsVal.of_object()
+        r.set_str("closeConfirmed", JsVal.of_bool(confirmed))
+        if ce.tag() == TAG_STR {
+            r.set_str("cleanupError", ce)
+        } else {
+            r.set_str("cleanupError", JsVal.of_str(gn_format_diag(gen_st, err)))
+        }
+        return r
+    }
+    if op == "close" {
+        var existing = gn_gp(st.share(), "closing")
+        if existing.tag() != TAG_UNDEF { return existing }
+        var ac = gn_gp(st.share(), "lifetime")
+        var abort_fn = gn_gp(ac.share(), "abort")
+        if abort_fn.tag() == TAG_FUNC {
+            var aa = List<JsVal>.new()
+            aa.push(mcp_local_error_create("MCP connection closed"))
+            var _ab = proxy_apply(abort_fn, ac, aa)
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("gen", st.share())
+        cst.set_str("cleanupError", JsVal.of_undefined())
+
+        var client = gn_gp(st.share(), "client")
+        var ct = gn_gp(client.share(), "transport")
+        var close_p = promise_resolve(JsVal.of_undefined())
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            if is_nullable(ct) {
+                var tr = gn_gp(st.share(), "transport")
+                if !is_nullable(tr.share()) {
+                    var tf = gn_gp(tr.share(), "close")
+                    if tf.tag() == TAG_FUNC {
+                        close_p = proxy_apply(tf, tr, List<JsVal>.new())
+                    }
+                }
+            } else {
+                var cf = gn_gp(client.share(), "close")
+                if cf.tag() == TAG_FUNC {
+                    close_p = proxy_apply(cf, client, List<JsVal>.new())
+                }
+            }
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            cst.set_str("cleanupError", JsVal.of_str(gn_format_diag(st.share(), err_v)))
+            close_p = promise_resolve(JsVal.of_undefined())
+        }
+        var step1 = promise_then(close_p, gn_mk_cb("noop", cst.share()), gn_mk_cb("close_capture_err", cst.share()))
+        var work = promise_then(step1, gn_mk_cb("close_await_all", st.share()), gn_mk_cb("close_await_all", st.share()))
+        var timeout_ms = gn_gp(st.share(), "closeTimeoutMs").as_int()
+        var bounded = with_deadline(work, timeout_ms, "MCP cleanup did not settle")
+        var res_p = promise_then(bounded, gn_mk_cb("close_ok", cst.share()), gn_mk_cb("close_err", cst))
+        st.set_str("closing", res_p.share())
+        return res_p
+    }
+    return JsVal.of_undefined()
+}
+
+type GnCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return gn_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GnCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn gn_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), GnCb { op: op, st: st })
+}
+
+/// Construct a `McpGeneration` owning one transport lifetime.
+pub fn mcp_generation_create(client JsVal, close_timeout_ms int, diagnostic JsVal) JsVal {
+    var closed_pwr = promise_with_resolvers()
+    var ac = create_abort_controller()
+
+    var st = JsVal.of_object()
+    st.set_str("client", client.share())
+    st.set_str("closeTimeoutMs", JsVal.of_int(close_timeout_ms))
+    st.set_str("diagnostic", diagnostic)
+    st.set_str("lifetime", ac.share())
+    st.set_str("pending", JsVal.of_array())
+    st.set_str("closedPromise", gn_gp(closed_pwr.share(), "promise"))
+    st.set_str("closedResolve", gn_gp(closed_pwr, "resolve"))
+    st.set_str("transport", JsVal.of_undefined())
+    st.set_str("started", JsVal.of_bool(false))
+    st.set_str("closeObserved", JsVal.of_bool(false))
+    st.set_str("closing", JsVal.of_undefined())
+
+    var obj = JsVal.of_object()
+    obj.set_str("client", client)
+    obj.set_str("lifetime", ac)
+    obj.set_str("connect", gn_mk_cb("connect", st.share()))
+    obj.set_str("assertOpen", gn_mk_cb("assert_open", st.share()))
+    obj.set_str("run", gn_mk_cb("run", st.share()))
+    obj.set_str("close", gn_mk_cb("close", st))
+    return obj
+}

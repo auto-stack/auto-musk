@@ -1,0 +1,76 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` transport factory mirrored from
+// `packages/mcp/mcp-client/src/transport.ts`
+// (blob 7aab3b4d4f9a8fd8c6550bcb84684e688af4ded2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `@modelcontextprotocol/client` `StdioClientTransport` and `StreamableHTTPClientTransport`
+// are abstracted through the `mcp_client_set_host` `createTransport` hook; `scrubbed_parent_env()`
+// reuses `@deepseek-ai/dsh-subprocess` directly.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use dsh_subprocess.index.scrubbed_parent_env
+use deadline.mcp_client_get_host
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn tr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tr_copy_obj(dst JsVal, src JsVal) void {
+    if src.tag() != TAG_OBJECT { return }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), tr_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+/// Scrubbed parent env merged with explicit spec env (`buildChildEnv`).
+pub fn build_child_env(extra JsVal) JsVal {
+    var env = scrubbed_parent_env()
+    tr_copy_obj(env.share(), extra)
+    return env
+}
+
+/// Create an MCP transport descriptor or host-provided transport instance (`createTransport`).
+pub fn create_transport(config JsVal) JsVal {
+    var kind_v = tr_gp(config.share(), "transport")
+    var kind = ""
+    if kind_v.tag() == TAG_STR { kind = kind_v.as_str() }
+    var desc = JsVal.of_object()
+    if kind == "stdio" {
+        desc.set_str("transport", JsVal.of_str("stdio"))
+        desc.set_str("command", tr_gp(config.share(), "command"))
+        desc.set_str("args", tr_gp(config.share(), "args"))
+        desc.set_str("env", build_child_env(tr_gp(config.share(), "env")))
+        desc.set_str("cwd", tr_gp(config, "cwd"))
+    } else if kind == "streamable-http" {
+        desc.set_str("transport", JsVal.of_str("streamable-http"))
+        desc.set_str("url", tr_gp(config.share(), "url"))
+        var init = JsVal.of_object()
+        init.set_str("headers", tr_gp(config, "headers"))
+        desc.set_str("requestInit", init)
+    } else {
+        throw_plain_error("Error", "Unsupported MCP transport: " + kind)
+    }
+    var host = mcp_client_get_host()
+    var cf = tr_gp(host.share(), "createTransport")
+    if cf.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(desc)
+        return proxy_apply(cf, host, a)
+    }
+    return desc
+}
