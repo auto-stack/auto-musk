@@ -387,30 +387,59 @@ fn lb_create_input_impl(raw JsVal, transform JsVal) JsVal {
     return inp
 }
 
-fn lb_collect_iterable(iterable JsVal) JsVal {
-    var out = JsVal.of_array()
-    if is_nullable(iterable.share()) {
-        return out
+fn lb_pull_pending_iter(ist JsVal, buf JsVal) JsVal {
+    var p_it = hl_gp(ist.share(), "pendingIter")
+    if p_it.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
     }
-    if iterable.tag() == 5 || iterable.tag() == 9 {
+    var next_fn = hl_gp(p_it.share(), "next")
+    var threw = false
+    var err = JsVal.of_undefined()
+    var step = JsVal.of_undefined()
+    try {
+        step = hl_call_0(next_fn, p_it)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        ist.set_str("pendingIter", JsVal.of_undefined())
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_reject(err)
+    }
+    var f2 = hl_gp(buf.share(), "failure")
+    if f2.tag() != TAG_UNDEF {
+        ist.set_str("pendingIter", JsVal.of_undefined())
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_reject(hl_gp(f2, "error"))
+    }
+    if hl_bool(hl_gp(buf.share(), "closed")) {
+        ist.set_str("pendingIter", JsVal.of_undefined())
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_resolve(hl_step_done())
+    }
+    if hl_bool(hl_gp(step.share(), "done")) {
+        ist.set_str("pendingIter", JsVal.of_undefined())
+        return lb_iter_next_impl(ist)
+    }
+    return promise_resolve(hl_step_val(hl_gp(step, "value")))
+}
+
+fn lb_open_iterable(iterable JsVal) JsVal {
+    if is_nullable(iterable.share()) {
+        return JsVal.of_undefined()
+    }
+    if iterable.tag() == 5 {
         return iterable
     }
     var sym_fn = proxy_get(iterable.share(), JsKey.sym(sym_iterator()), iterable.share())
     if sym_fn.tag() == TAG_FUNC {
-        var it = hl_call_0(sym_fn, iterable)
-        var next_fn = hl_gp(it.share(), "next")
-        var done = false
-        while !done {
-            var res = hl_call_0(next_fn.share(), it.share())
-            if hl_bool(hl_gp(res.share(), "done")) {
-                done = true
-            } else {
-                out.arr_push(hl_gp(res, "value"))
-            }
-        }
-        return out
+        return hl_call_0(sym_fn, iterable)
     }
-    return out
+    return JsVal.of_undefined()
 }
 
 fn lb_iter_next_impl(ist JsVal) JsVal {
@@ -431,6 +460,10 @@ fn lb_iter_next_impl(ist JsVal) JsVal {
         ist.set_str("done", JsVal.of_bool(true))
         lb_dispose_impl(buf)
         return promise_reject(hl_gp(failure, "error"))
+    }
+    var p_iter_res = lb_pull_pending_iter(ist.share(), buf.share())
+    if p_iter_res.tag() != TAG_UNDEF {
+        return p_iter_res
     }
     var pend = hl_gp(ist.share(), "pending")
     var p_idx = hl_i32(hl_gp(ist.share(), "pendingIdx"))
@@ -467,7 +500,7 @@ fn lb_iter_next_impl(ist JsVal) JsVal {
     var err = JsVal.of_undefined()
     var produced = JsVal.of_undefined()
     try {
-        produced = lb_collect_iterable(hl_call_1(tf, JsVal.of_undefined(), val))
+        produced = lb_open_iterable(hl_call_1(tf, JsVal.of_undefined(), val))
     } catch m {
         err = take_thrown_val(m)
         threw = true
@@ -488,6 +521,13 @@ fn lb_iter_next_impl(ist JsVal) JsVal {
         lb_dispose_impl(buf)
         return promise_resolve(hl_step_done())
     }
+    if produced.tag() == TAG_UNDEF {
+        return lb_iter_next_impl(ist)
+    }
+    if produced.tag() != 5 {
+        ist.set_str("pendingIter", produced)
+        return lb_pull_pending_iter(ist, buf)
+    }
     if produced.arr_len() == 0 {
         return lb_iter_next_impl(ist)
     }
@@ -506,6 +546,7 @@ fn lb_items_impl(raw JsVal) JsVal {
     ist.set_str("done", JsVal.of_bool(false))
     ist.set_str("pending", JsVal.of_undefined())
     ist.set_str("pendingIdx", JsVal.of_int(0))
+    ist.set_str("pendingIter", JsVal.of_undefined())
     var iter = JsVal.of_object()
     iter.set_str("next", hl_mk_cb("lb_iter_next", ist.share()))
     iter.set_str("return", hl_mk_cb("lb_iter_return", ist.share()))
@@ -585,27 +626,40 @@ fn hl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     }
     if op == "el_transform" {
         var item = hl_arg(args, 0)
-        var out = JsVal.of_array()
-        if hl_gp(st.share(), "disposes").arr_len() == 0 {
-            return out
+        var tst = JsVal.of_object()
+        tst.set_str("el", st)
+        tst.set_str("item", item)
+        tst.set_str("started", JsVal.of_bool(false))
+        tst.set_str("events", JsVal.of_undefined())
+        tst.set_str("idx", JsVal.of_int(0))
+        var it = JsVal.of_object()
+        it.set_str("next", hl_mk_cb("el_tf_next", tst.share()))
+        it.set_prop(JsKey.sym(sym_iterator()), hl_mk_cb("self_iter", tst))
+        return it
+    }
+    if op == "el_tf_next" {
+        var el = hl_gp(st.share(), "el")
+        if hl_gp(el.share(), "disposes").arr_len() == 0 {
+            return hl_step_done()
         }
-        var nx = hl_gp(st.share(), "nextExpectedSeq")
-        if nx.tag() == TAG_UNDEF {
-            nx = hl_gp(st.share(), "firstReceivedSeq")
-            st.set_str("nextExpectedSeq", nx.share())
-        }
-        var res = event_item(item, nx)
-        st.set_str("nextExpectedSeq", hl_gp(res.share(), "next"))
-        var evs = hl_gp(res, "events")
-        var i = 0
-        while i < evs.arr_len() {
-            if hl_gp(st.share(), "disposes").arr_len() == 0 {
-                return out
+        if !hl_bool(hl_gp(st.share(), "started")) {
+            st.set_str("started", JsVal.of_bool(true))
+            var nx = hl_gp(el.share(), "nextExpectedSeq")
+            if nx.tag() == TAG_UNDEF {
+                nx = hl_gp(el.share(), "firstReceivedSeq")
+                el.set_str("nextExpectedSeq", nx.share())
             }
-            out.arr_push(entry_for(evs.arr_get(i)))
-            i = i + 1
+            var res = event_item(hl_gp(st.share(), "item"), nx)
+            el.set_str("nextExpectedSeq", hl_gp(res.share(), "next"))
+            st.set_str("events", hl_gp(res, "events"))
         }
-        return out
+        var evs = hl_gp(st.share(), "events")
+        var idx = hl_i32(hl_gp(st.share(), "idx"))
+        if idx >= evs.arr_len() {
+            return hl_step_done()
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        return hl_step_val(entry_for(evs.arr_get(idx)))
     }
     if op == "el_on_event" {
         var sess = hl_arg(args, 0)
@@ -667,7 +721,11 @@ fn hl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     if op == "el_events" {
         var buf = hl_gp(st.share(), "buffer")
         if buf.tag() == TAG_UNDEF {
-            throw_js_val(new_error_with_stack("Consume the externally owned history buffer directly", ""))
+            var iter_err = JsVal.of_object()
+            iter_err.set_str("next", hl_mk_cb("el_ext_err_next", JsVal.of_undefined()))
+            iter_err.set_str("return", hl_mk_cb("el_ext_err_ret", JsVal.of_undefined()))
+            iter_err.set_prop(JsKey.sym(sym_async_iterator()), hl_mk_cb("self_iter", iter_err.share()))
+            return iter_err
         }
         var inner = lb_items_impl(buf)
         var ist = JsVal.of_object()
@@ -678,6 +736,12 @@ fn hl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         iter.set_str("return", hl_mk_cb("el_iter_return", ist.share()))
         iter.set_prop(JsKey.sym(sym_async_iterator()), hl_mk_cb("self_iter", ist))
         return iter
+    }
+    if op == "el_ext_err_next" {
+        return promise_reject(new_error_with_stack("Consume the externally owned history buffer directly", ""))
+    }
+    if op == "el_ext_err_ret" {
+        return promise_resolve(hl_step_done())
     }
     if op == "el_iter_next" {
         var inner = hl_gp(st.share(), "inner")

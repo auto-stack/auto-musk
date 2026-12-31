@@ -427,6 +427,17 @@ fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
     if op == "hc_cb_throw" {
         throw_js_val(new_error_with_stack("cb-boom", ""))
     }
+    if op == "hc_cb_throw_nf" {
+        var e = new_error_with_stack("inner", "")
+        e.set_str("code", JsVal.of_str("SESSION_QUERY_SESSION_NOT_FOUND"))
+        throw_js_val(e)
+    }
+    if op == "mb_snap_events" {
+        var out = JsVal.of_array()
+        out.arr_push(t_mk_ev("u", 0))
+        out.arr_push(t_mk_ev("a", 1))
+        return out
+    }
     if op == "sl_read" {
         var n = t_i32(t_gp(st.share(), "reads")) + 1
         st.set_str("reads", JsVal.of_int(n))
@@ -593,10 +604,28 @@ fn case_1() void {
 
     var ext_buf = ListenerBuffer.create(Context { js_val: ctx2.share(), root_id: 0 }, t_gp(create_abort_controller(), "signal"))
     var el_ext = EventListener.create(Context { js_val: ctx2.share(), root_id: 0 }, "s1", t_gp(create_abort_controller(), "signal"), ext_buf.raw.share())
+    var ext_it = t_iter(el_ext.events())
+    var ext_ev_err = t_catch_code_async(t_call_0(t_gp(ext_it.share(), "next"), ext_it))
     el_ext.dispose()
     var ext_still_open = true
     try { var _x = ext_buf.create_input(t_mk_cb("tf_empty", JsVal.of_undefined())) } catch m { var _e = take_thrown_val(m); ext_still_open = false }
     ext_buf.dispose()
+
+    var mb_ac = create_abort_controller()
+    var mb_q = ListenerBuffer.create(Context { js_val: ctx2.share(), root_id: 0 }, t_gp(mb_ac.share(), "signal"))
+    var mb_el = EventListener.create(Context { js_val: ctx2.share(), root_id: 0 }, "s-mb", t_gp(mb_ac.share(), "signal"), mb_q.raw.share())
+    var mb_sess = JsVal.of_object()
+    mb_sess.set_str("id", JsVal.of_str("s-mb"))
+    mb_sess.set_str("firstLiveSeq", JsVal.of_int(0))
+    mb_sess.set_str("seq", JsVal.of_int(2))
+    mb_sess.set_str("snapshotEvents", t_mk_cb("mb_snap_events", JsVal.of_undefined()))
+    var _mbe = t_call_2(t_gp(ctx2.share(), "emit"), ctx2.share(), JsVal.of_str("session/created"), mb_sess)
+    var mb_it = t_iter(mb_q.items())
+    var mb_first = t_gp(t_unwrap(t_await(t_call_0(t_gp(mb_it.share(), "next"), mb_it.share()))), "value")
+    mb_el.dispose()
+    var mb_next_p = t_call_0(t_gp(mb_it.share(), "next"), mb_it)
+    var _mba = t_call_0(t_gp(mb_ac.share(), "abort"), mb_ac)
+    var mb_second = t_unwrap(t_await(mb_next_p))
 
     var _st1 = t_call_1(t_gp(ctx2.share(), "setThrowOn"), ctx2.share(), JsVal.of_str("session/created"))
     var el_throw_err = "NO_ERR"
@@ -619,7 +648,10 @@ fn case_1() void {
     d2.set_str("evGotSeq", t_gp(t_gp(ev_got.share(), "event"), "seq"))
     d2.set_str("evGotType", t_gp(ev_got, "type"))
     d2.set_str("evCountAfterDispose", ev_after_disp)
+    d2.set_str("extEvErr", JsVal.of_str(ext_ev_err))
     d2.set_str("extStillOpen", JsVal.of_bool(ext_still_open))
+    d2.set_str("midBatchFirstSeq", t_gp(t_gp(mb_first, "event"), "seq"))
+    d2.set_str("midBatchDoneAfterDispose", t_gp(mb_second, "done"))
     d2.set_str("elThrowErr", JsVal.of_str(el_throw_err))
     d2.set_str("evCountAfterThrow", ev_after_throw)
     d2.set_str("pGotType", t_gp(p_got.share(), "type"))
@@ -737,6 +769,7 @@ fn case_2() void {
     var abort_obs_err = t_catch_code_async(hc.using_observation("aborted", false, t_gp(create_abort_controller(), "signal"), JsVal.of_undefined()))
     var disp_before = t_i32(t_gp(obs_st.share(), "disposed"))
     var cb_err = t_catch_code_async(hc.using_observation("cold-1", false, t_gp(create_abort_controller(), "signal"), t_mk_cb("hc_cb_throw", JsVal.of_undefined())))
+    var cb_raw_code = t_catch_code_async(hc.using_observation("cold-1", false, t_gp(create_abort_controller(), "signal"), t_mk_cb("hc_cb_throw_nf", JsVal.of_undefined())))
     var disp_after_cb = t_i32(t_gp(obs_st, "disposed")) > disp_before
 
     var a_recs = t_gp(asst_out.share(), "records")
@@ -762,6 +795,7 @@ fn case_2() void {
     d2.set_str("asstTrunc", t_gp(asst_out, "truncated"))
     d2.set_str("abortObsErr", JsVal.of_str(abort_obs_err))
     d2.set_str("cbErr", JsVal.of_str(cb_err))
+    d2.set_str("cbRawCode", JsVal.of_str(cb_raw_code))
     d2.set_str("dispAfterCbErr", JsVal.of_bool(disp_after_cb))
     t_emit(cid, 2, "history_controller", d2)
     print("CASE_PASS|" + cid)

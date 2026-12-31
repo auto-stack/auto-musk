@@ -121,8 +121,8 @@ class Plan218ApiSessionControllerSubcontrollersTest(unittest.TestCase):
             (
                 "state_ctrl_drop_rpc_id",
                 "packages/api/session-controller/src/state/controller.at",
-                '        if skind == "user" && sc_has_own(src.share(), "rpcId") {\n            it.set_str("rpcId", sc_gp(src, "rpcId"))\n        }',
-                '        if false && skind == "user" && sc_has_own(src.share(), "rpcId") {\n            it.set_str("rpcId", sc_gp(src, "rpcId"))\n        }',
+                '        if sc_str(sc_gp(src.share(), "kind")) == "user" && sc_has_own(src.share(), "rpcId") {\n            it.set_str("rpcId", sc_gp(src, "rpcId"))\n        }',
+                '        if false && sc_str(sc_gp(src.share(), "kind")) == "user" && sc_has_own(src.share(), "rpcId") {\n            it.set_str("rpcId", sc_gp(src, "rpcId"))\n        }',
             ),
             (
                 "web_ctrl_skip_promote_on_prepared",

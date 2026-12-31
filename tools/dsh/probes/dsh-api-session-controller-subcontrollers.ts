@@ -163,10 +163,29 @@ async function case1(): Promise<void> {
 
   const extBuf = new ListenerBuffer<any>(ctx2, new AbortController().signal)
   const elExt = new EventListener(ctx2, 's1' as any, new AbortController().signal, extBuf)
+  const extEvErr = await catchCodeAsync(async () => { await elExt.events()[Symbol.asyncIterator]().next() })
   elExt[Symbol.dispose]()
   let extStillOpen = true
   try { extBuf.createInput(() => []) } catch { extStillOpen = false }
   extBuf[Symbol.dispose]()
+
+  // Mid-batch disposal stop on session/created batch
+  const mbAc = new AbortController()
+  const mbQ = new ListenerBuffer<any>(ctx2, mbAc.signal)
+  const mbEl = new EventListener(ctx2, 's-mb' as any, mbAc.signal, mbQ)
+  const mbSess: any = {
+    id: 's-mb',
+    firstLiveSeq: 0,
+    seq: 2,
+    snapshotEvents: () => [{ seq: 0, type: 'u' }, { seq: 1, type: 'a' }],
+  }
+  ctx2.emit('session/created', mbSess)
+  const mbIt = mbQ.items()[Symbol.asyncIterator]()
+  const mbFirst = (await mbIt.next()).value as any
+  mbEl[Symbol.dispose]()
+  const mbNextP = mbIt.next()
+  mbAc.abort()
+  const mbSecond = await mbNextP
 
   ctx2.setThrowOnEvent('session/created')
   const elThrowErr = catchCode(() => { new EventListener(ctx2, 's1' as any, new AbortController().signal) })
@@ -184,7 +203,10 @@ async function case1(): Promise<void> {
     evGotSeq: evGot.event.seq,
     evGotType: evGot.type,
     evCountAfterDispose,
+    extEvErr,
     extStillOpen,
+    midBatchFirstSeq: mbFirst.event.seq,
+    midBatchDoneAfterDispose: mbSecond.done,
     elThrowErr,
     evCountAfterThrow,
     pGotType: pGot.type,
@@ -285,6 +307,7 @@ async function case2(): Promise<void> {
   const abortObsErr = await catchCodeAsync(() => hc.usingObservation({ sessionId: 'aborted' as any, projection: false }, new AbortController().signal))
   const dispBefore = obsDisposed
   const cbErr = await catchCodeAsync(() => hc.usingObservation({ sessionId: 'cold-1' as any, projection: false }, new AbortController().signal, () => { throw new Error('cb-boom') }))
+  const cbRawCode = await catchCodeAsync(() => hc.usingObservation({ sessionId: 'cold-1' as any, projection: false }, new AbortController().signal, () => { throw Object.assign(new Error('inner'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' }) }))
   const dispAfterCbErr = obsDisposed > dispBefore
   emit(cid, 2, 'history_controller', {
     negZeroThrough,
@@ -308,6 +331,7 @@ async function case2(): Promise<void> {
     asstTrunc: asstOut.truncated,
     abortObsErr,
     cbErr,
+    cbRawCode,
     dispAfterCbErr,
   })
   console.log(`CASE_PASS|${cid}`)
