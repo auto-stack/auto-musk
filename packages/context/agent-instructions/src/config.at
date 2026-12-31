@@ -1,0 +1,249 @@
+// Pure Auto `@deepseek-ai/dsh-agent-instructions/config` mirrored from
+// `packages/context/agent-instructions/src/config.ts`
+// (blob 5ae3c3454c7f42dedf229467aed5d2df0da1b93e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use schemastery.index.js_json_stringify
+use home_paths.index.resolve_agents_home
+use home_paths.index.resolve_dsh_home
+
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+pub const DEFAULT_MAX_SOURCE_BYTES int = 1048576
+
+/// Marker type for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Marker type for `ResolvedDiscoveryConfig`.
+pub type ResolvedDiscoveryConfig {
+    pub raw JsVal
+}
+
+/// Marker type for `ResolvedConfig`.
+pub type ResolvedConfig {
+    pub raw JsVal
+}
+
+fn cfg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cfg_has_slash(s Str) bool {
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn cfg_is_win_abs(p Str) bool {
+    if p.len() >= 2 && p.char_at(1).to_codepoint() == 58 {
+        var c = p.char_at(0).to_codepoint()
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    }
+    return p.len() >= 2 && p.char_at(0).to_codepoint() == 92 && p.char_at(1).to_codepoint() == 92
+}
+
+/// Check whether a path is absolute (POSIX or Windows).
+pub fn ai_is_absolute(p Str) bool {
+    if p.len() == 0 { return false }
+    var c0 = p.char_at(0).to_codepoint()
+    if c0 == 47 || c0 == 92 { return true }
+    return cfg_is_win_abs(p)
+}
+
+fn cfg_split_segs(p Str) List<Str> {
+    var out = List<Str>.new()
+    var n = p.len()
+    var start = 0
+    var i = 0
+    while i <= n {
+        var is_sep = i == n
+        if !is_sep {
+            var cp = p.char_at(i).to_codepoint()
+            is_sep = cp == 47 || cp == 92
+        }
+        if is_sep {
+            if i > start {
+                var seg = p.slice(start, i).to(Str)
+                if seg == ".." {
+                    if out.len() > 0 {
+                        var popped = List<Str>.new()
+                        var j = 0
+                        while j < out.len() - 1 {
+                            popped.push(out.get(j).clone())
+                            j = j + 1
+                        }
+                        out = popped.move
+                    }
+                } else if seg != "." {
+                    out.push(seg.move)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn cfg_is_win_path(p Str) bool {
+    if cfg_is_win_abs(p) { return true }
+    var i = 0
+    while i < p.len() {
+        if p.char_at(i).to_codepoint() == 92 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+/// Relative path from `from_p` to `to_p` using platform-like separators.
+pub fn ai_relative(from_p Str, to_p Str) Str {
+    var use_win = cfg_is_win_path(from_p.clone()) || cfg_is_win_path(to_p.clone())
+    var sep = "/"
+    if use_win { sep = "\\" }
+    var a = cfg_split_segs(from_p)
+    var b = cfg_split_segs(to_p)
+    var common = 0
+    while common < a.len() && common < b.len() {
+        var sa = a.get(common).clone()
+        var sb = b.get(common).clone()
+        if sa != sb { break }
+        common = common + 1
+    }
+    var parts = List<Str>.new()
+    var i = common
+    while i < a.len() {
+        parts.push("..")
+        i = i + 1
+    }
+    var j = common
+    while j < b.len() {
+        parts.push(b.get(j).clone())
+        j = j + 1
+    }
+    if parts.len() == 0 { return "" }
+    var res = parts.get(0).clone()
+    var k = 1
+    while k < parts.len() {
+        res = res + sep + parts.get(k).clone()
+        k = k + 1
+    }
+    return res
+}
+
+fn cfg_default_markers() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(".git"))
+    return arr
+}
+
+fn cfg_default_candidates() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("AGENTS.md"))
+    arr.arr_push(JsVal.of_str("CLAUDE.md"))
+    return arr
+}
+
+fn cfg_default_local_candidates() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("AGENTS.local.md"))
+    arr.arr_push(JsVal.of_str("CLAUDE.local.md"))
+    return arr
+}
+
+fn cfg_filter_candidates(raw JsVal, fallback JsVal) JsVal {
+    var src = fallback
+    if raw.tag() == TAG_ARRAY {
+        src = raw
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        var el = src.arr_get(i)
+        if el.tag() == TAG_STR {
+            var s = el.as_str()
+            if s != "" && s != "." && s != ".." && !cfg_has_slash(s.clone()) {
+                out.arr_push(JsVal.of_str(s))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn cfg_copy_str_array(raw JsVal, fallback JsVal) JsVal {
+    var src = fallback
+    if raw.tag() == TAG_ARRAY {
+        src = raw
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Stable serialized identity for resume compatibility checks.
+pub fn workspace_baseline_identity(config JsVal, cwd Str, project_root Str) Str {
+    var obj = JsVal.of_object()
+    obj.set_str("projectRoot", JsVal.of_str(ai_relative(cwd, project_root)))
+    obj.set_str("projectRootMarkers", cfg_gp(config.share(), "projectRootMarkers"))
+    obj.set_str("maxBytes", cfg_gp(config.share(), "maxBytes"))
+    obj.set_str("maxSourceBytes", cfg_gp(config.share(), "maxSourceBytes"))
+    obj.set_str("instructionFileCandidates", cfg_gp(config.share(), "instructionFileCandidates"))
+    obj.set_str("localInstructionFileCandidates", cfg_gp(config, "localInstructionFileCandidates"))
+    return js_json_stringify(obj)
+}
+
+/// Resolve discovery-only configuration (`resolveDiscoveryConfig`).
+pub fn resolve_discovery_config(config JsVal) JsVal {
+    var env = JsVal.of_object()
+    var dsh_in = cfg_gp(config.share(), "dshHome")
+    var agents_in = cfg_gp(config.share(), "agentsHome")
+    var dsh_home = resolve_dsh_home(dsh_in, env.share())
+    var agents_home = resolve_agents_home(agents_in, env)
+
+    var out = JsVal.of_object()
+    out.set_str("dshHome", JsVal.of_str(dsh_home))
+    out.set_str("agentsHome", JsVal.of_str(agents_home))
+    out.set_str("projectRootMarkers", cfg_copy_str_array(cfg_gp(config.share(), "projectRootMarkers"), cfg_default_markers()))
+    out.set_str("instructionFileCandidates", cfg_filter_candidates(cfg_gp(config.share(), "instructionFileCandidates"), cfg_default_candidates()))
+    out.set_str("localInstructionFileCandidates", cfg_filter_candidates(cfg_gp(config, "localInstructionFileCandidates"), cfg_default_local_candidates()))
+    return out
+}
+
+/// Resolve full runtime configuration (`resolveConfig`).
+pub fn resolve_config(config JsVal) JsVal {
+    var disc_in = JsVal.of_object()
+    var markers = cfg_gp(config.share(), "projectRootMarkers")
+    if markers.tag() == TAG_ARRAY { disc_in.set_str("projectRootMarkers", markers) }
+    var cands = cfg_gp(config.share(), "instructionFileCandidates")
+    if cands.tag() == TAG_ARRAY { disc_in.set_str("instructionFileCandidates", cands) }
+    var locals = cfg_gp(config.share(), "localInstructionFileCandidates")
+    if locals.tag() == TAG_ARRAY { disc_in.set_str("localInstructionFileCandidates", locals) }
+    var out = resolve_discovery_config(disc_in)
+    var max_bytes = cfg_gp(config.share(), "maxBytes")
+    out.set_str("maxBytes", max_bytes)
+    var msb = cfg_gp(config, "maxSourceBytes")
+    if is_nullable(msb.share()) {
+        out.set_str("maxSourceBytes", JsVal.of_int(DEFAULT_MAX_SOURCE_BYTES))
+    } else {
+        out.set_str("maxSourceBytes", msb)
+    }
+    return out
+}

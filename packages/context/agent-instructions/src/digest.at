@@ -1,0 +1,338 @@
+// Pure Auto `@deepseek-ai/dsh-agent-instructions/digest` mirrored from
+// `packages/context/agent-instructions/src/digest.ts`
+// (blob 17017af68fb5fcb2b7ab0688a6106015e22884e9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:crypto` SHA-1 is implemented in pure Auto (FIPS 180-4 with 16-bit `(hi, lo)`
+// half-words and pure integer arithmetic to avoid signed 32-bit overflow and match
+// Auto's operator grammar, following `attachment-local/src/store.at`).
+
+use cosmokit.index.str_to_utf16
+
+const SHA1_HEX Str = "0123456789abcdef"
+
+/// Encode a string to UTF-8 bytes (`0..255`), surrogate-pair aware.
+pub fn ai_str_to_utf8_bytes(s Str) List<int> {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        var did_pair = false
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var u2 = units.get(i + 1)
+            if u2 >= 56320 && u2 <= 57343 {
+                var cp = 65536 + ((u - 55296) * 1024) + (u2 - 56320)
+                out.push(240 + (cp / 262144))
+                out.push(128 + ((cp / 4096) % 64))
+                out.push(128 + ((cp / 64) % 64))
+                out.push(128 + (cp % 64))
+                i = i + 2
+                did_pair = true
+            }
+        }
+        if !did_pair {
+            if u < 128 {
+                out.push(u)
+            } else if u < 2048 {
+                out.push(192 + (u / 64))
+                out.push(128 + (u % 64))
+            } else {
+                out.push(224 + (u / 4096))
+                out.push(128 + ((u / 64) % 64))
+                out.push(128 + (u % 64))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn s1_pow2(e int) int {
+    var r = 1
+    var i = 0
+    while i < e {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn s1_u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn s1_u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn s1_u16_or(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 || (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn s1_u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn s1_u16_hex4(v int) Str {
+    var n0 = (v / 4096) % 16
+    var n1 = (v / 256) % 16
+    var n2 = (v / 16) % 16
+    var n3 = v % 16
+    return SHA1_HEX.slice(n0, n0 + 1).to(Str) + SHA1_HEX.slice(n1, n1 + 1).to(Str) + SHA1_HEX.slice(n2, n2 + 1).to(Str) + SHA1_HEX.slice(n3, n3 + 1).to(Str)
+}
+
+fn s1_add_lo(a_lo int, b_lo int) int {
+    return (a_lo + b_lo) % 65536
+}
+
+fn s1_add_hi(a_hi int, a_lo int, b_hi int, b_lo int) int {
+    var carry = (a_lo + b_lo) / 65536
+    return (a_hi + b_hi + carry) % 65536
+}
+
+// Rotate left 32-bit word (hi, lo) by n bits (`0 < n < 32`).
+fn s1_rotl_hi(hi int, lo int, n int) int {
+    var h = hi % 65536
+    var l = lo % 65536
+    if n == 16 { return l }
+    if n < 16 {
+        var p = s1_pow2(n)
+        var q = s1_pow2(16 - n)
+        return ((h % q) * p) + (l / q)
+    }
+    var m = n - 16
+    var p2 = s1_pow2(m)
+    var q2 = s1_pow2(16 - m)
+    return ((l % q2) * p2) + (h / q2)
+}
+
+fn s1_rotl_lo(hi int, lo int, n int) int {
+    var h = hi % 65536
+    var l = lo % 65536
+    if n == 16 { return h }
+    if n < 16 {
+        var p = s1_pow2(n)
+        var q = s1_pow2(16 - n)
+        return ((l % q) * p) + (h / q)
+    }
+    var m = n - 16
+    var p2 = s1_pow2(m)
+    var q2 = s1_pow2(16 - m)
+    return ((h % q2) * p2) + (l / q2)
+}
+
+/// Compute lowercase FIPS 180-4 SHA-1 hex digest of raw bytes (`0..255`).
+pub fn sha1_bytes_hex(raw List<int>) Str {
+    var bytes = List<int>.new()
+    var ri = 0
+    while ri < raw.len() {
+        var b = raw.get(ri) % 256
+        if b < 0 { b = b + 256 }
+        bytes.push(b)
+        ri = ri + 1
+    }
+    var orig_bytes = bytes.len()
+    bytes.push(128)
+    while (bytes.len() % 64) != 56 {
+        bytes.push(0)
+    }
+    var bit_len_hi = orig_bytes / 536870912
+    var bit_len_lo_hi = ((orig_bytes % 536870912) * 8) / 65536
+    var bit_len_lo_lo = ((orig_bytes % 536870912) * 8) % 65536
+    bytes.push((bit_len_hi / 16777216) % 256)
+    bytes.push((bit_len_hi / 65536) % 256)
+    bytes.push((bit_len_hi / 256) % 256)
+    bytes.push(bit_len_hi % 256)
+    bytes.push((bit_len_lo_hi / 256) % 256)
+    bytes.push(bit_len_lo_hi % 256)
+    bytes.push((bit_len_lo_lo / 256) % 256)
+    bytes.push(bit_len_lo_lo % 256)
+
+    var h0_hi = 0x6745
+    var h0_lo = 0x2301
+    var h1_hi = 0xefcd
+    var h1_lo = 0xab89
+    var h2_hi = 0x98ba
+    var h2_lo = 0xdcfe
+    var h3_hi = 0x1032
+    var h3_lo = 0x5476
+    var h4_hi = 0xc3d2
+    var h4_lo = 0xe1f0
+
+    var offset = 0
+    while offset < bytes.len() {
+        var whi = List<int>.new()
+        var wlo = List<int>.new()
+        var i = 0
+        while i < 16 {
+            var base = offset + i * 4
+            whi.push((bytes.get(base) * 256 + bytes.get(base + 1)) % 65536)
+            wlo.push((bytes.get(base + 2) * 256 + bytes.get(base + 3)) % 65536)
+            i = i + 1
+        }
+        while i < 80 {
+            var xhi = s1_u16_xor(s1_u16_xor(whi.get(i - 3), whi.get(i - 8)), s1_u16_xor(whi.get(i - 14), whi.get(i - 16)))
+            var xlo = s1_u16_xor(s1_u16_xor(wlo.get(i - 3), wlo.get(i - 8)), s1_u16_xor(wlo.get(i - 14), wlo.get(i - 16)))
+            whi.push(s1_rotl_hi(xhi, xlo, 1))
+            wlo.push(s1_rotl_lo(xhi, xlo, 1))
+            i = i + 1
+        }
+
+        var a_hi = h0_hi
+        var a_lo = h0_lo
+        var b_hi = h1_hi
+        var b_lo = h1_lo
+        var c_hi = h2_hi
+        var c_lo = h2_lo
+        var d_hi = h3_hi
+        var d_lo = h3_lo
+        var e_hi = h4_hi
+        var e_lo = h4_lo
+
+        var t = 0
+        while t < 80 {
+            var f_hi = 0
+            var f_lo = 0
+            var k_hi = 0
+            var k_lo = 0
+            if t < 20 {
+                f_hi = s1_u16_or(s1_u16_and(b_hi, c_hi), s1_u16_and(s1_u16_not(b_hi), d_hi))
+                f_lo = s1_u16_or(s1_u16_and(b_lo, c_lo), s1_u16_and(s1_u16_not(b_lo), d_lo))
+                k_hi = 0x5a82
+                k_lo = 0x7999
+            } else if t < 40 {
+                f_hi = s1_u16_xor(s1_u16_xor(b_hi, c_hi), d_hi)
+                f_lo = s1_u16_xor(s1_u16_xor(b_lo, c_lo), d_lo)
+                k_hi = 0x6ed9
+                k_lo = 0xeba1
+            } else if t < 60 {
+                f_hi = s1_u16_or(s1_u16_or(s1_u16_and(b_hi, c_hi), s1_u16_and(b_hi, d_hi)), s1_u16_and(c_hi, d_hi))
+                f_lo = s1_u16_or(s1_u16_or(s1_u16_and(b_lo, c_lo), s1_u16_and(b_lo, d_lo)), s1_u16_and(c_lo, d_lo))
+                k_hi = 0x8f1b
+                k_lo = 0xbcdc
+            } else {
+                f_hi = s1_u16_xor(s1_u16_xor(b_hi, c_hi), d_hi)
+                f_lo = s1_u16_xor(s1_u16_xor(b_lo, c_lo), d_lo)
+                k_hi = 0xca62
+                k_lo = 0xc1d6
+            }
+            var r_hi = s1_rotl_hi(a_hi, a_lo, 5)
+            var r_lo = s1_rotl_lo(a_hi, a_lo, 5)
+            var tmp_lo = s1_add_lo(r_lo, f_lo)
+            var tmp_hi = s1_add_hi(r_hi, r_lo, f_hi, f_lo)
+            var tmp2_lo = s1_add_lo(tmp_lo, e_lo)
+            var tmp2_hi = s1_add_hi(tmp_hi, tmp_lo, e_hi, e_lo)
+            var tmp3_lo = s1_add_lo(tmp2_lo, k_lo)
+            var tmp3_hi = s1_add_hi(tmp2_hi, tmp2_lo, k_hi, k_lo)
+            var n_lo = s1_add_lo(tmp3_lo, wlo.get(t))
+            var n_hi = s1_add_hi(tmp3_hi, tmp3_lo, whi.get(t), wlo.get(t))
+
+            e_hi = d_hi
+            e_lo = d_lo
+            d_hi = c_hi
+            d_lo = c_lo
+            c_hi = s1_rotl_hi(b_hi, b_lo, 30)
+            c_lo = s1_rotl_lo(b_hi, b_lo, 30)
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = n_hi
+            a_lo = n_lo
+            t = t + 1
+        }
+
+        var nh0_lo = s1_add_lo(h0_lo, a_lo)
+        var nh0_hi = s1_add_hi(h0_hi, h0_lo, a_hi, a_lo)
+        h0_hi = nh0_hi
+        h0_lo = nh0_lo
+        var nh1_lo = s1_add_lo(h1_lo, b_lo)
+        var nh1_hi = s1_add_hi(h1_hi, h1_lo, b_hi, b_lo)
+        h1_hi = nh1_hi
+        h1_lo = nh1_lo
+        var nh2_lo = s1_add_lo(h2_lo, c_lo)
+        var nh2_hi = s1_add_hi(h2_hi, h2_lo, c_hi, c_lo)
+        h2_hi = nh2_hi
+        h2_lo = nh2_lo
+        var nh3_lo = s1_add_lo(h3_lo, d_lo)
+        var nh3_hi = s1_add_hi(h3_hi, h3_lo, d_hi, d_lo)
+        h3_hi = nh3_hi
+        h3_lo = nh3_lo
+        var nh4_lo = s1_add_lo(h4_lo, e_lo)
+        var nh4_hi = s1_add_hi(h4_hi, h4_lo, e_hi, e_lo)
+        h4_hi = nh4_hi
+        h4_lo = nh4_lo
+        offset = offset + 64
+    }
+
+    return s1_u16_hex4(h0_hi) + s1_u16_hex4(h0_lo) + s1_u16_hex4(h1_hi) + s1_u16_hex4(h1_lo) + s1_u16_hex4(h2_hi) + s1_u16_hex4(h2_lo) + s1_u16_hex4(h3_hi) + s1_u16_hex4(h3_lo) + s1_u16_hex4(h4_hi) + s1_u16_hex4(h4_lo)
+}
+
+fn ai_is_ws_cp(cp int) bool {
+    return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 160 || cp == 65279 || cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+/// Trim leading and trailing JS whitespace characters.
+pub fn ai_trim_str(s Str) Str {
+    var n = s.len()
+    var start = 0
+    while start < n && ai_is_ws_cp(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && ai_is_ws_cp(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return s.slice(start, end).to(Str)
+}
+
+/// Compute lowercase SHA-1 digest of exact UTF-8 instruction text.
+pub fn instruction_content_sha1(content Str) Str {
+    return sha1_bytes_hex(ai_str_to_utf8_bytes(content))
+}
+
+/// Compute SHA-1 digest of trimmed instruction text for per-directory dedup.
+pub fn trimmed_instruction_digest(content Str) Str {
+    return instruction_content_sha1(ai_trim_str(content))
+}

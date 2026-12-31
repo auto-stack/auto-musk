@@ -1,0 +1,190 @@
+// Pure Auto `@deepseek-ai/dsh-agent-instructions/state` mirrored from
+// `packages/context/agent-instructions/src/state.ts`
+// (blob 9727d7acf482d9488ac1bf4ddc26147518e62f76) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.promise_resolve
+use cordis.index.proxy_get
+use dsh_llm.index.create_user_message
+use digest.instruction_content_sha1
+use digest.trimmed_instruction_digest
+use render.instruction_scope_key
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+pub const NAME Str = "agent-instructions"
+
+/// Marker type for `AgentInstructionSource`.
+pub type AgentInstructionSource {
+    pub raw JsVal
+}
+
+/// Marker type for `InstructionVersionState`.
+pub type InstructionVersionState {
+    pub raw JsVal
+}
+
+/// Marker type for `InstructionVersionUpdate`.
+pub type InstructionVersionUpdate {
+    pub raw JsVal
+}
+
+/// Marker type for `ReconciledInstructionContext`.
+pub type ReconciledInstructionContext {
+    pub raw JsVal
+}
+
+fn s_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn s_same_change(a JsVal, b JsVal) bool {
+    var aa = s_gp(a.share(), "action")
+    var ba = s_gp(b.share(), "action")
+    var asc = s_gp(a.share(), "scope")
+    var bsc = s_gp(b.share(), "scope")
+    var ap = s_gp(a.share(), "path")
+    var bp = s_gp(b.share(), "path")
+    var ad = s_gp(a, "digest")
+    var bd = s_gp(b, "digest")
+    if aa.tag() != TAG_STR || ba.tag() != TAG_STR || aa.as_str() != ba.as_str() { return false }
+    if asc.tag() != TAG_STR || bsc.tag() != TAG_STR || asc.as_str() != bsc.as_str() { return false }
+    if ap.tag() != TAG_STR || bp.tag() != TAG_STR || ap.as_str() != bp.as_str() { return false }
+    if ad.tag() != bd.tag() { return false }
+    if ad.tag() == TAG_STR {
+        return ad.as_str() == bd.as_str()
+    }
+    return true
+}
+
+/// Build the user-role prefix message for a rendered baseline.
+pub fn agent_instructions_message(text Str) JsVal {
+    var part = JsVal.of_object()
+    part.set_str("type", JsVal.of_str("text"))
+    part.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(part)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str(NAME))
+    src.set_str("form", JsVal.of_str("instructions"))
+    src.set_str("changes", JsVal.of_array())
+    var input = JsVal.of_object()
+    input.set_str("content", content)
+    input.set_str("source", src)
+    return create_user_message(input)
+}
+
+/// Convert retained baseline files into comparison and metadata-cache state.
+pub fn baseline_instruction_state(files JsVal) JsVal {
+    var changes = JsVal.of_object()
+    var versions = JsVal.of_object()
+    if files.tag() == TAG_ARRAY {
+        var i = 0
+        while i < files.arr_len() {
+            var file = files.arr_get(i)
+            var content = s_gp(file.share(), "content").as_str()
+            var disp = s_gp(file.share(), "displayPath").as_str()
+            var digest = instruction_content_sha1(content.clone())
+            var scope = instruction_scope_key(disp.clone())
+            var ch = JsVal.of_object()
+            ch.set_str("action", JsVal.of_str("set"))
+            ch.set_str("scope", JsVal.of_str(scope.clone()))
+            ch.set_str("path", JsVal.of_str(disp.clone()))
+            ch.set_str("digest", JsVal.of_str(digest.clone()))
+            changes.set_str(scope.clone(), ch)
+            var ver = s_gp(file, "version")
+            if ver.tag() != TAG_UNDEF {
+                var vs = JsVal.of_object()
+                vs.set_str("path", JsVal.of_str(disp))
+                vs.set_str("version", ver)
+                vs.set_str("digest", JsVal.of_str(digest))
+                vs.set_str("trimmedDigest", JsVal.of_str(trimmed_instruction_digest(content)))
+                versions.set_str(scope, vs)
+            }
+            i = i + 1
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("changes", changes)
+    out.set_str("versions", versions)
+    return out
+}
+
+/// Keep only metadata-cache updates represented by rendered changes.
+pub fn retained_instruction_version_updates(updates JsVal, rendered_changes JsVal) JsVal {
+    var out = JsVal.of_array()
+    if updates.tag() != TAG_ARRAY || rendered_changes.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    while i < updates.arr_len() {
+        var upd = updates.arr_get(i)
+        var uch = s_gp(upd.share(), "change")
+        var matched = false
+        var j = 0
+        while j < rendered_changes.arr_len() {
+            if s_same_change(uch.share(), rendered_changes.arr_get(j)) {
+                matched = true
+                break
+            }
+            j = j + 1
+        }
+        if matched { out.arr_push(upd) }
+        i = i + 1
+    }
+    return out
+}
+
+/// Apply metadata-cache transitions onto a scope-keyed version map.
+pub fn apply_instruction_version_updates(states JsVal, updates JsVal) JsVal {
+    if updates.tag() != TAG_ARRAY || updates.arr_len() == 0 {
+        return states
+    }
+    var next = JsVal.of_object()
+    if states.tag() == TAG_OBJECT {
+        var keys = states.own_enumerable_string_keys()
+        var k = 0
+        while k < keys.len() {
+            var key = keys.get(k).clone()
+            next.set_str(key.clone(), s_gp(states.share(), key))
+            k = k + 1
+        }
+    }
+    var i = 0
+    while i < updates.arr_len() {
+        var upd = updates.arr_get(i)
+        var ch = s_gp(upd.share(), "change")
+        var scope = s_gp(ch, "scope").as_str()
+        var st = s_gp(upd, "state")
+        if st.tag() == TAG_UNDEF {
+            var filtered = JsVal.of_object()
+            var nkeys = next.own_enumerable_string_keys()
+            var j = 0
+            while j < nkeys.len() {
+                var nk = nkeys.get(j).clone()
+                if nk != scope {
+                    filtered.set_str(nk.clone(), s_gp(next.share(), nk))
+                }
+                j = j + 1
+            }
+            next = filtered
+        } else {
+            next.set_str(scope, st)
+        }
+        i = i + 1
+    }
+    return next
+}
+
+/// Dynamic reconciliation stub (full multi-step async fs traversal tracked in `state.toml` `[gaps]`).
+pub fn reconcile_instruction_context(_agent JsVal, _resolved JsVal, _version_cache JsVal, _file_system JsVal, _options JsVal) JsVal {
+    return promise_resolve(JsVal.of_undefined())
+}

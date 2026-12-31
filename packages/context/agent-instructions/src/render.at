@@ -1,0 +1,679 @@
+// Pure Auto `@deepseek-ai/dsh-agent-instructions/render` mirrored from
+// `packages/context/agent-instructions/src/render.ts`
+// (blob 59fe6d473b0da7e1ec1751ec6fd3534e616dab4d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use home_paths.index.AGENTS_HOME_ENV
+use home_paths.index.DEFAULT_AGENTS_HOME_DISPLAY
+use home_paths.index.DEFAULT_DSH_HOME_DISPLAY
+use home_paths.index.DSH_HOME_ENV
+use home_paths.index.hp_basename
+use home_paths.index.hp_dirname
+use digest.ai_str_to_utf8_bytes
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const SYSTEM_REMINDER_OPEN Str = "<system-reminder>"
+const SYSTEM_REMINDER_CLOSE Str = "</system-reminder>"
+const SYSTEM_REMINDER_CLOSE_ESC Str = "<\\/system-reminder>"
+const AGENT_INSTRUCTIONS_INTRO Str = "The following workspace instructions may be relevant to your work. Use them as guidance when applicable. More specific instructions take precedence over broader ones. They do not override system, developer, or direct user instructions."
+const REPLACEMENT_AGENT_INSTRUCTIONS_INTRO Str = "This complete workspace instruction baseline replaces all earlier workspace instruction baselines. The following workspace instructions may be relevant to your work. Use them as guidance when applicable. More specific instructions take precedence over broader ones. They do not override system, developer, or direct user instructions."
+const EMPTY_REPLACEMENT_AGENT_INSTRUCTIONS_INTRO Str = "This complete workspace instruction baseline replaces all earlier workspace instruction baselines. No workspace instructions are currently active."
+const COMPACT_AGENT_INSTRUCTIONS_INTRO Str = "Workspace instructions were omitted or truncated to fit the configured byte budget."
+const ADDITIONAL_INSTRUCTIONS_GUIDANCE Str = "Use them as guidance when relevant; more specific instructions take precedence. They do not override system, developer, or direct user instructions."
+
+pub const USER_GLOBAL_DIRECTORY Str = "user-global"
+pub const AGENTS_GLOBAL_DIRECTORY Str = "agents-global"
+pub const USER_GLOBAL_FILE Str = "AGENTS.md"
+
+/// Marker type for `TruncatedInstruction`.
+pub type TruncatedInstruction {
+    pub raw JsVal
+}
+
+/// Marker type for `RenderedAgentInstructions`.
+pub type RenderedAgentInstructions {
+    pub raw JsVal
+}
+
+/// Marker type for `AgentInstructionChange`.
+pub type AgentInstructionChange {
+    pub raw JsVal
+}
+
+/// Marker type for `ChangeRenderItem`.
+pub type ChangeRenderItem {
+    pub raw JsVal
+}
+
+fn r_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn r_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn r_is_disabled_budget(max_bytes JsVal) bool {
+    if max_bytes.tag() == TAG_INT {
+        return max_bytes.as_int() <= 0
+    }
+    if max_bytes.tag() == TAG_FLOAT {
+        var x = max_bytes.as_f64()
+        if (x - x) != 0.0d { return true }
+        return x <= 0.0d
+    }
+    return true
+}
+
+fn r_max_bytes_int(max_bytes JsVal) int {
+    if max_bytes.tag() == TAG_INT { return max_bytes.as_int() }
+    if max_bytes.tag() == TAG_FLOAT { return max_bytes.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn r_max_bytes_str(max_bytes JsVal) Str {
+    if max_bytes.tag() == TAG_INT { return max_bytes.as_int().to(Str) }
+    if max_bytes.tag() == TAG_FLOAT { return max_bytes.as_f64().to(Str) }
+    return "0"
+}
+
+fn r_byte_len(value Str) int {
+    return ai_str_to_utf8_bytes(value).len()
+}
+
+fn r_decode_utf8_bytes(bytes List<int>, limit int) Str {
+    var out = ""
+    var i = 0
+    while i < limit {
+        var b0 = bytes.get(i) % 256
+        if b0 < 0 { b0 = b0 + 256 }
+        if b0 < 128 {
+            out = out + char.from_codepoint(b0).to(Str)
+            i = i + 1
+        } else if (b0 / 32) == 6 && (i + 1) < limit {
+            var b1 = bytes.get(i + 1) % 64
+            var cp = ((b0 % 32) * 64) + b1
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 2
+        } else if (b0 / 16) == 14 && (i + 2) < limit {
+            var b1 = bytes.get(i + 1) % 64
+            var b2 = bytes.get(i + 2) % 64
+            var cp = ((b0 % 16) * 4096) + (b1 * 64) + b2
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 3
+        } else if (b0 / 8) == 30 && (i + 3) < limit {
+            var b1 = bytes.get(i + 1) % 64
+            var b2 = bytes.get(i + 2) % 64
+            var b3 = bytes.get(i + 3) % 64
+            var cp = ((b0 % 8) * 262144) + (b1 * 4096) + (b2 * 64) + b3
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 4
+        } else {
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Codepoint-safe UTF-8 truncation matching `Buffer.subarray(0, end).toString('utf8')`.
+pub fn truncate_utf8(value Str, max_bytes int) Str {
+    var bytes = ai_str_to_utf8_bytes(value)
+    if bytes.len() <= max_bytes { return value }
+    var end = max_bytes
+    if end < 0 { end = 0 }
+    while end > 0 && ((bytes.get(end) % 256) / 64) == 2 {
+        end = end - 1
+    }
+    return r_decode_utf8_bytes(bytes, end)
+}
+
+fn r_replace_all(hay Str, needle Str, repl Str) Str {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 || nn > hn { return hay }
+    var out = ""
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            out = out + repl
+            i = i + nn
+        } else {
+            out = out + hay.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    while i < hn {
+        out = out + hay.slice(i, i + 1).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn r_escape_frame_body(body Str) Str {
+    return r_replace_all(body, SYSTEM_REMINDER_CLOSE, SYSTEM_REMINDER_CLOSE_ESC)
+}
+
+fn r_join_strs(parts List<Str>, sep Str) Str {
+    if parts.len() == 0 { return "" }
+    var out = parts.get(0).clone()
+    var i = 1
+    while i < parts.len() {
+        out = out + sep + parts.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+/// Ordered user-global scope directories.
+pub fn user_global_directories() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(USER_GLOBAL_DIRECTORY))
+    arr.arr_push(JsVal.of_str(AGENTS_GLOBAL_DIRECTORY))
+    return arr
+}
+
+/// Derive logical instruction scope from a model-facing path.
+pub fn scope_for_display_path(display_path Str) Str {
+    if display_path == DEFAULT_DSH_HOME_DISPLAY + "/" + USER_GLOBAL_FILE || display_path == "$" + DSH_HOME_ENV + "/" + USER_GLOBAL_FILE {
+        return USER_GLOBAL_DIRECTORY
+    }
+    if display_path == DEFAULT_AGENTS_HOME_DISPLAY + "/" + USER_GLOBAL_FILE || display_path == "$" + AGENTS_HOME_ENV + "/" + USER_GLOBAL_FILE {
+        return AGENTS_GLOBAL_DIRECTORY
+    }
+    return hp_dirname(display_path)
+}
+
+/// Whether a decoded scope directory is one of the two user-global roots.
+pub fn is_user_global_directory(directory Str) bool {
+    return directory == USER_GLOBAL_DIRECTORY || directory == AGENTS_GLOBAL_DIRECTORY
+}
+
+/// Candidate group key collapsing both user-global roots into `user-global`.
+pub fn instruction_candidate_group(directory Str) Str {
+    if directory == AGENTS_GLOBAL_DIRECTORY {
+        return USER_GLOBAL_DIRECTORY
+    }
+    return directory
+}
+
+/// Keep a project-relative path out of the user-global scope namespace.
+pub fn escape_project_display_path(relative_path Str) Str {
+    var first_sep = -1
+    var sep_ch = "/"
+    var i = 0
+    while i < relative_path.len() {
+        var cp = relative_path.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 {
+            first_sep = i
+            if cp == 92 { sep_ch = "\\" }
+            break
+        }
+        i = i + 1
+    }
+    var first = relative_path.clone()
+    if first_sep >= 0 {
+        first = relative_path.slice(0, first_sep).to(Str)
+    }
+    if is_user_global_directory(first) {
+        return "." + sep_ch + relative_path
+    }
+    return relative_path
+}
+
+fn r_nul_char() Str {
+    return char.from_codepoint(0).to(Str)
+}
+
+/// Compose the NUL-separated reconciliation key for one candidate file.
+pub fn candidate_scope_key(directory Str, candidate_name Str) Str {
+    return directory + r_nul_char() + candidate_name
+}
+
+/// Derive the per-candidate scope key for a loaded instruction file.
+pub fn instruction_scope_key(display_path Str) Str {
+    return candidate_scope_key(scope_for_display_path(display_path.clone()), hp_basename(display_path))
+}
+
+/// Recover directory and candidate name from a scope key.
+pub fn decode_scope_key(scope Str) JsVal {
+    var sep_idx = -1
+    var i = 0
+    while i < scope.len() {
+        if scope.char_at(i).to_codepoint() == 0 {
+            sep_idx = i
+            break
+        }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    if sep_idx < 0 {
+        out.set_str("directory", JsVal.of_str(scope))
+        out.set_str("candidateName", JsVal.of_str(""))
+        return out
+    }
+    out.set_str("directory", JsVal.of_str(scope.slice(0, sep_idx).to(Str)))
+    out.set_str("candidateName", JsVal.of_str(scope.slice(sep_idx + 1, scope.len()).to(Str)))
+    return out
+}
+
+fn r_section_text(file JsVal, style JsVal) Str {
+    var kind = r_gp(style.share(), "kind").as_str()
+    var disp = r_gp(file.share(), "displayPath").as_str()
+    var content = r_gp(file.share(), "content").as_str()
+    if kind == "baseline" {
+        return "Instructions from: " + disp + "\n\n" + content
+    }
+    var abs = r_gp(file, "absolutePath").as_str()
+    var by_path = r_gp(style, "byPath")
+    var item = r_gp(by_path, abs)
+    if item.tag() != TAG_OBJECT { return "" }
+    var ch = r_gp(item, "change")
+    var action = r_gp(ch.share(), "action").as_str()
+    var ch_path = r_gp(ch, "path").as_str()
+    if action == "set" {
+        var sc = scope_for_display_path(disp.clone())
+        var applicability = "These instructions apply to work under `" + sc + "`."
+        if is_user_global_directory(sc) {
+            applicability = "These user-global instructions apply to all work."
+        }
+        return "Additional instructions from: " + disp + "\n\n" + applicability + " " + ADDITIONAL_INSTRUCTIONS_GUIDANCE + "\n\n" + content
+    }
+    if action == "remove" {
+        return "Instructions removed: " + ch_path + "\n\nThe previously loaded instructions from this file no longer apply."
+    }
+    return "Updated instructions from: " + ch_path + "\n\nThis file changed after it was loaded. Use the following content instead of the previously loaded instructions from this file.\n\n" + content
+}
+
+fn r_marker_text(max_bytes JsVal, omitted JsVal, truncated JsVal) Str {
+    var olen = omitted.arr_len()
+    var tlen = truncated.arr_len()
+    if olen == 0 && tlen == 0 { return "" }
+    var parts = List<Str>.new()
+    if olen > 0 {
+        var oparts = List<Str>.new()
+        var oi = 0
+        while oi < olen {
+            oparts.push(r_gp(omitted.arr_get(oi), "displayPath").as_str())
+            oi = oi + 1
+        }
+        parts.push("omitted " + r_join_strs(oparts, ", "))
+    }
+    if tlen > 0 {
+        var tparts = List<Str>.new()
+        var ti = 0
+        while ti < tlen {
+            var tr = truncated.arr_get(ti)
+            var dp = r_gp(tr.share(), "displayPath").as_str()
+            var ob = r_gp(tr.share(), "originalBytes").as_int().to(Str)
+            var ib = r_gp(tr, "includedBytes").as_int().to(Str)
+            tparts.push(dp + " from " + ob + " to " + ib + " bytes")
+            ti = ti + 1
+        }
+        parts.push("truncated " + r_join_strs(tparts, ", "))
+    }
+    return "Workspace instruction budget " + r_max_bytes_str(max_bytes) + " bytes: " + r_join_strs(parts, "; ")
+}
+
+fn r_build_text(files JsVal, max_bytes JsVal, omitted JsVal, truncated JsVal, style JsVal, intro Str) Str {
+    var blocks = List<Str>.new()
+    var marker = r_marker_text(max_bytes, omitted, truncated)
+    if marker.len() > 0 { blocks.push(marker.move) }
+    if intro.len() > 0 { blocks.push(intro.clone()) }
+    var i = 0
+    while i < files.arr_len() {
+        var sec = r_section_text(files.arr_get(i), style.share())
+        if sec.len() > 0 { blocks.push(sec.move) }
+        i = i + 1
+    }
+    return SYSTEM_REMINDER_OPEN + "\n" + r_escape_frame_body(r_join_strs(blocks, "\n\n")) + "\n" + SYSTEM_REMINDER_CLOSE
+}
+
+fn r_with_truncated(file JsVal, included_bytes int) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("absolutePath", r_gp(file.share(), "absolutePath"))
+    out.set_str("displayPath", r_gp(file.share(), "displayPath"))
+    out.set_str("content", JsVal.of_str(truncate_utf8(r_gp(file.share(), "content").as_str(), included_bytes)))
+    var ver = r_gp(file, "version")
+    if ver.tag() != TAG_UNDEF { out.set_str("version", ver) }
+    return out
+}
+
+fn r_mk_omitted_entry(file JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("absolutePath", r_gp(file.share(), "absolutePath"))
+    out.set_str("displayPath", r_gp(file, "displayPath"))
+    return out
+}
+
+fn r_truncate_to_fit(file JsVal, max_bytes JsVal, max_b int, omitted JsVal, style JsVal, intro Str) JsVal {
+    var orig_bytes = r_byte_len(r_gp(file.share(), "content").as_str())
+    var low = 0
+    var high = orig_bytes
+    var best = r_with_truncated(file.share(), 0)
+    while low <= high {
+        var mid = (low + high) / 2
+        var cand = r_with_truncated(file.share(), mid)
+        var tarr = JsVal.of_array()
+        var tr = JsVal.of_object()
+        tr.set_str("displayPath", r_gp(file.share(), "displayPath"))
+        tr.set_str("originalBytes", JsVal.of_int(orig_bytes))
+        tr.set_str("includedBytes", JsVal.of_int(r_byte_len(r_gp(cand.share(), "content").as_str())))
+        tarr.arr_push(tr)
+        var farr = JsVal.of_array()
+        farr.arr_push(cand.share())
+        var txt = r_build_text(farr, max_bytes.share(), omitted.share(), tarr, style.share(), intro.clone())
+        if r_byte_len(txt) <= max_b {
+            best = cand
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return best
+}
+
+fn r_mk_ctx(text Str, omitted JsVal, truncated JsVal, represented JsVal, sections JsVal, intro JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(text))
+    out.set_str("omitted", omitted)
+    out.set_str("truncated", truncated)
+    out.set_str("represented", represented)
+    out.set_str("sections", sections)
+    out.set_str("intro", intro)
+    return out
+}
+
+fn r_render_context(files JsVal, max_bytes JsVal, style JsVal) JsVal {
+    var intro = r_gp(style.share(), "intro").as_str()
+    if r_is_disabled_budget(max_bytes.share()) {
+        return r_mk_ctx("", files, JsVal.of_array(), JsVal.of_array(), JsVal.of_array(), JsVal.of_undefined())
+    }
+    var max_b = r_max_bytes_int(max_bytes.share())
+    var empty_arr = JsVal.of_array()
+    var full_text = r_build_text(files.share(), max_bytes.share(), empty_arr.share(), empty_arr, style.share(), intro.clone())
+    if r_byte_len(full_text) <= max_b {
+        return r_mk_ctx(full_text, JsVal.of_array(), JsVal.of_array(), files.share(), files, JsVal.of_str(intro))
+    }
+
+    var n = files.arr_len()
+    var start = 1
+    while start < n {
+        var inc = JsVal.of_array()
+        var j = start
+        while j < n {
+            inc.arr_push(files.arr_get(j))
+            j = j + 1
+        }
+        var omit = JsVal.of_array()
+        var k = 0
+        while k < start {
+            omit.arr_push(r_mk_omitted_entry(files.arr_get(k)))
+            k = k + 1
+        }
+        var stxt = r_build_text(inc.share(), max_bytes.share(), omit.share(), JsVal.of_array(), style.share(), intro.clone())
+        if r_byte_len(stxt) <= max_b {
+            return r_mk_ctx(stxt, omit, JsVal.of_array(), inc.share(), inc, JsVal.of_str(intro))
+        }
+        start = start + 1
+    }
+
+    if n == 0 {
+        return r_mk_ctx("", JsVal.of_array(), JsVal.of_array(), JsVal.of_array(), JsVal.of_array(), JsVal.of_undefined())
+    }
+    var most_spec = files.arr_get(n - 1)
+    var omitted = JsVal.of_array()
+    var oi = 0
+    while oi < n - 1 {
+        omitted.arr_push(r_mk_omitted_entry(files.arr_get(oi)))
+        oi = oi + 1
+    }
+    var orig_bytes = r_byte_len(r_gp(most_spec.share(), "content").as_str())
+
+    var ci = 0
+    while ci < 2 {
+        var cand_intro = intro.clone()
+        if ci == 1 { cand_intro = COMPACT_AGENT_INSTRUCTIONS_INTRO }
+        var tf = r_truncate_to_fit(most_spec.share(), max_bytes.share(), max_b, omitted.share(), style.share(), cand_intro.clone())
+        var inc_b = r_byte_len(r_gp(tf.share(), "content").as_str())
+        var tarr = JsVal.of_array()
+        var tr = JsVal.of_object()
+        tr.set_str("displayPath", r_gp(most_spec.share(), "displayPath"))
+        tr.set_str("originalBytes", JsVal.of_int(orig_bytes))
+        tr.set_str("includedBytes", JsVal.of_int(inc_b))
+        tarr.arr_push(tr)
+        var farr = JsVal.of_array()
+        farr.arr_push(tf.share())
+        var txt = r_build_text(farr.share(), max_bytes.share(), omitted.share(), tarr.share(), style.share(), cand_intro.clone())
+        if r_byte_len(txt) <= max_b {
+            var rep = JsVal.of_array()
+            if inc_b > 0 || orig_bytes == 0 { rep.arr_push(most_spec) }
+            return r_mk_ctx(txt, omitted, tarr, rep, farr, JsVal.of_str(cand_intro))
+        }
+        ci = ci + 1
+    }
+
+    var zt = JsVal.of_array()
+    var ztr = JsVal.of_object()
+    ztr.set_str("displayPath", r_gp(most_spec.share(), "displayPath"))
+    ztr.set_str("originalBytes", JsVal.of_int(orig_bytes))
+    ztr.set_str("includedBytes", JsVal.of_int(0))
+    zt.arr_push(ztr)
+    var marker = r_marker_text(max_bytes.share(), omitted.share(), zt.share())
+    var compact_notice = marker + "\n\n" + COMPACT_AGENT_INSTRUCTIONS_INTRO
+    var heading = r_with_truncated(most_spec.share(), 0)
+    var cwh = r_escape_frame_body(compact_notice + "\n\n" + r_section_text(heading.share(), style))
+    if r_byte_len(cwh) <= max_b {
+        var rep2 = JsVal.of_array()
+        if orig_bytes == 0 { rep2.arr_push(most_spec) }
+        var sec2 = JsVal.of_array()
+        sec2.arr_push(heading)
+        return r_mk_ctx(cwh, omitted, zt, rep2, sec2, JsVal.of_undefined())
+    }
+    var final_txt = compact_notice.clone()
+    if r_byte_len(compact_notice) > max_b {
+        final_txt = truncate_utf8(compact_notice, max_b)
+    }
+    return r_mk_ctx(final_txt, omitted, zt, JsVal.of_array(), JsVal.of_array(), JsVal.of_undefined())
+}
+
+fn r_is_global_file(file JsVal) bool {
+    return is_user_global_directory(scope_for_display_path(r_gp(file, "displayPath").as_str()))
+}
+
+fn r_in_loaded_order(files JsVal, records JsVal) JsVal {
+    var by_path = JsVal.of_object()
+    var i = 0
+    while i < records.arr_len() {
+        var rec = records.arr_get(i)
+        var ap = r_gp(rec.share(), "absolutePath").as_str()
+        by_path.set_str(ap, rec)
+        i = i + 1
+    }
+    var out = JsVal.of_array()
+    var j = 0
+    while j < files.arr_len() {
+        var ap = r_gp(files.arr_get(j), "absolutePath").as_str()
+        if r_has_own(by_path.share(), ap.clone()) {
+            out.arr_push(r_gp(by_path.share(), ap))
+        }
+        j = j + 1
+    }
+    return out
+}
+
+fn r_render_chains(files JsVal, max_bytes JsVal, style JsVal) JsVal {
+    var whole = r_render_context(files.share(), max_bytes.share(), style.share())
+    var user_g = JsVal.of_array()
+    var proj = JsVal.of_array()
+    var ug_last = -1
+    var pr_last = -1
+    var i = 0
+    while i < files.arr_len() {
+        var f = files.arr_get(i)
+        if r_is_global_file(f.share()) {
+            user_g.arr_push(f)
+            ug_last = i
+        } else {
+            proj.arr_push(f)
+            pr_last = i
+        }
+        i = i + 1
+    }
+    var wo_len = r_gp(whole.share(), "omitted").arr_len()
+    var wt_len = r_gp(whole.share(), "truncated").arr_len()
+    if r_is_disabled_budget(max_bytes.share()) || user_g.arr_len() == 0 || proj.arr_len() == 0 || (wo_len == 0 && wt_len == 0) {
+        return whole
+    }
+    var c0 = r_render_context(user_g, max_bytes.share(), style.share())
+    var c1 = r_render_context(proj, max_bytes.share(), style.share())
+
+    var raw_omit = JsVal.of_array()
+    var raw_secs = JsVal.of_array()
+    var raw_rep = JsVal.of_array()
+    var k = 0
+    while k < r_gp(c0.share(), "omitted").arr_len() { raw_omit.arr_push(r_gp(c0.share(), "omitted").arr_get(k)); k = k + 1 }
+    k = 0
+    while k < r_gp(c1.share(), "omitted").arr_len() { raw_omit.arr_push(r_gp(c1.share(), "omitted").arr_get(k)); k = k + 1 }
+    k = 0
+    while k < r_gp(c0.share(), "sections").arr_len() { raw_secs.arr_push(r_gp(c0.share(), "sections").arr_get(k)); k = k + 1 }
+    k = 0
+    while k < r_gp(c1.share(), "sections").arr_len() { raw_secs.arr_push(r_gp(c1.share(), "sections").arr_get(k)); k = k + 1 }
+    k = 0
+    while k < r_gp(c0.share(), "represented").arr_len() { raw_rep.arr_push(r_gp(c0.share(), "represented").arr_get(k)); k = k + 1 }
+    k = 0
+    while k < r_gp(c1.share(), "represented").arr_len() { raw_rep.arr_push(r_gp(c1.share(), "represented").arr_get(k)); k = k + 1 }
+
+    var omitted = r_in_loaded_order(files.share(), raw_omit)
+    var sections = r_in_loaded_order(files.share(), raw_secs)
+    var represented = r_in_loaded_order(files, raw_rep)
+
+    var truncated = JsVal.of_array()
+    var first_c = c0.share()
+    var second_c = c1.share()
+    if ug_last >= pr_last {
+        first_c = c1.share()
+        second_c = c0.share()
+    }
+    k = 0
+    while k < r_gp(first_c.share(), "truncated").arr_len() { truncated.arr_push(r_gp(first_c.share(), "truncated").arr_get(k)); k = k + 1 }
+    k = 0
+    while k < r_gp(second_c, "truncated").arr_len() { truncated.arr_push(r_gp(second_c.share(), "truncated").arr_get(k)); k = k + 1 }
+
+    var style_intro = r_gp(style.share(), "intro").as_str()
+    var i0 = r_gp(c0, "intro")
+    var i1 = r_gp(c1, "intro")
+    var chosen_intro = ""
+    if (i0.tag() == TAG_STR && i0.as_str() == style_intro) || (i1.tag() == TAG_STR && i1.as_str() == style_intro) {
+        chosen_intro = style_intro
+    } else if i0.tag() == TAG_STR {
+        chosen_intro = i0.as_str()
+    } else if i1.tag() == TAG_STR {
+        chosen_intro = i1.as_str()
+    }
+
+    var text = r_build_text(sections.share(), max_bytes.share(), omitted.share(), truncated.share(), style, chosen_intro.clone())
+    var max_b = r_max_bytes_int(max_bytes)
+    if r_byte_len(text) > (2 * max_b) {
+        return whole
+    }
+    return r_mk_ctx(text, omitted, truncated, represented, sections, JsVal.of_str(chosen_intro))
+}
+
+fn r_baseline_style(files JsVal, replace_prev bool) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("kind", JsVal.of_str("baseline"))
+    var intro = AGENT_INSTRUCTIONS_INTRO
+    if replace_prev {
+        if files.arr_len() == 0 {
+            intro = EMPTY_REPLACEMENT_AGENT_INSTRUCTIONS_INTRO
+        } else {
+            intro = REPLACEMENT_AGENT_INSTRUCTIONS_INTRO
+        }
+    }
+    st.set_str("intro", JsVal.of_str(intro))
+    return st
+}
+
+/// Render a reconciliation batch and retain only represented transitions.
+pub fn render_instruction_changes(items JsVal, max_bytes JsVal) JsVal {
+    var by_path = JsVal.of_object()
+    var files = JsVal.of_array()
+    var i = 0
+    while i < items.arr_len() {
+        var it = items.arr_get(i)
+        var f = r_gp(it.share(), "file")
+        var ap = r_gp(f.share(), "absolutePath").as_str()
+        by_path.set_str(ap, it)
+        files.arr_push(f)
+        i = i + 1
+    }
+    var style = JsVal.of_object()
+    style.set_str("kind", JsVal.of_str("change"))
+    style.set_str("intro", JsVal.of_str(""))
+    style.set_str("byPath", by_path)
+    var rendered = r_render_chains(files, max_bytes, style)
+    var rep_set = JsVal.of_object()
+    var rep_arr = r_gp(rendered.share(), "represented")
+    var ri = 0
+    while ri < rep_arr.arr_len() {
+        rep_set.set_str(r_gp(rep_arr.arr_get(ri), "absolutePath").as_str(), JsVal.of_bool(true))
+        ri = ri + 1
+    }
+    var changes = JsVal.of_array()
+    var ci = 0
+    while ci < items.arr_len() {
+        var it = items.arr_get(ci)
+        var ap = r_gp(r_gp(it.share(), "file"), "absolutePath").as_str()
+        if r_has_own(rep_set.share(), ap) {
+            changes.arr_push(r_gp(it, "change"))
+        }
+        ci = ci + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("text", r_gp(rendered, "text"))
+    out.set_str("changes", changes)
+    return out
+}
+
+/// Render a baseline together with the represented source files.
+pub fn render_agent_instruction_set(files JsVal, options JsVal) JsVal {
+    var max_bytes = r_gp(options.share(), "maxBytes")
+    var rep_v = r_gp(options, "replacePreviousBaseline")
+    var replace_prev = rep_v.tag() == TAG_BOOL && rep_v.as_bool()
+    var style = r_baseline_style(files.share(), replace_prev)
+    var res = r_render_chains(files, max_bytes, style)
+    var rendered = JsVal.of_object()
+    rendered.set_str("text", r_gp(res.share(), "text"))
+    rendered.set_str("omitted", r_gp(res.share(), "omitted"))
+    rendered.set_str("truncated", r_gp(res.share(), "truncated"))
+    var out = JsVal.of_object()
+    out.set_str("rendered", rendered)
+    out.set_str("included", r_gp(res, "represented"))
+    return out
+}
+
+/// Public baseline renderer returning `{ text, omitted, truncated }`.
+pub fn render_agent_instructions(files JsVal, options JsVal) JsVal {
+    var res = render_agent_instruction_set(files, options)
+    return r_gp(res, "rendered")
+}

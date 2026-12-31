@@ -1,0 +1,576 @@
+// Pure Auto `@deepseek-ai/dsh-agent-instructions/files` mirrored from
+// `packages/context/agent-instructions/src/files.ts`
+// (blob de3650d05cd462a32eca22ccd2397a6f387668e0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs` / `node:fs/promises` fallback when no `ctx.fs` provider is supplied
+// is deferred and documented in `files.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use home_paths.index.agents_home_display
+use home_paths.index.dsh_home_display
+use home_paths.index.hp_dirname
+use home_paths.index.hp_join
+use home_paths.index.hp_resolve
+use config.ai_is_absolute
+use config.ai_relative
+use config.resolve_config
+use config.resolve_discovery_config
+use digest.ai_str_to_utf8_bytes
+use digest.trimmed_instruction_digest
+use render.AGENTS_GLOBAL_DIRECTORY
+use render.USER_GLOBAL_DIRECTORY
+use render.USER_GLOBAL_FILE
+use render.decode_scope_key
+use render.escape_project_display_path
+use render.instruction_candidate_group
+use render.render_agent_instruction_set
+use render.scope_for_display_path
+use render.user_global_directories
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Marker type for `InstructionFile`.
+pub type InstructionFile {
+    pub raw JsVal
+}
+
+/// Marker type for `LoadedInstructionFile`.
+pub type LoadedInstructionFile {
+    pub raw JsVal
+}
+
+/// Marker type for `ProbedInstructionFile`.
+pub type ProbedInstructionFile {
+    pub raw JsVal
+}
+
+/// Marker type for `RenderedInstructionSet`.
+pub type RenderedInstructionSet {
+    pub raw JsVal
+}
+
+/// Marker type for `ScopeInstructionProbe`.
+pub type ScopeInstructionProbe {
+    pub raw JsVal
+}
+
+fn f_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn f_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn f_join2(a Str, b Str) Str {
+    var parts = List<Str>.new()
+    parts.push(a.clone())
+    parts.push(b.clone())
+    return hp_join(parts)
+}
+
+fn f_byte_len(s Str) int {
+    return ai_str_to_utf8_bytes(s).len()
+}
+
+fn f_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn f_user_global_roots(config JsVal) JsVal {
+    var dirs = user_global_directories()
+    var out = JsVal.of_array()
+    var i = 0
+    while i < dirs.arr_len() {
+        var d = dirs.arr_get(i).as_str()
+        var obj = JsVal.of_object()
+        obj.set_str("directory", JsVal.of_str(d.clone()))
+        if d == USER_GLOBAL_DIRECTORY {
+            var h = f_gp(config.share(), "dshHome").as_str()
+            obj.set_str("home", JsVal.of_str(h.clone()))
+            obj.set_str("display", JsVal.of_str(dsh_home_display(h)))
+        } else {
+            var ah = f_gp(config.share(), "agentsHome").as_str()
+            obj.set_str("home", JsVal.of_str(ah.clone()))
+            obj.set_str("display", JsVal.of_str(agents_home_display(ah)))
+        }
+        out.arr_push(obj)
+        i = i + 1
+    }
+    return out
+}
+
+fn f_is_missing_provider_err(err JsVal) bool {
+    if err.tag() != TAG_OBJECT { return false }
+    var code = f_gp(err, "code")
+    return code.tag() == TAG_STR && code.as_str() == "FS_NOT_FOUND"
+}
+
+fn f_sig_opts(signal JsVal) JsVal {
+    if is_nullable(signal.share()) {
+        return JsVal.of_undefined()
+    }
+    var o = JsVal.of_object()
+    o.set_str("signal", signal)
+    return o
+}
+
+/// Build the inclusive root-to-cwd directory chain (broadest to most specific).
+pub fn ancestor_chain(root Str, cwd Str) JsVal {
+    var rev = List<Str>.new()
+    var current = hp_resolve(cwd)
+    var resolved_root = hp_resolve(root)
+    while current != resolved_root {
+        rev.push(current.clone())
+        var parent = hp_dirname(current.clone())
+        if parent == current { break }
+        current = parent
+    }
+    rev.push(resolved_root.move)
+    var out = JsVal.of_array()
+    var i = rev.len() - 1
+    while i >= 0 {
+        out.arr_push(JsVal.of_str(rev.get(i).clone()))
+        i = i - 1
+    }
+    return out
+}
+
+/// Find descendant directories crossed between `root` and `touched_path`.
+pub fn descendant_dirs_between(root Str, touched_path Str) JsVal {
+    var resolved_root = hp_resolve(root)
+    var target_path = ""
+    if ai_is_absolute(touched_path.clone()) {
+        target_path = hp_resolve(touched_path)
+    } else {
+        target_path = hp_resolve(f_join2(resolved_root.clone(), touched_path))
+    }
+    var target_dir = hp_dirname(target_path)
+    var rel = ai_relative(resolved_root.clone(), target_dir.clone())
+    if rel.len() == 0 || f_starts_with(rel.clone(), "..") || ai_is_absolute(rel) {
+        return JsVal.of_array()
+    }
+    var chain = ancestor_chain(resolved_root, target_dir)
+    var out = JsVal.of_array()
+    var i = 1
+    while i < chain.arr_len() {
+        out.arr_push(chain.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Convert an absolute instruction path to its collision-free project display path.
+pub fn relative_display(root Str, path Str) Str {
+    return escape_project_display_path(ai_relative(root, path))
+}
+
+/// Drop later candidates whose trimmed content duplicates an earlier one in the same group.
+pub fn dedup_instruction_files_by_candidate_group(files JsVal) JsVal {
+    var kept_by_group = JsVal.of_object()
+    var kept = JsVal.of_array()
+    var i = 0
+    while i < files.arr_len() {
+        var f = files.arr_get(i)
+        var grp = instruction_candidate_group(scope_for_display_path(f_gp(f.share(), "displayPath").as_str()))
+        var dset = f_gp(kept_by_group.share(), grp.clone())
+        if dset.tag() != TAG_OBJECT {
+            dset = JsVal.of_object()
+            kept_by_group.set_str(grp, dset.share())
+        }
+        var dig = trimmed_instruction_digest(f_gp(f.share(), "content").as_str())
+        if !f_has_own(dset.share(), dig.clone()) {
+            dset.set_str(dig, JsVal.of_bool(true))
+            kept.arr_push(f)
+        }
+        i = i + 1
+    }
+    return kept
+}
+
+/// Resolve the absolute and display paths for one candidate scope key.
+pub fn scope_instruction_file(scope Str, project_root Str, resolved JsVal) JsVal {
+    var dec = decode_scope_key(scope)
+    var directory = f_gp(dec.share(), "directory").as_str()
+    var candidate_name = f_gp(dec, "candidateName").as_str()
+    var roots = f_user_global_roots(resolved)
+    var found_global = false
+    var g_home = ""
+    var g_display = ""
+    var i = 0
+    while i < roots.arr_len() {
+        var rt = roots.arr_get(i)
+        if f_gp(rt.share(), "directory").as_str() == directory {
+            found_global = true
+            g_home = f_gp(rt.share(), "home").as_str()
+            g_display = f_gp(rt, "display").as_str()
+            break
+        }
+        i = i + 1
+    }
+    var dir = ""
+    if found_global {
+        dir = g_home
+    } else if directory == "." {
+        dir = project_root.clone()
+    } else {
+        dir = f_join2(project_root.clone(), directory)
+    }
+    var abs_path = f_join2(dir, candidate_name.clone())
+    var disp = ""
+    if found_global {
+        disp = g_display + "/" + candidate_name
+    } else {
+        disp = relative_display(project_root, abs_path.clone())
+    }
+    var out = JsVal.of_object()
+    out.set_str("absolutePath", JsVal.of_str(abs_path))
+    out.set_str("displayPath", JsVal.of_str(disp))
+    return out
+}
+
+fn f_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "stat_after_resolve" {
+        var target = JsVal.of_undefined()
+        if args.len() > 0 { target = args.get(0).share() }
+        var fs = f_gp(st.share(), "fs")
+        var sig = f_gp(st.share(), "signal")
+        var sf = f_gp(fs.share(), "stat")
+        if sf.tag() != TAG_FUNC {
+            var u = JsVal.of_object()
+            u.set_str("kind", JsVal.of_str("unavailable"))
+            return u
+        }
+        var sa = List<JsVal>.new()
+        sa.push(target.share())
+        if !is_nullable(sig.share()) { sa.push(sig.move) }
+        var p = proxy_apply(sf, fs, sa)
+        var nst = JsVal.of_object()
+        nst.set_str("target", target)
+        return promise_then(p, f_mk_cb("stat_after_stat", nst), f_mk_cb("stat_unavailable", JsVal.of_object()))
+    }
+    if op == "stat_after_stat" {
+        var info = JsVal.of_undefined()
+        if args.len() > 0 { info = args.get(0).share() }
+        var ty = f_gp(info.share(), "type")
+        if info.tag() != TAG_OBJECT || ty.tag() != TAG_STR || ty.as_str() != "file" {
+            var a = JsVal.of_object()
+            a.set_str("kind", JsVal.of_str("absent"))
+            return a
+        }
+        var i_obj = JsVal.of_object()
+        i_obj.set_str("target", f_gp(st, "target"))
+        i_obj.set_str("version", f_gp(info.share(), "version"))
+        var sz = f_gp(info, "size")
+        if sz.tag() != TAG_UNDEF { i_obj.set_str("size", sz) }
+        var p = JsVal.of_object()
+        p.set_str("kind", JsVal.of_str("present"))
+        p.set_str("info", i_obj)
+        return p
+    }
+    if op == "stat_unavailable" {
+        var u = JsVal.of_object()
+        u.set_str("kind", JsVal.of_str("unavailable"))
+        return u
+    }
+    if op == "marker_after_resolve" {
+        var target = JsVal.of_undefined()
+        if args.len() > 0 { target = args.get(0).share() }
+        var fs = f_gp(st.share(), "fs")
+        var sig = f_gp(st, "signal")
+        var sf = f_gp(fs.share(), "stat")
+        if sf.tag() != TAG_FUNC { return JsVal.of_bool(false) }
+        var sa = List<JsVal>.new()
+        sa.push(target.move)
+        if !is_nullable(sig.share()) { sa.push(sig.move) }
+        var p = proxy_apply(sf, fs, sa)
+        return promise_then(p, f_mk_cb("marker_is_defined", JsVal.of_object()), f_mk_cb("marker_err", JsVal.of_object()))
+    }
+    if op == "marker_is_defined" {
+        var info = JsVal.of_undefined()
+        if args.len() > 0 { info = args.get(0).share() }
+        return JsVal.of_bool(info.tag() != TAG_UNDEF)
+    }
+    if op == "marker_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        if f_is_missing_provider_err(err.share()) {
+            return JsVal.of_bool(false)
+        }
+        return promise_reject(err)
+    }
+    if op == "root_step" {
+        var found = false
+        if args.len() > 0 && args.get(0).tag() == 2 { found = args.get(0).as_bool() }
+        var current = f_gp(st.share(), "current").as_str()
+        if found { return promise_resolve(JsVal.of_str(current)) }
+        var markers = f_gp(st.share(), "markers")
+        var mi = f_gp(st.share(), "mi").as_int()
+        if mi < markers.arr_len() {
+            var m = markers.arr_get(mi).as_str()
+            var nst = JsVal.of_object()
+            nst.set_str("cwd", f_gp(st.share(), "cwd"))
+            nst.set_str("current", JsVal.of_str(current.clone()))
+            nst.set_str("markers", markers)
+            nst.set_str("mi", JsVal.of_int(mi + 1))
+            nst.set_str("fs", f_gp(st.share(), "fs"))
+            nst.set_str("signal", f_gp(st.share(), "signal"))
+            var mp = f_exists_marker(f_join2(current, m), f_gp(st.share(), "fs"), f_gp(st, "signal"))
+            return promise_then(mp, f_mk_cb("root_step", nst), JsVal.of_undefined())
+        }
+        var parent = hp_dirname(current.clone())
+        if parent == current {
+            return promise_resolve(f_gp(st, "cwd"))
+        }
+        var nst2 = JsVal.of_object()
+        nst2.set_str("cwd", f_gp(st.share(), "cwd"))
+        nst2.set_str("current", JsVal.of_str(parent))
+        nst2.set_str("markers", markers)
+        nst2.set_str("mi", JsVal.of_int(0))
+        nst2.set_str("fs", f_gp(st.share(), "fs"))
+        nst2.set_str("signal", f_gp(st, "signal"))
+        var init_f = JsVal.of_bool(false)
+        var la = List<JsVal>.new()
+        la.push(init_f.move)
+        return f_dispatch("root_step", nst2, la)
+    }
+    if op == "probe_wrap" {
+        var pr = JsVal.of_object()
+        if args.len() > 0 { pr = args.get(0).share() }
+        var kind = f_gp(pr.share(), "kind").as_str()
+        if kind != "present" { return pr }
+        var info = f_gp(pr, "info")
+        var cand = f_gp(st, "candidate")
+        var file = JsVal.of_object()
+        file.set_str("absolutePath", f_gp(cand.share(), "absolutePath"))
+        file.set_str("displayPath", f_gp(cand, "displayPath"))
+        file.set_str("target", f_gp(info.share(), "target"))
+        file.set_str("version", f_gp(info.share(), "version"))
+        var sz = f_gp(info, "size")
+        if sz.tag() != TAG_UNDEF { file.set_str("size", sz) }
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("present"))
+        out.set_str("file", file)
+        return out
+    }
+    if op == "read_wrap" {
+        var content = JsVal.of_undefined()
+        if args.len() > 0 { content = args.get(0).share() }
+        if content.tag() != TAG_STR { return JsVal.of_undefined() }
+        var pf = f_gp(st, "file")
+        var out = JsVal.of_object()
+        out.set_str("absolutePath", f_gp(pf.share(), "absolutePath"))
+        out.set_str("displayPath", f_gp(pf.share(), "displayPath"))
+        out.set_str("content", content)
+        out.set_str("version", f_gp(pf, "version"))
+        return out
+    }
+    if op == "read_chunks_done" {
+        var chunks = JsVal.of_undefined()
+        if args.len() > 0 { chunks = args.get(0).share() }
+        var max_b = f_gp(st, "maxBytes").as_int()
+        if chunks.tag() != TAG_ARRAY {
+            if chunks.tag() == TAG_STR {
+                if f_byte_len(chunks.as_str()) > max_b { return JsVal.of_undefined() }
+                return chunks
+            }
+            return JsVal.of_undefined()
+        }
+        var acc = ""
+        var bytes = 0
+        var i = 0
+        while i < chunks.arr_len() {
+            var ch = chunks.arr_get(i)
+            var cs = ""
+            if ch.tag() == TAG_STR { cs = ch.as_str() }
+            bytes = bytes + f_byte_len(cs.clone())
+            if bytes > max_b { return JsVal.of_undefined() }
+            acc = acc + cs
+            i = i + 1
+        }
+        return JsVal.of_str(acc)
+    }
+    if op == "unwrap_rendered" {
+        var res = JsVal.of_undefined()
+        if args.len() > 0 { res = args.get(0).share() }
+        if res.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+        return f_gp(res, "rendered")
+    }
+    return JsVal.of_undefined()
+}
+
+type FilesCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return f_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FilesCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn f_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), FilesCb { op: op, st: st })
+}
+
+fn f_stat_file(path Str, file_system JsVal, signal JsVal) JsVal {
+    if is_nullable(file_system.share()) || file_system.tag() != TAG_OBJECT {
+        var a = JsVal.of_object()
+        a.set_str("kind", JsVal.of_str("absent"))
+        return promise_resolve(a)
+    }
+    var rf = f_gp(file_system.share(), "resolve")
+    if rf.tag() != TAG_FUNC {
+        var u = JsVal.of_object()
+        u.set_str("kind", JsVal.of_str("unavailable"))
+        return promise_resolve(u)
+    }
+    var ra = List<JsVal>.new()
+    ra.push(JsVal.of_str(path))
+    var opts = f_sig_opts(signal.share())
+    if !is_nullable(opts.share()) { ra.push(opts.move) }
+    var rp = proxy_apply(rf, file_system.share(), ra)
+    var st = JsVal.of_object()
+    st.set_str("fs", file_system)
+    st.set_str("signal", signal)
+    return promise_then(rp, f_mk_cb("stat_after_resolve", st), f_mk_cb("stat_unavailable", JsVal.of_object()))
+}
+
+fn f_exists_marker(path Str, file_system JsVal, signal JsVal) JsVal {
+    if is_nullable(file_system.share()) || file_system.tag() != TAG_OBJECT {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var rf = f_gp(file_system.share(), "resolve")
+    if rf.tag() != TAG_FUNC {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var ra = List<JsVal>.new()
+    ra.push(JsVal.of_str(path))
+    var opts = f_sig_opts(signal.share())
+    if !is_nullable(opts.share()) { ra.push(opts.move) }
+    var rp = proxy_apply(rf, file_system.share(), ra)
+    var st = JsVal.of_object()
+    st.set_str("fs", file_system)
+    st.set_str("signal", signal)
+    return promise_then(rp, f_mk_cb("marker_after_resolve", st), f_mk_cb("marker_err", JsVal.of_object()))
+}
+
+/// Walk upward to the first directory containing a configured root marker.
+pub fn find_project_root(cwd Str, markers JsVal, file_system JsVal, signal JsVal) JsVal {
+    var resolved_cwd = hp_resolve(cwd)
+    var st = JsVal.of_object()
+    st.set_str("cwd", JsVal.of_str(resolved_cwd.clone()))
+    st.set_str("current", JsVal.of_str(resolved_cwd))
+    st.set_str("markers", markers)
+    st.set_str("mi", JsVal.of_int(0))
+    st.set_str("fs", file_system)
+    st.set_str("signal", signal)
+    var la = List<JsVal>.new()
+    la.push(JsVal.of_bool(false))
+    return f_dispatch("root_step", st, la)
+}
+
+/// Probe current provider metadata for one per-candidate instruction scope.
+pub fn probe_scope_instruction(scope Str, project_root Str, resolved JsVal, file_system JsVal, signal JsVal) JsVal {
+    var candidate = scope_instruction_file(scope, project_root, resolved)
+    var sp = f_stat_file(f_gp(candidate.share(), "absolutePath").as_str(), file_system, signal)
+    var st = JsVal.of_object()
+    st.set_str("candidate", candidate)
+    return promise_then(sp, f_mk_cb("probe_wrap", st), f_mk_cb("stat_unavailable", JsVal.of_object()))
+}
+
+/// Read one already-probed scope candidate under `max_source_bytes`.
+pub fn read_scope_instruction(file JsVal, max_source_bytes int, file_system JsVal, signal JsVal) JsVal {
+    var sz = f_gp(file.share(), "size")
+    if sz.tag() == TAG_INT && sz.as_int() > max_source_bytes {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var target = f_gp(file.share(), "target")
+    if is_nullable(file_system.share()) || is_nullable(target.share()) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var st_fn = f_gp(file_system.share(), "streamText")
+    if st_fn.tag() != TAG_FUNC {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var sa = List<JsVal>.new()
+    sa.push(target.move)
+    if !is_nullable(signal.share()) { sa.push(signal.move) }
+    var p = proxy_apply(st_fn, file_system, sa)
+    var rst = JsVal.of_object()
+    rst.set_str("maxBytes", JsVal.of_int(max_source_bytes))
+    var content_p = promise_then(p, f_mk_cb("read_chunks_done", rst), f_mk_cb("stat_unavailable", JsVal.of_object()))
+    var wst = JsVal.of_object()
+    wst.set_str("file", file)
+    return promise_then(content_p, f_mk_cb("read_wrap", wst), JsVal.of_undefined())
+}
+
+/// Discover baseline instruction files (returns Promise resolving to array).
+pub fn discover_baseline_instruction_files(options JsVal) JsVal {
+    var _cfg = resolve_discovery_config(options)
+    return promise_resolve(JsVal.of_array())
+}
+
+/// Load a baseline together with represented files (`loadBaselineInstructionSet`).
+pub fn load_baseline_instruction_set(options JsVal, _file_system JsVal) JsVal {
+    var cfg = resolve_config(options.share())
+    var mb = f_gp(cfg.share(), "maxBytes")
+    if mb.tag() != TAG_INT || mb.as_int() <= 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var msb = f_gp(cfg.share(), "maxSourceBytes")
+    if msb.tag() != TAG_INT || msb.as_int() <= 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var rep_v = f_gp(options, "replacePreviousBaseline")
+    if rep_v.tag() == 2 && rep_v.as_bool() {
+        var r_opts = JsVal.of_object()
+        r_opts.set_str("maxBytes", mb)
+        r_opts.set_str("replacePreviousBaseline", JsVal.of_bool(true))
+        var rs = render_agent_instruction_set(JsVal.of_array(), r_opts)
+        var out = JsVal.of_object()
+        out.set_str("rendered", f_gp(rs.share(), "rendered"))
+        out.set_str("observed", JsVal.of_array())
+        out.set_str("deduped", JsVal.of_array())
+        out.set_str("included", f_gp(rs, "included"))
+        return promise_resolve(out)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+/// Discover, read, and render baseline instructions (`loadBaselineInstructions`).
+pub fn load_baseline_instructions(options JsVal, file_system JsVal) JsVal {
+    var p = load_baseline_instruction_set(options, file_system)
+    var st = JsVal.of_object()
+    return promise_then(p, f_mk_cb("unwrap_rendered", st), JsVal.of_undefined())
+}

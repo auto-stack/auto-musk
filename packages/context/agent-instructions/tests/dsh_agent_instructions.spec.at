@@ -1,0 +1,194 @@
+// Behavioral parity spec for PLAN-255 (`@deepseek-ai/dsh-agent-instructions`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use schemastery.index.js_json_stringify
+use dsh_agent_instructions.index.agent_instructions_message
+use dsh_agent_instructions.index.baseline_instruction_state
+use dsh_agent_instructions.index.candidate_scope_key
+use dsh_agent_instructions.index.decode_scope_key
+use dsh_agent_instructions.index.dedup_instruction_files_by_candidate_group
+use dsh_agent_instructions.index.escape_project_display_path
+use dsh_agent_instructions.index.instruction_candidate_group
+use dsh_agent_instructions.index.instruction_content_sha1
+use dsh_agent_instructions.index.instruction_scope_key
+use dsh_agent_instructions.index.render_agent_instructions
+use dsh_agent_instructions.index.resolve_config
+use dsh_agent_instructions.index.scope_for_display_path
+use dsh_agent_instructions.index.trimmed_instruction_digest
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn replace_bs(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 92 {
+            out = out + "/"
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn mk_file(abs_p Str, disp_p Str, content Str, ver JsVal) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("absolutePath", JsVal.of_str(abs_p))
+    f.set_str("displayPath", JsVal.of_str(disp_p))
+    f.set_str("content", JsVal.of_str(content))
+    if !is_nullable(ver.share()) {
+        f.set_str("version", ver)
+    }
+    return f
+}
+
+fn case_1() void {
+    var c = "case_1_digest_and_config"
+    var h_empty = instruction_content_sha1("")
+    var h_abc = instruction_content_sha1("abc")
+    var h_long = instruction_content_sha1("The quick brown fox jumps over the lazy dog and adds extra padding bytes!")
+    var h_trim = trimmed_instruction_digest("  hello\n\t")
+    var h_plain = instruction_content_sha1("hello")
+    var f1 = JsVal.of_object()
+    f1.set_str("hEmpty", JsVal.of_str(h_empty))
+    f1.set_str("hAbc", JsVal.of_str(h_abc))
+    f1.set_str("hLong", JsVal.of_str(h_long))
+    f1.set_str("trimEq", JsVal.of_bool(h_trim == h_plain))
+    emit(c, 1, "sha1", f1)
+
+    var cin = JsVal.of_object()
+    cin.set_str("maxBytes", JsVal.of_int(1024))
+    var cands = JsVal.of_array()
+    cands.arr_push(JsVal.of_str("AGENTS.md"))
+    cands.arr_push(JsVal.of_str(""))
+    cands.arr_push(JsVal.of_str("."))
+    cands.arr_push(JsVal.of_str(".."))
+    cands.arr_push(JsVal.of_str("sub/AGENTS.md"))
+    cands.arr_push(JsVal.of_str("a\\b.md"))
+    cands.arr_push(JsVal.of_str("CLAUDE.md"))
+    cin.set_str("instructionFileCandidates", cands)
+    var cfg = resolve_config(cin)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("maxBytes", gp(cfg.share(), "maxBytes"))
+    f2.set_str("maxSourceBytes", gp(cfg.share(), "maxSourceBytes"))
+    f2.set_str("candidates", gp(cfg.share(), "instructionFileCandidates"))
+    f2.set_str("locals", gp(cfg, "localInstructionFileCandidates"))
+    emit(c, 2, "config", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2() void {
+    var c = "case_2_scopes_and_dedup"
+    var g_scope = scope_for_display_path("~/.dsh/AGENTS.md")
+    var a_scope = scope_for_display_path("~/.agents/AGENTS.md")
+    var p_esc = escape_project_display_path("user-global/AGENTS.md")
+    var key = instruction_scope_key("~/.dsh/AGENTS.md")
+    var dec = decode_scope_key(key.clone())
+
+    var files = JsVal.of_array()
+    files.arr_push(mk_file("/home/.dsh/AGENTS.md", "~/.dsh/AGENTS.md", "Rule A", JsVal.of_undefined()))
+    files.arr_push(mk_file("/home/.agents/AGENTS.md", "~/.agents/AGENTS.md", "  Rule A \n", JsVal.of_undefined()))
+    files.arr_push(mk_file("/repo/AGENTS.md", "AGENTS.md", "Rule A", JsVal.of_undefined()))
+    var deduped = dedup_instruction_files_by_candidate_group(files)
+    var kpaths = JsVal.of_array()
+    var i = 0
+    while i < deduped.arr_len() {
+        kpaths.arr_push(gp(deduped.arr_get(i), "displayPath"))
+        i = i + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("gScope", JsVal.of_str(g_scope.clone()))
+    f1.set_str("aScope", JsVal.of_str(a_scope.clone()))
+    f1.set_str("gGroup", JsVal.of_str(instruction_candidate_group(g_scope)))
+    f1.set_str("aGroup", JsVal.of_str(instruction_candidate_group(a_scope)))
+    f1.set_str("escapedWinOrPosix", JsVal.of_str(replace_bs(p_esc)))
+    f1.set_str("decDir", gp(dec.share(), "directory"))
+    f1.set_str("decName", gp(dec, "candidateName"))
+    emit(c, 1, "scopes", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("keptCount", JsVal.of_int(deduped.arr_len()))
+    f2.set_str("keptPaths", kpaths)
+    f2.set_str("keyEq", JsVal.of_bool(key == candidate_scope_key("user-global", "AGENTS.md")))
+    emit(c, 2, "dedup", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3() void {
+    var c = "case_3_render_and_state"
+    var files = JsVal.of_array()
+    files.arr_push(mk_file("/repo/AGENTS.md", "AGENTS.md", "Top </system-reminder> rule", JsVal.of_undefined()))
+    files.arr_push(mk_file("/repo/sub/AGENTS.md", "sub/AGENTS.md", "Nested rule body", JsVal.of_undefined()))
+    var o_full = JsVal.of_object()
+    o_full.set_str("maxBytes", JsVal.of_int(2000))
+    var full = render_agent_instructions(files.share(), o_full)
+    var o_tight = JsVal.of_object()
+    o_tight.set_str("maxBytes", JsVal.of_int(320))
+    var tight = render_agent_instructions(files.share(), o_tight)
+    var o_dis = JsVal.of_object()
+    o_dis.set_str("maxBytes", JsVal.of_int(0))
+    var disabled = render_agent_instructions(files, o_dis)
+
+    var msg = agent_instructions_message("hi")
+    var bfiles = JsVal.of_array()
+    bfiles.arr_push(mk_file("/repo/AGENTS.md", "AGENTS.md", "Rule A", JsVal.of_str("v1")))
+    var bstate = baseline_instruction_state(bfiles)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("fullHasEscape", JsVal.of_bool(str_contains(gp(full.share(), "text").as_str(), "<\\/system-reminder>")))
+    f1.set_str("fullOmitted", JsVal.of_int(gp(full.share(), "omitted").arr_len()))
+    f1.set_str("fullTruncated", JsVal.of_int(gp(full, "truncated").arr_len()))
+    f1.set_str("tightLenLe", JsVal.of_bool(gp(tight.share(), "text").as_str().len() <= 320))
+    f1.set_str("tightOmittedCount", JsVal.of_int(gp(tight, "omitted").arr_len()))
+    f1.set_str("disabledText", gp(disabled.share(), "text"))
+    f1.set_str("disabledOmitted", JsVal.of_int(gp(disabled, "omitted").arr_len()))
+    emit(c, 1, "render", f1)
+
+    var ch_obj = gp(bstate.share(), "changes")
+    var ver_obj = gp(bstate, "versions")
+    var f2 = JsVal.of_object()
+    f2.set_str("msgRole", gp(msg.share(), "role"))
+    f2.set_str("msgKind", gp(gp(msg, "source"), "kind"))
+    f2.set_str("changeCount", JsVal.of_int(ch_obj.own_enumerable_string_keys().len()))
+    f2.set_str("versionCount", JsVal.of_int(ver_obj.own_enumerable_string_keys().len()))
+    emit(c, 2, "state", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+}
