@@ -1,0 +1,402 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` server probe mirrored from
+// `packages/mcp/mcp-client/src/probe.ts`
+// (blob 1276286ca5fe025ac2e2c0332598f261730990dd) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `@modelcontextprotocol/client` `Client` is constructed via optional
+// `mcp_client_get_host().createClient(...)` hook (or default stub).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use credentials.mcp_template_binding_create
+use deadline.mcp_client_get_host
+use generation.mcp_generation_create
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+const DEFAULT_PROBE_TIMEOUT_MS int = 10000
+const PROBE_MAX_PAGES int = 16
+const PROBE_MAX_TOOL_NAMES int = 512
+
+/// Type marker for `McpProbeOptions`.
+pub type McpProbeOptions {
+    pub raw JsVal
+}
+
+fn pr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pr_now_ms() int {
+    var host = mcp_client_get_host()
+    var nf = pr_gp(host.share(), "now")
+    if nf.tag() == TAG_FUNC {
+        var v = proxy_apply(nf, host, List<JsVal>.new())
+        if v.tag() == TAG_INT { return v.as_int() }
+        if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    }
+    return 0
+}
+
+fn pr_resolve_options(options JsVal) JsVal {
+    var timeout_v = pr_gp(options.share(), "timeoutMs")
+    var timeout_ms = DEFAULT_PROBE_TIMEOUT_MS
+    if !is_nullable(timeout_v.share()) {
+        if timeout_v.tag() == TAG_INT && timeout_v.as_int() > 0 {
+            timeout_ms = timeout_v.as_int()
+        } else if timeout_v.tag() == TAG_FLOAT && timeout_v.as_f64() > 0.0d {
+            timeout_ms = timeout_v.as_f64().to(i64).to(int)
+            if timeout_ms < 1 { timeout_ms = 1 }
+        } else {
+            throw_plain_error("TypeError", "probeServer: timeoutMs must be a positive finite number")
+        }
+    }
+    var pages_v = pr_gp(options.share(), "maxPages")
+    var max_pages = PROBE_MAX_PAGES
+    if !is_nullable(pages_v.share()) {
+        if pages_v.tag() == TAG_INT && pages_v.as_int() >= 1 {
+            max_pages = pages_v.as_int()
+        } else {
+            throw_plain_error("TypeError", "probeServer: maxPages must be a positive safe integer")
+        }
+    }
+    var names_v = pr_gp(options.share(), "maxToolNames")
+    var max_names = PROBE_MAX_TOOL_NAMES
+    if !is_nullable(names_v.share()) {
+        if names_v.tag() == TAG_INT && names_v.as_int() >= 1 {
+            max_names = names_v.as_int()
+        } else {
+            throw_plain_error("TypeError", "probeServer: maxToolNames must be a positive safe integer")
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+    out.set_str("maxPages", JsVal.of_int(max_pages))
+    out.set_str("maxToolNames", JsVal.of_int(max_names))
+    out.set_str("signal", pr_gp(options, "signal"))
+    return out
+}
+
+fn pr_remaining(st JsVal) int {
+    var timeout_ms = pr_gp(st.share(), "timeoutMs").as_int()
+    var started_at = pr_gp(st, "startedAt").as_int()
+    return timeout_ms - (pr_now_ms() - started_at)
+}
+
+fn pr_merge_close(result JsVal, close_res JsVal) JsVal {
+    var out = JsVal.of_object()
+    var k1 = result.own_enumerable_string_keys()
+    var i = 0
+    while i < k1.len() {
+        var k = k1.get(i).clone()
+        out.set_str(k.clone(), pr_gp(result.share(), k))
+        i = i + 1
+    }
+    var k2 = close_res.own_enumerable_string_keys()
+    var j = 0
+    while j < k2.len() {
+        var k = k2.get(j).clone()
+        out.set_str(k.clone(), pr_gp(close_res.share(), k))
+        j = j + 1
+    }
+    return out
+}
+
+fn pr_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "diag_cleanup" {
+        var binding = pr_gp(st, "binding")
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var a = List<JsVal>.new()
+        a.push(err)
+        a.push(JsVal.of_str("cleanup"))
+        return proxy_apply(pr_gp(binding.share(), "diagnostic"), binding, a)
+    }
+    if op == "on_abort" {
+        var gen = pr_gp(st, "generation")
+        var _c = proxy_apply(pr_gp(gen.share(), "close"), gen, List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_op" {
+        var sig = JsVal.of_undefined()
+        if args.len() > 0 { sig = args.get(0).share() }
+        var binding = pr_gp(st, "binding")
+        var a = List<JsVal>.new()
+        a.push(sig)
+        return proxy_apply(pr_gp(binding.share(), "resolve"), binding, a)
+    }
+    if op == "after_resolve" {
+        var resolved = JsVal.of_undefined()
+        if args.len() > 0 { resolved = args.get(0).share() }
+        var gen = pr_gp(st.share(), "generation")
+        var ca = List<JsVal>.new()
+        ca.push(resolved)
+        ca.push(JsVal.of_int(pr_remaining(st.share())))
+        var cp = proxy_apply(pr_gp(gen.share(), "connect"), gen, ca)
+        return promise_then(cp, pr_mk_cb("after_connect", st.share()), pr_mk_cb("on_fail", st))
+    }
+    if op == "after_connect" {
+        var client = pr_gp(st.share(), "client")
+        var sv_fn = pr_gp(client.share(), "getServerVersion")
+        if sv_fn.tag() == TAG_FUNC {
+            var ident = proxy_apply(sv_fn, client.share(), List<JsVal>.new())
+            if ident.tag() == TAG_OBJECT {
+                var info = JsVal.of_object()
+                info.set_str("name", pr_gp(ident.share(), "name"))
+                info.set_str("version", pr_gp(ident, "version"))
+                st.set_str("serverInfo", info)
+            }
+        }
+        st.set_str("stage", JsVal.of_str("list"))
+        var caps_fn = pr_gp(client.share(), "getServerCapabilities")
+        var has_tools = false
+        if caps_fn.tag() == TAG_FUNC {
+            var caps = proxy_apply(caps_fn, client, List<JsVal>.new())
+            if caps.tag() == TAG_OBJECT && pr_gp(caps, "tools").tag() != TAG_UNDEF {
+                has_tools = true
+            }
+        }
+        if !has_tools {
+            return pr_finish_ok(st)
+        }
+        return pr_list_page(st)
+    }
+    if op == "list_req_op" {
+        var sig = JsVal.of_undefined()
+        if args.len() > 0 { sig = args.get(0).share() }
+        var client = pr_gp(st.share(), "client")
+        var cursor = pr_gp(st, "cursor")
+        var req = JsVal.of_object()
+        req.set_str("method", JsVal.of_str("tools/list"))
+        if cursor.tag() == TAG_STR {
+            var params = JsVal.of_object()
+            params.set_str("cursor", cursor)
+            req.set_str("params", params)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("signal", sig)
+        var rf = pr_gp(client.share(), "request")
+        var ra = List<JsVal>.new()
+        ra.push(req)
+        ra.push(opts)
+        return proxy_apply(rf, client, ra)
+    }
+    if op == "after_page" {
+        var resp = JsVal.of_object()
+        if args.len() > 0 { resp = args.get(0).share() }
+        var tools = pr_gp(resp.share(), "tools")
+        var tool_names = pr_gp(st.share(), "toolNames")
+        var max_names = pr_gp(st.share(), "maxToolNames").as_int()
+        var truncated = false
+        if tools.tag() == TAG_ARRAY {
+            var i = 0
+            while i < tools.arr_len() {
+                if tool_names.arr_len() >= max_names {
+                    truncated = true
+                    break
+                }
+                var tv = pr_gp(tools.arr_get(i), "name")
+                tool_names.arr_push(tv)
+                i = i + 1
+            }
+        }
+        var next_cursor = pr_gp(resp, "nextCursor")
+        var page = pr_gp(st.share(), "page").as_int()
+        var max_pages = pr_gp(st.share(), "maxPages").as_int()
+        st.set_str("truncated", JsVal.of_bool(truncated))
+        if next_cursor.tag() == TAG_UNDEF || truncated {
+            return pr_finish_ok(st)
+        }
+        if page == max_pages - 1 {
+            st.set_str("truncated", JsVal.of_bool(true))
+            return pr_finish_ok(st)
+        }
+        st.set_str("cursor", next_cursor)
+        st.set_str("page", JsVal.of_int(page + 1))
+        return pr_list_page(st)
+    }
+    if op == "on_fail" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var sig = pr_gp(st.share(), "signal")
+        var aborted = false
+        if !is_nullable(sig.share()) {
+            var ab = pr_gp(sig, "aborted")
+            aborted = ab.tag() == TAG_BOOL && ab.as_bool()
+        }
+        var stage = pr_gp(st.share(), "stage").as_str()
+        var msg = "probe aborted"
+        if !aborted {
+            var binding = pr_gp(st.share(), "binding")
+            var da = List<JsVal>.new()
+            da.push(err)
+            da.push(JsVal.of_str(stage.clone()))
+            var d = proxy_apply(pr_gp(binding.share(), "diagnostic"), binding, da)
+            if d.tag() == TAG_STR { msg = d.as_str() }
+        }
+        var res = JsVal.of_object()
+        res.set_str("ok", JsVal.of_bool(false))
+        res.set_str("stage", JsVal.of_str(stage))
+        res.set_str("message", JsVal.of_str(msg))
+        res.set_str("durationMs", JsVal.of_int(pr_now_ms() - pr_gp(st.share(), "startedAt").as_int()))
+        return pr_close_and_return(st, res)
+    }
+    if op == "merge_close_cb" {
+        var close_res = JsVal.of_object()
+        if args.len() > 0 { close_res = args.get(0).share() }
+        return pr_merge_close(st, close_res)
+    }
+    return JsVal.of_undefined()
+}
+
+fn pr_list_page(st JsVal) JsVal {
+    var gen = pr_gp(st.share(), "generation")
+    var ra = List<JsVal>.new()
+    ra.push(pr_mk_cb("list_req_op", st.share()))
+    ra.push(JsVal.of_int(pr_remaining(st.share())))
+    var lp = proxy_apply(pr_gp(gen.share(), "run"), gen, ra)
+    return promise_then(lp, pr_mk_cb("after_page", st.share()), pr_mk_cb("on_fail", st))
+}
+
+fn pr_finish_ok(st JsVal) JsVal {
+    var res = JsVal.of_object()
+    res.set_str("ok", JsVal.of_bool(true))
+    var info = pr_gp(st.share(), "serverInfo")
+    if info.tag() != TAG_UNDEF {
+        res.set_str("serverInfo", info)
+    }
+    res.set_str("toolNames", pr_gp(st.share(), "toolNames"))
+    res.set_str("truncated", pr_gp(st.share(), "truncated"))
+    res.set_str("durationMs", JsVal.of_int(pr_now_ms() - pr_gp(st.share(), "startedAt").as_int()))
+    return pr_close_and_return(st, res)
+}
+
+fn pr_close_and_return(st JsVal, result JsVal) JsVal {
+    var sig = pr_gp(st.share(), "signal")
+    var listener = pr_gp(st.share(), "abortListener")
+    if !is_nullable(sig.share()) && listener.tag() == TAG_FUNC {
+        var rf = pr_gp(sig.share(), "removeEventListener")
+        if rf.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(JsVal.of_str("abort"))
+            ra.push(listener)
+            var _r = proxy_apply(rf, sig, ra)
+        }
+    }
+    var gen = pr_gp(st, "generation")
+    var cp = proxy_apply(pr_gp(gen.share(), "close"), gen, List<JsVal>.new())
+    return promise_then(cp, pr_mk_cb("merge_close_cb", result), JsVal.of_undefined())
+}
+
+type PrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return pr_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PrCb { op: op, st: st })
+}
+
+/// Probe an MCP server without registering tools or reserving its namespace (`probeServer`).
+pub fn probe_server(ctx JsVal, config JsVal, options JsVal) JsVal {
+    var opts = options.share()
+    if is_nullable(opts.share()) { opts = JsVal.of_object() }
+    var resolved_opts = pr_resolve_options(opts)
+    var started_at = pr_now_ms()
+    var binding = mcp_template_binding_create(ctx, config.share())
+    var host = mcp_client_get_host()
+    var cc = pr_gp(host.share(), "createClient")
+    var client = JsVal.of_object()
+    if cc.tag() == TAG_FUNC {
+        var info = JsVal.of_object()
+        info.set_str("name", JsVal.of_str("dsh-mcp-probe"))
+        info.set_str("version", JsVal.of_str("0.0.1"))
+        var c_opts = JsVal.of_object()
+        c_opts.set_str("capabilities", JsVal.of_object())
+        var vn = JsVal.of_object()
+        vn.set_str("mode", JsVal.of_str("auto"))
+        c_opts.set_str("versionNegotiation", vn)
+        var ca = List<JsVal>.new()
+        ca.push(info)
+        ca.push(c_opts)
+        client = proxy_apply(cc, host, ca)
+    }
+    var close_timeout_v = pr_gp(config, "closeTimeoutMs")
+    var close_timeout = 5000
+    if close_timeout_v.tag() == TAG_INT { close_timeout = close_timeout_v.as_int() }
+
+    var diag_st = JsVal.of_object()
+    diag_st.set_str("binding", binding.share())
+    var gen = mcp_generation_create(client.share(), close_timeout, pr_mk_cb("diag_cleanup", diag_st))
+
+    var sig = pr_gp(resolved_opts.share(), "signal")
+    var st = JsVal.of_object()
+    st.set_str("binding", binding)
+    st.set_str("client", client)
+    st.set_str("generation", gen.share())
+    st.set_str("timeoutMs", pr_gp(resolved_opts.share(), "timeoutMs"))
+    st.set_str("maxPages", pr_gp(resolved_opts.share(), "maxPages"))
+    st.set_str("maxToolNames", pr_gp(resolved_opts, "maxToolNames"))
+    st.set_str("startedAt", JsVal.of_int(started_at))
+    st.set_str("signal", sig.share())
+    st.set_str("abortListener", JsVal.of_undefined())
+    st.set_str("stage", JsVal.of_str("connect"))
+    st.set_str("serverInfo", JsVal.of_undefined())
+    st.set_str("toolNames", JsVal.of_array())
+    st.set_str("truncated", JsVal.of_bool(false))
+    st.set_str("cursor", JsVal.of_undefined())
+    st.set_str("page", JsVal.of_int(0))
+
+    if !is_nullable(sig.share()) {
+        var al = pr_mk_cb("on_abort", st.share())
+        st.set_str("abortListener", al.share())
+        var add_fn = pr_gp(sig.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var aopts = JsVal.of_object()
+            aopts.set_str("once", JsVal.of_bool(true))
+            var aa = List<JsVal>.new()
+            aa.push(JsVal.of_str("abort"))
+            aa.push(al)
+            aa.push(aopts)
+            var _ad = proxy_apply(add_fn, sig.share(), aa)
+        }
+        var ab = pr_gp(sig, "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            var _c = proxy_apply(pr_gp(gen.share(), "close"), gen.share(), List<JsVal>.new())
+        }
+    }
+    var ra = List<JsVal>.new()
+    ra.push(pr_mk_cb("resolve_op", st.share()))
+    ra.push(JsVal.of_int(pr_remaining(st.share())))
+    var rp = proxy_apply(pr_gp(gen.share(), "run"), gen, ra)
+    return promise_then(rp, pr_mk_cb("after_resolve", st.share()), pr_mk_cb("on_fail", st))
+}

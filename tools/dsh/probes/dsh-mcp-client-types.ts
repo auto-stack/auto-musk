@@ -1,0 +1,71 @@
+// Type-only verification probe for PLAN-253 (`@deepseek-ai/dsh-mcp-client` Slice 2/2).
+import {
+  apply,
+  assertTemplateSyntax,
+  Config,
+  connectionStatusOf,
+  createMcpToolDefinition,
+  inject,
+  name,
+  probeServer,
+  ReconnectSchema,
+  resolveReconnectPolicy,
+  type McpCloseResult,
+  type McpConnectionStatus,
+  type McpConnectionStatusHandle,
+  type McpProbeFailure,
+  type McpProbeOptions,
+  type McpProbeResult,
+  type McpProbeStage,
+  type McpProbeSuccess,
+  type McpResult,
+  type McpToolDefinitionOptions,
+  type ReconnectConfig,
+  type ResolvedReconnectPolicy,
+} from './rc/packages/mcp/mcp-client/src/index.ts'
+import type {
+  ConnectionHandle,
+  ConnectionOutcome,
+} from './rc/packages/mcp/mcp-client/src/connection.ts'
+import {
+  McpToolRegistrationError,
+  publicToolName,
+  syncTools,
+  type ToolBridgeOptions,
+  type ToolDisposers,
+} from './rc/packages/mcp/mcp-client/src/tools.ts'
+
+export type CheckMcpClientTypes = [
+  ConnectionHandle,
+  ConnectionOutcome,
+  McpCloseResult,
+  McpConnectionStatus,
+  McpConnectionStatusHandle,
+  McpProbeFailure,
+  McpProbeOptions,
+  McpProbeResult,
+  McpProbeStage,
+  McpProbeSuccess,
+  McpResult,
+  McpToolDefinitionOptions,
+  ReconnectConfig,
+  ResolvedReconnectPolicy,
+  ToolBridgeOptions,
+  ToolDisposers,
+]
+
+export {
+  apply,
+  assertTemplateSyntax,
+  Config,
+  connectionStatusOf,
+  createMcpToolDefinition,
+  inject,
+  McpToolRegistrationError,
+  name,
+  probeServer,
+  publicToolName,
+  ReconnectSchema,
+  resolveReconnectPolicy,
+  syncTools,
+}

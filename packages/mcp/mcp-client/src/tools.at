@@ -1,0 +1,1127 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` tool bridge mirrored from
+// `packages/mcp/mcp-client/src/tools.ts`
+// (blob 8f688c373ab0c6ae4ca1ea62e26fa5eb855ddee1) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `@modelcontextprotocol/client` (`Client`, `specTypeSchemas`) is abstracted
+// via injectable client objects and an optional `validateCallToolResult` hook
+// on `mcp_client_get_host()`. SHA-256 for `public_tool_name` is pure Auto.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_attachment.index.is_image_admission_error
+use dsh_tools.index.assert_supported_json_schema
+use util_values.index.deep_equal_json
+use deadline.mcp_client_get_host
+use diagnostic.describe_error
+use diagnostic.mcp_local_error_create
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+const MAX_PUBLIC_NAME_LENGTH int = 64
+const HASH_LENGTH int = 12
+const HEX_LOWER Str = "0123456789abcdef"
+const B64_CHARS Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Type marker for `ToolBridgeOptions`.
+pub type ToolBridgeOptions {
+    pub raw JsVal
+}
+
+/// Type marker for `McpToolRegistrationError`.
+pub type McpToolRegistrationError {
+    pub js_val JsVal
+}
+
+/// Type marker for `ToolDisposers`.
+pub type ToolDisposers {
+    pub raw JsVal
+}
+
+/// Type marker for `McpResult`.
+pub type McpResult {
+    pub raw JsVal
+}
+
+/// Type marker for `McpToolDefinitionOptions`.
+pub type McpToolDefinitionOptions {
+    pub raw JsVal
+}
+
+/// Construct a `McpToolRegistrationError` (`extends McpLocalError`).
+pub fn mcp_tool_registration_error_create(message Str, cause JsVal) JsVal {
+    var e = mcp_local_error_create(message)
+    e.set_str("name", JsVal.of_str("McpToolRegistrationError"))
+    e.set_str("__isMcpToolRegistrationError", JsVal.of_bool(true))
+    if cause.tag() != TAG_UNDEF {
+        e.set_str("cause", cause)
+    }
+    return e
+}
+
+fn tl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tl_pow2(n int) int {
+    var r = 1
+    var i = 0
+    while i < n {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn tl_u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn tl_u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn tl_u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn tl_u32_rotr_hi(hi int, lo int, n int) int {
+    if n == 0 { return hi }
+    if n == 16 { return lo }
+    if n < 16 {
+        var p = tl_pow2(n)
+        var q = tl_pow2(16 - n)
+        return (hi / p) + ((lo % p) * q)
+    }
+    var m = n - 16
+    var p2 = tl_pow2(m)
+    var q2 = tl_pow2(16 - m)
+    return (lo / p2) + ((hi % p2) * q2)
+}
+
+fn tl_u32_rotr_lo(hi int, lo int, n int) int {
+    if n == 0 { return lo }
+    if n == 16 { return hi }
+    if n < 16 {
+        var p = tl_pow2(n)
+        var q = tl_pow2(16 - n)
+        return (lo / p) + ((hi % p) * q)
+    }
+    var m = n - 16
+    var p2 = tl_pow2(m)
+    var q2 = tl_pow2(16 - m)
+    return (hi / p2) + ((lo % p2) * q2)
+}
+
+fn tl_u32_shr_hi(hi int, _lo int, n int) int {
+    if n >= 16 { return 0 }
+    return hi / tl_pow2(n)
+}
+
+fn tl_u32_shr_lo(hi int, lo int, n int) int {
+    if n >= 16 {
+        return hi / tl_pow2(n - 16)
+    }
+    var p = tl_pow2(n)
+    var q = tl_pow2(16 - n)
+    return (lo / p) + ((hi % p) * q)
+}
+
+fn tl_u32_add_hi(a_hi int, a_lo int, b_hi int, b_lo int) int {
+    var carry = (a_lo + b_lo) / 65536
+    return (a_hi + b_hi + carry) % 65536
+}
+
+fn tl_u32_add_lo(_a_hi int, a_lo int, _b_hi int, b_lo int) int {
+    return (a_lo + b_lo) % 65536
+}
+
+fn tl_u16_hex4(v int) Str {
+    var n0 = (v / 4096) % 16
+    var n1 = (v / 256) % 16
+    var n2 = (v / 16) % 16
+    var n3 = v % 16
+    return HEX_LOWER.slice(n0, n0 + 1).to(Str) + HEX_LOWER.slice(n1, n1 + 1).to(Str) + HEX_LOWER.slice(n2, n2 + 1).to(Str) + HEX_LOWER.slice(n3, n3 + 1).to(Str)
+}
+
+fn tl_push_pair(hi List<int>, lo List<int>, h int, l int) void {
+    hi.push(h)
+    lo.push(l)
+}
+
+fn tl_utf8_bytes(s Str) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 128 {
+            out.push(cp)
+        } else if cp < 2048 {
+            out.push(192 + (cp / 64))
+            out.push(128 + (cp % 64))
+        } else if cp < 65536 {
+            out.push(224 + (cp / 4096))
+            out.push(128 + ((cp / 64) % 64))
+            out.push(128 + (cp % 64))
+        } else {
+            out.push(240 + (cp / 262144))
+            out.push(128 + ((cp / 4096) % 64))
+            out.push(128 + ((cp / 64) % 64))
+            out.push(128 + (cp % 64))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn tl_sha256_hex(input Str) Str {
+    var bytes = tl_utf8_bytes(input)
+    var orig_bytes = bytes.len()
+    bytes.push(128)
+    while (bytes.len() % 64) != 56 {
+        bytes.push(0)
+    }
+    var bit_len_hi = orig_bytes / 536870912
+    var bit_len_lo_hi = ((orig_bytes % 536870912) * 8) / 65536
+    var bit_len_lo_lo = ((orig_bytes % 536870912) * 8) % 65536
+    bytes.push((bit_len_hi / 16777216) % 256)
+    bytes.push((bit_len_hi / 65536) % 256)
+    bytes.push((bit_len_hi / 256) % 256)
+    bytes.push(bit_len_hi % 256)
+    bytes.push((bit_len_lo_hi / 256) % 256)
+    bytes.push(bit_len_lo_hi % 256)
+    bytes.push((bit_len_lo_lo / 256) % 256)
+    bytes.push(bit_len_lo_lo % 256)
+
+    var khi = List<int>.new()
+    var klo = List<int>.new()
+    tl_push_pair(khi, klo, 0x428a, 0x2f98)
+    tl_push_pair(khi, klo, 0x7137, 0x4491)
+    tl_push_pair(khi, klo, 0xb5c0, 0xfbcf)
+    tl_push_pair(khi, klo, 0xe9b5, 0xdba5)
+    tl_push_pair(khi, klo, 0x3956, 0xc25b)
+    tl_push_pair(khi, klo, 0x59f1, 0x11f1)
+    tl_push_pair(khi, klo, 0x923f, 0x82a4)
+    tl_push_pair(khi, klo, 0xab1c, 0x5ed5)
+    tl_push_pair(khi, klo, 0xd807, 0xaa98)
+    tl_push_pair(khi, klo, 0x1283, 0x5b01)
+    tl_push_pair(khi, klo, 0x2431, 0x85be)
+    tl_push_pair(khi, klo, 0x550c, 0x7dc3)
+    tl_push_pair(khi, klo, 0x72be, 0x5d74)
+    tl_push_pair(khi, klo, 0x80de, 0xb1fe)
+    tl_push_pair(khi, klo, 0x9bdc, 0x06a7)
+    tl_push_pair(khi, klo, 0xc19b, 0xf174)
+    tl_push_pair(khi, klo, 0xe49b, 0x69c1)
+    tl_push_pair(khi, klo, 0xefbe, 0x4786)
+    tl_push_pair(khi, klo, 0x0fc1, 0x9dc6)
+    tl_push_pair(khi, klo, 0x240c, 0xa1cc)
+    tl_push_pair(khi, klo, 0x2de9, 0x2c6f)
+    tl_push_pair(khi, klo, 0x4a74, 0x84aa)
+    tl_push_pair(khi, klo, 0x5cb0, 0xa9dc)
+    tl_push_pair(khi, klo, 0x76f9, 0x88da)
+    tl_push_pair(khi, klo, 0x983e, 0x5152)
+    tl_push_pair(khi, klo, 0xa831, 0xc66d)
+    tl_push_pair(khi, klo, 0xb003, 0x27c8)
+    tl_push_pair(khi, klo, 0xbf59, 0x7fc7)
+    tl_push_pair(khi, klo, 0xc6e0, 0x0bf3)
+    tl_push_pair(khi, klo, 0xd5a7, 0x9147)
+    tl_push_pair(khi, klo, 0x06ca, 0x6351)
+    tl_push_pair(khi, klo, 0x1429, 0x2967)
+    tl_push_pair(khi, klo, 0x27b7, 0x0a85)
+    tl_push_pair(khi, klo, 0x2e1b, 0x2138)
+    tl_push_pair(khi, klo, 0x4d2c, 0x6dfc)
+    tl_push_pair(khi, klo, 0x5338, 0x0d13)
+    tl_push_pair(khi, klo, 0x650a, 0x7354)
+    tl_push_pair(khi, klo, 0x766a, 0x0abb)
+    tl_push_pair(khi, klo, 0x81c2, 0xc92e)
+    tl_push_pair(khi, klo, 0x9272, 0x2c85)
+    tl_push_pair(khi, klo, 0xa2bf, 0xe8a1)
+    tl_push_pair(khi, klo, 0xa81a, 0x664b)
+    tl_push_pair(khi, klo, 0xc24b, 0x8b70)
+    tl_push_pair(khi, klo, 0xc76c, 0x51a3)
+    tl_push_pair(khi, klo, 0xd192, 0xe819)
+    tl_push_pair(khi, klo, 0xd699, 0x0624)
+    tl_push_pair(khi, klo, 0xf40e, 0x3585)
+    tl_push_pair(khi, klo, 0x106a, 0xa070)
+    tl_push_pair(khi, klo, 0x19a4, 0xc116)
+    tl_push_pair(khi, klo, 0x1e37, 0x6c08)
+    tl_push_pair(khi, klo, 0x2748, 0x774c)
+    tl_push_pair(khi, klo, 0x34b0, 0xbcb5)
+    tl_push_pair(khi, klo, 0x391c, 0x0cb3)
+    tl_push_pair(khi, klo, 0x4ed8, 0xaa4a)
+    tl_push_pair(khi, klo, 0x5b9c, 0xca4f)
+    tl_push_pair(khi, klo, 0x682e, 0x6ff3)
+    tl_push_pair(khi, klo, 0x748f, 0x82ee)
+    tl_push_pair(khi, klo, 0x78a5, 0x636f)
+    tl_push_pair(khi, klo, 0x84c8, 0x7814)
+    tl_push_pair(khi, klo, 0x8cc7, 0x0208)
+    tl_push_pair(khi, klo, 0x90be, 0xfffa)
+    tl_push_pair(khi, klo, 0xa450, 0x6ceb)
+    tl_push_pair(khi, klo, 0xbef9, 0xa3f7)
+    tl_push_pair(khi, klo, 0xc671, 0x78f2)
+
+    var hhi = List<int>.new()
+    var hlo = List<int>.new()
+    tl_push_pair(hhi, hlo, 0x6a09, 0xe667)
+    tl_push_pair(hhi, hlo, 0xbb67, 0xae85)
+    tl_push_pair(hhi, hlo, 0x3c6e, 0xf372)
+    tl_push_pair(hhi, hlo, 0xa54f, 0xf53a)
+    tl_push_pair(hhi, hlo, 0x510e, 0x527f)
+    tl_push_pair(hhi, hlo, 0x9b05, 0x688c)
+    tl_push_pair(hhi, hlo, 0x1f83, 0xd9ab)
+    tl_push_pair(hhi, hlo, 0x5be0, 0xcd19)
+
+    var off = 0
+    while off < bytes.len() {
+        var whi = List<int>.new()
+        var wlo = List<int>.new()
+        var i = 0
+        while i < 16 {
+            var base_b = off + (i * 4)
+            whi.push((bytes.get(base_b) * 256) + bytes.get(base_b + 1))
+            wlo.push((bytes.get(base_b + 2) * 256) + bytes.get(base_b + 3))
+            i = i + 1
+        }
+        while i < 64 {
+            var x1_hi = whi.get(i - 15)
+            var x1_lo = wlo.get(i - 15)
+            var s0_hi = tl_u16_xor(tl_u16_xor(tl_u32_rotr_hi(x1_hi, x1_lo, 7), tl_u32_rotr_hi(x1_hi, x1_lo, 18)), tl_u32_shr_hi(x1_hi, x1_lo, 3))
+            var s0_lo = tl_u16_xor(tl_u16_xor(tl_u32_rotr_lo(x1_hi, x1_lo, 7), tl_u32_rotr_lo(x1_hi, x1_lo, 18)), tl_u32_shr_lo(x1_hi, x1_lo, 3))
+            var x2_hi = whi.get(i - 2)
+            var x2_lo = wlo.get(i - 2)
+            var s1_hi = tl_u16_xor(tl_u16_xor(tl_u32_rotr_hi(x2_hi, x2_lo, 17), tl_u32_rotr_hi(x2_hi, x2_lo, 19)), tl_u32_shr_hi(x2_hi, x2_lo, 10))
+            var s1_lo = tl_u16_xor(tl_u16_xor(tl_u32_rotr_lo(x2_hi, x2_lo, 17), tl_u32_rotr_lo(x2_hi, x2_lo, 19)), tl_u32_shr_lo(x2_hi, x2_lo, 10))
+            var w16_hi = whi.get(i - 16)
+            var w16_lo = wlo.get(i - 16)
+            var w7_hi = whi.get(i - 7)
+            var w7_lo = wlo.get(i - 7)
+            var t1_hi = tl_u32_add_hi(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t1_lo = tl_u32_add_lo(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t2_hi = tl_u32_add_hi(t1_hi, t1_lo, w7_hi, w7_lo)
+            var t2_lo = tl_u32_add_lo(t1_hi, t1_lo, w7_hi, w7_lo)
+            whi.push(tl_u32_add_hi(t2_hi, t2_lo, s1_hi, s1_lo))
+            wlo.push(tl_u32_add_lo(t2_hi, t2_lo, s1_hi, s1_lo))
+            i = i + 1
+        }
+        var a_hi = hhi.get(0)
+        var a_lo = hlo.get(0)
+        var b_hi = hhi.get(1)
+        var b_lo = hlo.get(1)
+        var c_hi = hhi.get(2)
+        var c_lo = hlo.get(2)
+        var d_hi = hhi.get(3)
+        var d_lo = hlo.get(3)
+        var e_hi = hhi.get(4)
+        var e_lo = hlo.get(4)
+        var f_hi = hhi.get(5)
+        var f_lo = hlo.get(5)
+        var g_hi = hhi.get(6)
+        var g_lo = hlo.get(6)
+        var h_hi = hhi.get(7)
+        var h_lo = hlo.get(7)
+        var r = 0
+        while r < 64 {
+            var S1_hi = tl_u16_xor(tl_u16_xor(tl_u32_rotr_hi(e_hi, e_lo, 6), tl_u32_rotr_hi(e_hi, e_lo, 11)), tl_u32_rotr_hi(e_hi, e_lo, 25))
+            var S1_lo = tl_u16_xor(tl_u16_xor(tl_u32_rotr_lo(e_hi, e_lo, 6), tl_u32_rotr_lo(e_hi, e_lo, 11)), tl_u32_rotr_lo(e_hi, e_lo, 25))
+            var ch_hi = tl_u16_xor(tl_u16_and(e_hi, f_hi), tl_u16_and(tl_u16_not(e_hi), g_hi))
+            var ch_lo = tl_u16_xor(tl_u16_and(e_lo, f_lo), tl_u16_and(tl_u16_not(e_lo), g_lo))
+            var u1_hi = tl_u32_add_hi(h_hi, h_lo, S1_hi, S1_lo)
+            var u1_lo = tl_u32_add_lo(h_hi, h_lo, S1_hi, S1_lo)
+            var u2_hi = tl_u32_add_hi(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u2_lo = tl_u32_add_lo(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u3_hi = tl_u32_add_hi(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var u3_lo = tl_u32_add_lo(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var temp1_hi = tl_u32_add_hi(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+            var temp1_lo = tl_u32_add_lo(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+            var S0_hi = tl_u16_xor(tl_u16_xor(tl_u32_rotr_hi(a_hi, a_lo, 2), tl_u32_rotr_hi(a_hi, a_lo, 13)), tl_u32_rotr_hi(a_hi, a_lo, 22))
+            var S0_lo = tl_u16_xor(tl_u16_xor(tl_u32_rotr_lo(a_hi, a_lo, 2), tl_u32_rotr_lo(a_hi, a_lo, 13)), tl_u32_rotr_lo(a_hi, a_lo, 22))
+            var maj_hi = tl_u16_xor(tl_u16_xor(tl_u16_and(a_hi, b_hi), tl_u16_and(a_hi, c_hi)), tl_u16_and(b_hi, c_hi))
+            var maj_lo = tl_u16_xor(tl_u16_xor(tl_u16_and(a_lo, b_lo), tl_u16_and(a_lo, c_lo)), tl_u16_and(b_lo, c_lo))
+            var temp2_hi = tl_u32_add_hi(S0_hi, S0_lo, maj_hi, maj_lo)
+            var temp2_lo = tl_u32_add_lo(S0_hi, S0_lo, maj_hi, maj_lo)
+            h_hi = g_hi
+            h_lo = g_lo
+            g_hi = f_hi
+            g_lo = f_lo
+            f_hi = e_hi
+            f_lo = e_lo
+            e_hi = tl_u32_add_hi(d_hi, d_lo, temp1_hi, temp1_lo)
+            e_lo = tl_u32_add_lo(d_hi, d_lo, temp1_hi, temp1_lo)
+            d_hi = c_hi
+            d_lo = c_lo
+            c_hi = b_hi
+            c_lo = b_lo
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = tl_u32_add_hi(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            a_lo = tl_u32_add_lo(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            r = r + 1
+        }
+        hhi.set(0, tl_u32_add_hi(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hlo.set(0, tl_u32_add_lo(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hhi.set(1, tl_u32_add_hi(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hlo.set(1, tl_u32_add_lo(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hhi.set(2, tl_u32_add_hi(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hlo.set(2, tl_u32_add_lo(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hhi.set(3, tl_u32_add_hi(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hlo.set(3, tl_u32_add_lo(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hhi.set(4, tl_u32_add_hi(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hlo.set(4, tl_u32_add_lo(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hhi.set(5, tl_u32_add_hi(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hlo.set(5, tl_u32_add_lo(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hhi.set(6, tl_u32_add_hi(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hlo.set(6, tl_u32_add_lo(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hhi.set(7, tl_u32_add_hi(hhi.get(7), hlo.get(7), h_hi, h_lo))
+        hlo.set(7, tl_u32_add_lo(hhi.get(7), hlo.get(7), h_hi, h_lo))
+        off = off + 64
+    }
+    var hex = ""
+    var k = 0
+    while k < 8 {
+        hex = hex + tl_u16_hex4(hhi.get(k)) + tl_u16_hex4(hlo.get(k))
+        k = k + 1
+    }
+    return hex
+}
+
+fn tl_is_valid_name_char(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 95 || cp == 45
+}
+
+/// Derive the deterministic model-facing ToolRuntime name (`publicToolName`).
+pub fn public_tool_name(server_name Str, raw_name Str) Str {
+    var joined = "mcp__" + server_name + "__" + raw_name
+    var normalized = ""
+    var i = 0
+    while i < joined.len() {
+        var cp = joined.char_at(i).to_codepoint()
+        if tl_is_valid_name_char(cp) {
+            normalized = normalized + joined.slice(i, i + 1).to(Str)
+        } else {
+            normalized = normalized + "_"
+        }
+        i = i + 1
+    }
+    if normalized == joined && normalized.len() <= MAX_PUBLIC_NAME_LENGTH {
+        return normalized
+    }
+    var digest = tl_sha256_hex(server_name + char.from_codepoint(0).to(Str) + raw_name)
+    var hash_part = digest.slice(0, HASH_LENGTH).to(Str)
+    var keep_len = MAX_PUBLIC_NAME_LENGTH - HASH_LENGTH - 1
+    var prefix = normalized
+    if prefix.len() > keep_len {
+        prefix = prefix.slice(0, keep_len).to(Str)
+    }
+    return prefix + "_" + hash_part
+}
+
+fn tl_is_image_media_type(mt Str) bool {
+    return mt == "image/png" || mt == "image/jpeg" || mt == "image/webp" || mt == "image/gif"
+}
+
+fn tl_b64_idx(cp int) int {
+    if cp >= 65 && cp <= 90 { return cp - 65 }
+    if cp >= 97 && cp <= 122 { return cp - 97 + 26 }
+    if cp >= 48 && cp <= 57 { return cp - 48 + 52 }
+    if cp == 43 { return 62 }
+    if cp == 47 { return 63 }
+    return -1
+}
+
+fn tl_decode_canonical_b64(data Str) JsVal {
+    var n = data.len()
+    if (n % 4) != 0 {
+        throw_plain_error("Error", "the image data is not canonical base64")
+    }
+    var bytes = JsVal.of_array()
+    var i = 0
+    while i < n {
+        var c0 = data.char_at(i).to_codepoint()
+        var c1 = data.char_at(i + 1).to_codepoint()
+        var c2 = data.char_at(i + 2).to_codepoint()
+        var c3 = data.char_at(i + 3).to_codepoint()
+        var v0 = tl_b64_idx(c0)
+        var v1 = tl_b64_idx(c1)
+        if v0 < 0 || v1 < 0 {
+            throw_plain_error("Error", "the image data is not canonical base64")
+        }
+        var pad2 = c2 == 61
+        var pad3 = c3 == 61
+        if pad2 && (!pad3 || (i + 4) != n) {
+            throw_plain_error("Error", "the image data is not canonical base64")
+        }
+        if pad3 && (i + 4) != n {
+            throw_plain_error("Error", "the image data is not canonical base64")
+        }
+        bytes.arr_push(JsVal.of_int((v0 * 4) + (v1 / 16)))
+        if pad2 {
+            if (v1 % 16) != 0 {
+                throw_plain_error("Error", "the image data is not canonical base64")
+            }
+        } else {
+            var v2 = tl_b64_idx(c2)
+            if v2 < 0 {
+                throw_plain_error("Error", "the image data is not canonical base64")
+            }
+            bytes.arr_push(JsVal.of_int(((v1 % 16) * 16) + (v2 / 4)))
+            if pad3 {
+                if (v2 % 4) != 0 {
+                    throw_plain_error("Error", "the image data is not canonical base64")
+                }
+            } else {
+                var v3 = tl_b64_idx(c3)
+                if v3 < 0 {
+                    throw_plain_error("Error", "the image data is not canonical base64")
+                }
+                bytes.arr_push(JsVal.of_int(((v2 % 4) * 64) + v3))
+            }
+        }
+        i = i + 4
+    }
+    return bytes
+}
+
+fn tl_image_diagnostic(block JsVal, reason Str) Str {
+    var mt_v = tl_gp(block, "mimeType")
+    var mt = "unknown media type"
+    if mt_v.tag() == TAG_STR { mt = mt_v.as_str() }
+    return "[image unavailable: " + mt + "; " + reason + "; raw image data remains available to programmatic callers]"
+}
+
+fn tl_join_lines(parts List<Str>) Str {
+    if parts.len() == 0 { return "" }
+    var out = parts.get(0).clone()
+    var i = 1
+    while i < parts.len() {
+        out = out + "\n" + parts.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+fn tl_flush_text(projected JsVal, text_parts List<Str>) List<Str> {
+    if text_parts.len() == 0 { return text_parts }
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(tl_join_lines(text_parts)))
+    projected.arr_push(blk)
+    return List<Str>.new()
+}
+
+fn tl_project_content(mcp_content JsVal, tool_name Str, img_fn JsVal) JsVal {
+    var projected = JsVal.of_array()
+    var text_parts = List<Str>.new()
+    var n = mcp_content.arr_len()
+    var i = 0
+    while i < n {
+        var val = mcp_content.arr_get(i)
+        if val.tag() != TAG_OBJECT {
+            text_parts.push("[unsupported MCP content block: expected an object]")
+            i = i + 1
+            continue
+        }
+        var kind_v = tl_gp(val.share(), "type")
+        var kind = ""
+        if kind_v.tag() == TAG_STR { kind = kind_v.as_str() }
+        if kind == "text" {
+            var tv = tl_gp(val, "text")
+            if tv.tag() == TAG_STR { text_parts.push(tv.as_str()) }
+        } else if kind == "image" {
+            text_parts = tl_flush_text(projected.share(), text_parts)
+            if img_fn.tag() == TAG_FUNC {
+                var ia = List<JsVal>.new()
+                ia.push(val)
+                ia.push(JsVal.of_int(i))
+                projected.arr_push(proxy_apply(img_fn.share(), JsVal.of_undefined(), ia))
+            } else {
+                var ib = JsVal.of_object()
+                ib.set_str("type", JsVal.of_str("text"))
+                ib.set_str("text", JsVal.of_str(tl_image_diagnostic(val, "this result was not admitted to durable model context")))
+                projected.arr_push(ib)
+            }
+        } else if kind == "resource_link" {
+            var nv = tl_gp(val.share(), "name")
+            var uv = tl_gp(val, "uri")
+            if nv.tag() != TAG_STR || uv.tag() != TAG_STR {
+                text_parts.push("[resource link unavailable: the MCP block is missing its name or URI]")
+            } else {
+                text_parts.push("Resource link: " + nv.as_str() + " (" + uv.as_str() + ")")
+            }
+        } else if kind == "audio" {
+            var mv = tl_gp(val, "mimeType")
+            var mt = "unknown media type"
+            if mv.tag() == TAG_STR { mt = mv.as_str() }
+            text_parts.push("[audio result unsupported: " + mt + "; raw audio data remains available to programmatic callers]")
+        } else if kind == "resource" {
+            text_parts.push("[embedded resource unsupported; raw resource data remains available to programmatic callers]")
+        } else {
+            text_parts.push("[unsupported MCP content type: " + kind + "]")
+        }
+        i = i + 1
+    }
+    text_parts = tl_flush_text(projected.share(), text_parts)
+    if projected.arr_len() > 0 {
+        return projected
+    }
+    var empty_blk = JsVal.of_object()
+    empty_blk.set_str("type", JsVal.of_str("text"))
+    empty_blk.set_str("text", JsVal.of_str("(" + tool_name + " returned no model-visible content)"))
+    projected.arr_push(empty_blk)
+    return projected
+}
+
+/// Extract text from an MCP content array into a single newline-joined string.
+pub fn extract_text(mcp_content JsVal, tool_name Str) Str {
+    var blocks = tl_project_content(mcp_content, tool_name, JsVal.of_undefined())
+    var parts = List<Str>.new()
+    var i = 0
+    while i < blocks.arr_len() {
+        var tv = tl_gp(blocks.arr_get(i), "text")
+        if tv.tag() == TAG_STR {
+            parts.push(tv.as_str())
+        }
+        i = i + 1
+    }
+    return tl_join_lines(parts)
+}
+
+fn tl_supported_output_schema(candidate JsVal) JsVal {
+    if candidate.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var ok = true
+    try {
+        assert_supported_json_schema(candidate.share())
+    } catch m {
+        ok = false
+        var _ignored = take_thrown_val(m)
+    }
+    if ok { return candidate }
+    return JsVal.of_undefined()
+}
+
+fn tl_find_proj(exec_keys JsVal, exec_vals JsVal, exec JsVal) int {
+    var i = 0
+    while i < exec_keys.arr_len() {
+        if js_strict_equal(exec_keys.arr_get(i), exec.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tl_contains_image(content JsVal) bool {
+    var i = 0
+    while i < content.arr_len() {
+        var v = content.arr_get(i)
+        if v.tag() == TAG_OBJECT {
+            var tv = tl_gp(v, "type")
+            if tv.tag() == TAG_STR && tv.as_str() == "image" {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn tl_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "output_render" {
+        var val = JsVal.of_object()
+        if args.len() > 1 { val = args.get(1).share() }
+        var content = tl_gp(val, "content")
+        if content.tag() != TAG_ARRAY { content = JsVal.of_array() }
+        var raw_name = tl_gp(st, "rawName").as_str()
+        var out = JsVal.of_array()
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(extract_text(content, raw_name)))
+        out.arr_push(blk)
+        return out
+    }
+    if op == "project_content" {
+        var exec = JsVal.of_undefined()
+        if args.len() > 0 { exec = args.get(0).share() }
+        var result = JsVal.of_object()
+        if args.len() > 1 { result = args.get(1).share() }
+        var keys = tl_gp(st.share(), "projKeys")
+        var vals = tl_gp(st.share(), "projVals")
+        var idx = tl_find_proj(keys.share(), vals.share(), exec)
+        if idx < 0 { return JsVal.of_undefined() }
+        var proj = vals.arr_get(idx)
+        // Remove consumed projection
+        var nk = JsVal.of_array()
+        var nv = JsVal.of_array()
+        var i = 0
+        while i < keys.arr_len() {
+            if i != idx {
+                nk.arr_push(keys.arr_get(i))
+                nv.arr_push(vals.arr_get(i))
+            }
+            i = i + 1
+        }
+        st.set_str("projKeys", nk)
+        st.set_str("projVals", nv)
+        var ie = tl_gp(result.share(), "isError")
+        var is_err = ie.tag() == TAG_BOOL && ie.as_bool()
+        if is_err { return JsVal.of_undefined() }
+        if !deep_equal_json(tl_gp(result.share(), "value"), tl_gp(proj.share(), "value")) {
+            return JsVal.of_undefined()
+        }
+        if !deep_equal_json(tl_gp(result, "content"), tl_gp(proj.share(), "fallback")) {
+            return JsVal.of_undefined()
+        }
+        return tl_gp(proj, "content")
+    }
+    if op == "execute" {
+        var raw_name = tl_gp(st.share(), "rawName").as_str()
+        var task_req_v = tl_gp(st.share(), "taskRequired")
+        var task_req = task_req_v.tag() == TAG_BOOL && task_req_v.as_bool()
+        if task_req {
+            var e = JsVal.of_object()
+            e.set_str("name", JsVal.of_str("Error"))
+            e.set_str("message", JsVal.of_str("Tool \"" + raw_name + "\" requires task-based execution, which this bridge does not support"))
+            return promise_reject(e)
+        }
+        var args_in = JsVal.of_object()
+        if args.len() > 0 { args_in = args.get(0).share() }
+        if args_in.tag() != TAG_OBJECT { args_in = JsVal.of_object() }
+        var exec = JsVal.of_undefined()
+        if args.len() > 1 { exec = args.get(1).share() }
+        var call_fn = tl_gp(st.share(), "call")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        var call_p = promise_resolve(JsVal.of_undefined())
+        try {
+            var ca = List<JsVal>.new()
+            ca.push(args_in)
+            ca.push(exec.share())
+            call_p = proxy_apply(call_fn, JsVal.of_undefined(), ca)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw { return promise_reject(err_v) }
+        var est = JsVal.of_object()
+        est.set_str("st", st)
+        est.set_str("exec", exec)
+        return promise_then(call_p, tl_mk_cb("exec_after_call", est), JsVal.of_undefined())
+    }
+    if op == "exec_after_call" {
+        var base_st = tl_gp(st.share(), "st")
+        var raw_name = tl_gp(base_st.share(), "rawName").as_str()
+        var raw_res = JsVal.of_undefined()
+        if args.len() > 0 { raw_res = args.get(0).share() }
+        var host = mcp_client_get_host()
+        var vf = tl_gp(host.share(), "validateCallToolResult")
+        if vf.tag() == TAG_FUNC {
+            var va = List<JsVal>.new()
+            va.push(raw_res)
+            var vres = proxy_apply(vf, host, va)
+            var issues = tl_gp(vres.share(), "issues")
+            if issues.tag() == TAG_ARRAY {
+                var msgs = List<Str>.new()
+                var ii = 0
+                while ii < issues.arr_len() {
+                    var im = tl_gp(issues.arr_get(ii), "message")
+                    if im.tag() == TAG_STR { msgs.push(im.as_str()) }
+                    ii = ii + 1
+                }
+                var joined = ""
+                var mi = 0
+                while mi < msgs.len() {
+                    if mi > 0 { joined = joined + "; " }
+                    joined = joined + msgs.get(mi).clone()
+                    mi = mi + 1
+                }
+                var e = JsVal.of_object()
+                e.set_str("name", JsVal.of_str("Error"))
+                e.set_str("message", JsVal.of_str("Tool \"" + raw_name + "\" returned an invalid MCP result: " + joined))
+                return promise_reject(e)
+            }
+            raw_res = tl_gp(vres, "value")
+        }
+        var content = tl_gp(raw_res.share(), "content")
+        if content.tag() != TAG_ARRAY {
+            var e2 = JsVal.of_object()
+            e2.set_str("name", JsVal.of_str("Error"))
+            e2.set_str("message", JsVal.of_str("Tool \"" + raw_name + "\" returned an invalid MCP result: content must be an array"))
+            return promise_reject(e2)
+        }
+        var text = extract_text(content.share(), raw_name.clone())
+        var ie = tl_gp(raw_res.share(), "isError")
+        var is_err = ie.tag() == TAG_BOOL && ie.as_bool()
+        if is_err {
+            var e3 = JsVal.of_object()
+            e3.set_str("name", JsVal.of_str("Error"))
+            e3.set_str("message", JsVal.of_str(text))
+            return promise_reject(e3)
+        }
+        var value = JsVal.of_object()
+        value.set_str("content", content.share())
+        var sc = tl_gp(raw_res, "structuredContent")
+        if sc.tag() != TAG_UNDEF {
+            value.set_str("structuredContent", sc)
+        }
+        if tl_contains_image(content.share()) {
+            var fb = JsVal.of_array()
+            var fb_blk = JsVal.of_object()
+            fb_blk.set_str("type", JsVal.of_str("text"))
+            fb_blk.set_str("text", JsVal.of_str(text))
+            fb.arr_push(fb_blk)
+            var projected = tl_project_content(content, raw_name, JsVal.of_undefined())
+            var proj = JsVal.of_object()
+            proj.set_str("value", value.share())
+            proj.set_str("fallback", fb)
+            proj.set_str("content", projected)
+            tl_gp(base_st.share(), "projKeys").arr_push(tl_gp(st, "exec"))
+            tl_gp(base_st, "projVals").arr_push(proj)
+        }
+        return value
+    }
+    if op == "img_err_proj" {
+        var blk = JsVal.of_object()
+        if args.len() > 0 { blk = args.get(0).share() }
+        var reason = tl_gp(st, "reason").as_str()
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("text"))
+        out.set_str("text", JsVal.of_str(tl_image_diagnostic(blk, reason)))
+        return out
+    }
+    if op == "sync_after_list" {
+        var response = JsVal.of_object()
+        if args.len() > 0 { response = args.get(0).share() }
+        var tools_arr = tl_gp(response, "tools")
+        if tools_arr.tag() != TAG_ARRAY { tools_arr = JsVal.of_array() }
+        var opts = tl_gp(st.share(), "opts")
+        var server_name = tl_gp(opts.share(), "serverName").as_str()
+        var ctx = tl_gp(st.share(), "ctx")
+        var client = tl_gp(st.share(), "client")
+        var defs_keys = List<Str>.new()
+        var defs_vals = JsVal.of_array()
+        var ti = 0
+        while ti < tools_arr.arr_len() {
+            var tool = tools_arr.arr_get(ti)
+            var raw_name = tl_gp(tool.share(), "name").as_str()
+            var pub_name = public_tool_name(server_name.clone(), raw_name.clone())
+            var di = 0
+            while di < defs_keys.len() {
+                if defs_keys.get(di) == pub_name {
+                    throw_plain_error("Error", "mcp-client(" + server_name + "): server listed tool \"" + raw_name + "\" more than once — invalid tool list")
+                }
+                di = di + 1
+            }
+            var desc_v = tl_gp(tool.share(), "description")
+            var desc = ""
+            if desc_v.tag() == TAG_STR { desc = desc_v.as_str() }
+            var exec_obj = tl_gp(tool.share(), "execution")
+            var task_sup = tl_gp(exec_obj, "taskSupport")
+            var is_task_req = task_sup.tag() == TAG_STR && task_sup.as_str() == "required"
+
+            var cst = JsVal.of_object()
+            cst.set_str("client", client.share())
+            cst.set_str("tool", tool.share())
+            cst.set_str("rawName", JsVal.of_str(raw_name.clone()))
+            cst.set_str("opts", opts.share())
+
+            var def_opts = JsVal.of_object()
+            def_opts.set_str("name", JsVal.of_str(pub_name.clone()))
+            def_opts.set_str("rawName", JsVal.of_str(raw_name))
+            def_opts.set_str("description", JsVal.of_str(desc))
+            def_opts.set_str("inputSchema", tl_gp(tool.share(), "inputSchema"))
+            def_opts.set_str("outputSchema", tl_gp(tool, "outputSchema"))
+            def_opts.set_str("taskRequired", JsVal.of_bool(is_task_req))
+            def_opts.set_str("call", tl_mk_cb("wire_call", cst))
+            defs_keys.push(pub_name.move)
+            defs_vals.arr_push(create_mcp_tool_definition(ctx.share(), def_opts))
+            ti = ti + 1
+        }
+        var eligible_fn = tl_gp(st.share(), "eligible")
+        var previous = tl_gp(st, "previous")
+        if eligible_fn.tag() == TAG_FUNC {
+            var ev = proxy_apply(eligible_fn, JsVal.of_undefined(), List<JsVal>.new())
+            var ok = ev.tag() == TAG_BOOL && ev.as_bool()
+            if !ok { return previous }
+        }
+        // Dispose previous generation
+        var pkeys = previous.own_enumerable_string_keys()
+        var pi = 0
+        while pi < pkeys.len() {
+            var df = tl_gp(previous.share(), pkeys.get(pi).clone())
+            if df.tag() == TAG_FUNC {
+                var _d = proxy_apply(df, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            pi = pi + 1
+        }
+        var tools_svc = tl_gp(ctx.share(), "tools")
+        var reg_fn = tl_gp(tools_svc.share(), "register")
+        var disposers = JsVal.of_object()
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        var ri = 0
+        while ri < defs_keys.len() {
+            try {
+                var ra = List<JsVal>.new()
+                ra.push(defs_vals.arr_get(ri))
+                var disp = proxy_apply(reg_fn.share(), tools_svc.share(), ra)
+                disposers.set_str(defs_keys.get(ri).clone(), disp)
+            } catch m {
+                threw = true
+                err_v = take_thrown_val(m)
+                break
+            }
+            ri = ri + 1
+        }
+        if threw {
+            var rkeys = disposers.own_enumerable_string_keys()
+            var rbi = 0
+            while rbi < rkeys.len() {
+                var rdf = tl_gp(disposers.share(), rkeys.get(rbi).clone())
+                if rdf.tag() == TAG_FUNC {
+                    var _rd = proxy_apply(rdf, JsVal.of_undefined(), List<JsVal>.new())
+                }
+                rbi = rbi + 1
+            }
+            var logger = tl_gp(ctx, "logger")
+            var ef = tl_gp(logger.share(), "error")
+            if ef.tag() == TAG_FUNC {
+                var ea = List<JsVal>.new()
+                ea.push(JsVal.of_str("mcp-client(" + server_name + "): tool registration failed, no tools registered: " + describe_error(err_v.share())))
+                var _le = proxy_apply(ef, logger, ea)
+            }
+            throw_js_val(mcp_tool_registration_error_create("MCP tool registration failed", err_v))
+        }
+        return disposers
+    }
+    if op == "wire_call" {
+        var client = tl_gp(st.share(), "client")
+        var tool = tl_gp(st.share(), "tool")
+        var raw_name = tl_gp(st.share(), "rawName").as_str()
+        var opts = tl_gp(st, "opts")
+        var call_args = JsVal.of_object()
+        if args.len() > 0 { call_args = args.get(0).share() }
+        var payload = JsVal.of_object()
+        payload.set_str("name", JsVal.of_str(raw_name.clone()))
+        payload.set_str("arguments", call_args)
+        var call_opts = JsVal.of_object()
+        call_opts.set_str("timeout", tl_gp(opts.share(), "toolCallTimeoutMs"))
+        call_opts.set_str("toolDefinition", tool)
+        var cf = tl_gp(client.share(), "callTool")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        var cp = promise_resolve(JsVal.of_undefined())
+        try {
+            var ca = List<JsVal>.new()
+            ca.push(payload)
+            ca.push(call_opts)
+            cp = proxy_apply(cf, client, ca)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        var redact = tl_gp(opts, "redact")
+        if threw {
+            if redact.tag() == TAG_FUNC {
+                var ra = List<JsVal>.new()
+                ra.push(JsVal.of_str(describe_error(err_v)))
+                var rs = proxy_apply(redact, JsVal.of_undefined(), ra)
+                var e = JsVal.of_object()
+                e.set_str("name", JsVal.of_str("Error"))
+                e.set_str("message", rs)
+                return promise_reject(e)
+            }
+            return promise_reject(err_v)
+        }
+        var wst = JsVal.of_object()
+        wst.set_str("redact", redact)
+        wst.set_str("rawName", JsVal.of_str(raw_name))
+        return promise_then(cp, tl_mk_cb("wire_after_ok", wst.share()), tl_mk_cb("wire_after_err", wst))
+    }
+    if op == "wire_after_ok" {
+        var res = JsVal.of_object()
+        if args.len() > 0 { res = args.get(0).share() }
+        var ie = tl_gp(res.share(), "isError")
+        var is_err = ie.tag() == TAG_BOOL && ie.as_bool()
+        var redact = tl_gp(st.share(), "redact")
+        if !is_err || redact.tag() != TAG_FUNC {
+            return res
+        }
+        var raw_name = tl_gp(st, "rawName").as_str()
+        var content = tl_gp(res, "content")
+        if content.tag() != TAG_ARRAY { content = JsVal.of_array() }
+        var ra = List<JsVal>.new()
+        ra.push(JsVal.of_str(extract_text(content, raw_name)))
+        var redacted = proxy_apply(redact, JsVal.of_undefined(), ra)
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", redacted)
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        var out = JsVal.of_object()
+        out.set_str("isError", JsVal.of_bool(true))
+        out.set_str("content", arr)
+        return out
+    }
+    if op == "wire_after_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var redact = tl_gp(st, "redact")
+        if redact.tag() != TAG_FUNC {
+            return promise_reject(err)
+        }
+        var ra = List<JsVal>.new()
+        ra.push(JsVal.of_str(describe_error(err)))
+        var rs = proxy_apply(redact, JsVal.of_undefined(), ra)
+        var e = JsVal.of_object()
+        e.set_str("name", JsVal.of_str("Error"))
+        e.set_str("message", rs)
+        return promise_reject(e)
+    }
+    return JsVal.of_undefined()
+}
+
+type TlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tl_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn tl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TlCb { op: op, st: st })
+}
+
+/// Adapt an upstream MCP tool to a ToolRuntime definition (`createMcpToolDefinition`).
+pub fn create_mcp_tool_definition(ctx JsVal, options JsVal) JsVal {
+    var raw_name = tl_gp(options.share(), "rawName").as_str()
+    var schema_out = tl_supported_output_schema(tl_gp(options.share(), "outputSchema"))
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    var props = JsVal.of_object()
+    var content_schema = JsVal.of_object()
+    content_schema.set_str("type", JsVal.of_str("array"))
+    content_schema.set_str("items", JsVal.of_object())
+    props.set_str("content", content_schema)
+    if schema_out.tag() == TAG_UNDEF {
+        props.set_str("structuredContent", JsVal.of_object())
+    } else {
+        props.set_str("structuredContent", schema_out.share())
+    }
+    out_schema.set_str("properties", props)
+    var req = JsVal.of_array()
+    req.arr_push(JsVal.of_str("content"))
+    if schema_out.tag() != TAG_UNDEF {
+        req.arr_push(JsVal.of_str("structuredContent"))
+    }
+    out_schema.set_str("required", req)
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("rawName", JsVal.of_str(raw_name))
+    st.set_str("taskRequired", tl_gp(options.share(), "taskRequired"))
+    st.set_str("call", tl_gp(options.share(), "call"))
+    st.set_str("projKeys", JsVal.of_array())
+    st.set_str("projVals", JsVal.of_array())
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", tl_mk_cb("output_render", st.share()))
+
+    var def = JsVal.of_object()
+    def.set_str("name", tl_gp(options.share(), "name"))
+    def.set_str("description", tl_gp(options.share(), "description"))
+    def.set_str("parameters", tl_gp(options, "inputSchema"))
+    def.set_str("output", output)
+    def.set_str("execute", tl_mk_cb("execute", st.share()))
+    def.set_str("projectContent", tl_mk_cb("project_content", st))
+    return def
+}
+
+/// Sync the MCP server's tool list into `ctx.tools` (`syncTools`).
+pub fn sync_tools(client JsVal, ctx JsVal, opts JsVal, previous JsVal, eligible JsVal) JsVal {
+    var caps_fn = tl_gp(client.share(), "getServerCapabilities")
+    var has_tools = false
+    if caps_fn.tag() == TAG_FUNC {
+        var caps = proxy_apply(caps_fn, client.share(), List<JsVal>.new())
+        if caps.tag() == TAG_OBJECT && tl_gp(caps, "tools").tag() != TAG_UNDEF {
+            has_tools = true
+        }
+    }
+    var list_p = promise_resolve(JsVal.of_object())
+    if has_tools {
+        var lf = tl_gp(client.share(), "listTools")
+        var lopts = JsVal.of_object()
+        lopts.set_str("cacheMode", JsVal.of_str("refresh"))
+        lopts.set_str("signal", tl_gp(opts.share(), "signal"))
+        var la = List<JsVal>.new()
+        la.push(JsVal.of_undefined())
+        la.push(lopts)
+        list_p = proxy_apply(lf, client.share(), la)
+    }
+    var st = JsVal.of_object()
+    st.set_str("client", client)
+    st.set_str("ctx", ctx)
+    st.set_str("opts", opts)
+    st.set_str("previous", previous)
+    st.set_str("eligible", eligible)
+    return promise_then(list_p, tl_mk_cb("sync_after_list", st), JsVal.of_undefined())
+}

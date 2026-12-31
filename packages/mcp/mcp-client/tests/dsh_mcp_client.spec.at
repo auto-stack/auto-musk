@@ -1,0 +1,190 @@
+// Behavioral parity spec for PLAN-253 (`@deepseek-ai/dsh-mcp-client` Slice 2/2, 13/13 closure).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_mcp_client.index.PLUGIN_NAME
+use dsh_mcp_client.index.probe_server
+use dsh_mcp_client.index.public_tool_name
+use dsh_mcp_client.index.resolve_reconnect_policy
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn make_xs(n int) Str {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = s + "xxxxxxxxxx"
+        i = i + 1
+    }
+    return s
+}
+
+fn case_1_public_tool_name() void {
+    var c = "case_1_public_tool_name"
+    var clean = public_tool_name("fs", "read_file")
+    var dirty = public_tool_name("srv", "a.b/c")
+    var long_name = public_tool_name("server", make_xs(7))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pluginName", JsVal.of_str(PLUGIN_NAME))
+    f1.set_str("injectCount", JsVal.of_int(1))
+    f1.set_str("clean", JsVal.of_str(clean))
+    f1.set_str("dirty", JsVal.of_str(dirty.clone()))
+    f1.set_str("dirtyLen", JsVal.of_int(dirty.len()))
+    emit(c, 1, "clean_and_dirty", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("longName", JsVal.of_str(long_name.clone()))
+    f2.set_str("longLen", JsVal.of_int(long_name.len()))
+    emit(c, 2, "truncated", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_reconnect_policy() void {
+    var c = "case_2_reconnect_policy"
+    var def = resolve_reconnect_policy(JsVal.of_undefined(), "mcp-client(demo): reconnect")
+
+    var unk_rej = false
+    try {
+        var o1 = JsVal.of_object()
+        o1.set_str("bogus", JsVal.of_int(1))
+        var _r1 = resolve_reconnect_policy(o1, "mcp-client(demo): reconnect")
+    } catch m {
+        unk_rej = str_contains(err_msg(take_thrown_val(m)), "is not a reconnect option")
+    }
+
+    var ord_rej = false
+    try {
+        var o2 = JsVal.of_object()
+        o2.set_str("initialDelayMs", JsVal.of_int(100))
+        o2.set_str("maxDelayMs", JsVal.of_int(50))
+        var _r2 = resolve_reconnect_policy(o2, "mcp-client(demo): reconnect")
+    } catch m {
+        ord_rej = str_contains(err_msg(take_thrown_val(m)), "must be less than or equal to maxDelayMs")
+    }
+
+    var att_rej = false
+    try {
+        var o3 = JsVal.of_object()
+        o3.set_str("maxAttempts", JsVal.of_int(0))
+        var _r3 = resolve_reconnect_policy(o3, "mcp-client(demo): reconnect")
+    } catch m {
+        att_rej = str_contains(err_msg(take_thrown_val(m)), "maxAttempts must be a positive integer")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("enabled", gp(def.share(), "enabled"))
+    f1.set_str("initialDelayMs", gp(def.share(), "initialDelayMs"))
+    f1.set_str("maxDelayMs", gp(def.share(), "maxDelayMs"))
+    f1.set_str("maxAttempts", gp(def, "maxAttempts"))
+    emit(c, 1, "defaults", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unknownRejected", JsVal.of_bool(unk_rej))
+    f2.set_str("orderRejected", JsVal.of_bool(ord_rej))
+    f2.set_str("attemptsRejected", JsVal.of_bool(att_rej))
+    emit(c, 2, "validation", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_probe_options() void {
+    var c = "case_3_probe_options"
+    var ctx = Context.new()
+    var cfg = JsVal.of_object()
+    cfg.set_str("transport", JsVal.of_str("streamable-http"))
+    cfg.set_str("serverName", JsVal.of_str("demo"))
+    cfg.set_str("url", JsVal.of_str("http://127.0.0.1:1/mcp"))
+    cfg.set_str("headers", JsVal.of_object())
+    cfg.set_str("toolCallTimeoutMs", JsVal.of_int(1000))
+    cfg.set_str("closeTimeoutMs", JsVal.of_int(1000))
+    cfg.set_str("expandTemplates", JsVal.of_bool(false))
+    cfg.set_str("failOnStartupError", JsVal.of_bool(false))
+
+    var bad_to = false
+    try {
+        var o1 = JsVal.of_object()
+        o1.set_str("timeoutMs", JsVal.of_int(0))
+        var _p1 = probe_server(ctx.js_val.share(), cfg.share(), o1)
+    } catch m {
+        bad_to = str_contains(err_msg(take_thrown_val(m)), "timeoutMs must be a positive finite number")
+    }
+
+    var bad_pg = false
+    try {
+        var o2 = JsVal.of_object()
+        o2.set_str("maxPages", JsVal.of_int(0))
+        var _p2 = probe_server(ctx.js_val.share(), cfg.share(), o2)
+    } catch m {
+        bad_pg = str_contains(err_msg(take_thrown_val(m)), "maxPages must be a positive safe integer")
+    }
+
+    var bad_nm = false
+    try {
+        var o3 = JsVal.of_object()
+        o3.set_str("maxToolNames", JsVal.of_int(0))
+        var _p3 = probe_server(ctx.js_val.share(), cfg, o3)
+    } catch m {
+        bad_nm = str_contains(err_msg(take_thrown_val(m)), "maxToolNames must be a positive safe integer")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("badTimeout", JsVal.of_bool(bad_to))
+    f1.set_str("badPages", JsVal.of_bool(bad_pg))
+    emit(c, 1, "invalid_timeout_and_pages", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badNames", JsVal.of_bool(bad_nm))
+    emit(c, 2, "invalid_tool_names", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_public_tool_name()
+    case_2_reconnect_policy()
+    case_3_probe_options()
+    print("ALL_SPEC_PASS|3")
+}

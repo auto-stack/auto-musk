@@ -1,0 +1,285 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` plugin entry mirrored from
+// `packages/mcp/mcp-client/src/index.ts`
+// (blob d13119def64d50460f2eac8ac27638dccc70649e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_scope.index.scope_of
+use connection.start_connection
+
+pub use connection.DEFAULT_MAX_INSTRUCTION_BYTES
+pub use connection.RECONNECT_DEFAULT_ENABLED
+pub use connection.RECONNECT_DEFAULT_INITIAL_DELAY_MS
+pub use connection.RECONNECT_DEFAULT_MAX_ATTEMPTS
+pub use connection.RECONNECT_DEFAULT_MAX_DELAY_MS
+pub use connection.ConnectionHandle
+pub use connection.ConnectionOutcome
+pub use connection.ReconnectConfig
+pub use connection.ResolvedReconnectPolicy
+pub use connection.resolve_reconnect_policy
+pub use credentials.McpTemplateBinding
+pub use credentials.mcp_template_binding_create
+pub use deadline.mcp_client_get_host
+pub use deadline.mcp_client_reset_host
+pub use deadline.mcp_client_set_host
+pub use deadline.with_deadline
+pub use diagnostic.McpLocalError
+pub use diagnostic.describe_error
+pub use diagnostic.mcp_local_error_create
+pub use diagnostic.redact_secrets
+pub use generation.McpGeneration
+pub use generation.mcp_generation_create
+pub use probe.McpProbeOptions
+pub use probe.probe_server
+pub use server_context.ServerContext
+pub use server_context.register_server_context
+pub use status.McpConnectionStatusHandle
+pub use status.McpStatusCell
+pub use status.connection_status_in
+pub use status.mcp_status_cell_create
+pub use status.register_status_cell
+pub use templates.MissingTemplateValue
+pub use templates.assert_template_syntax
+pub use templates.credential_refs_in
+pub use templates.missing_template_value_create
+pub use templates.resolve_template_string
+pub use tools.McpResult
+pub use tools.McpToolDefinitionOptions
+pub use tools.McpToolRegistrationError
+pub use tools.ToolBridgeOptions
+pub use tools.ToolDisposers
+pub use tools.create_mcp_tool_definition
+pub use tools.extract_text
+pub use tools.public_tool_name
+pub use tools.sync_tools
+pub use transport.build_child_env
+pub use transport.create_transport
+pub use types.McpCloseResult
+pub use types.McpConnectionStatus
+pub use types.McpProbeFailure
+pub use types.McpProbeResult
+pub use types.McpProbeStage
+pub use types.McpProbeSuccess
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Cordis plugin name used by loader diagnostics.
+pub const PLUGIN_NAME Str = "mcp-client"
+
+/// Default timeout for individual MCP tool calls and resource requests (ms).
+pub const DEFAULT_TOOL_CALL_TIMEOUT_MS int = 60000
+
+/// Default budget for transport closure and local cleanup (ms).
+pub const DEFAULT_CLOSE_TIMEOUT_MS int = 5000
+
+var _active_owners List<JsVal> = List<JsVal>.new()
+var _active_names List<JsVal> = List<JsVal>.new()
+
+fn idx_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn idx_find_owner(owner JsVal) int {
+    var i = 0
+    while i < _active_owners.len() {
+        if cosmokit.misc.js_strict_equal(_active_owners.get(i).share(), owner.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn idx_has_name(arr JsVal, name Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Read an MCP instance's stable status handle (`connectionStatusOf`).
+pub fn connection_status_of(fiber JsVal) JsVal {
+    return connection_status_in(fiber)
+}
+
+fn idx_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "warn_sink" {
+        var ctx = idx_gp(st.share(), "ctx")
+        var server_name = idx_gp(st.share(), "serverName").as_str()
+        var expand_v = idx_gp(st, "expandTemplates")
+        var expand = expand_v.tag() == TAG_BOOL && expand_v.as_bool()
+        var msg = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { msg = args.get(0).as_str() }
+        var logger = idx_gp(ctx, "logger")
+        var wf = idx_gp(logger.share(), "warn")
+        if wf.tag() == TAG_FUNC {
+            var a1 = List<JsVal>.new()
+            a1.push(JsVal.of_str("mcp-client(" + server_name + "): " + msg))
+            var _w1 = proxy_apply(wf.share(), logger.share(), a1)
+            if !expand && args.len() > 1 {
+                var a2 = List<JsVal>.new()
+                a2.push(args.get(1).share())
+                var _w2 = proxy_apply(wf, logger, a2)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        var ctx = idx_gp(st.share(), "ctx")
+        var server_name = idx_gp(st.share(), "serverName").as_str()
+        var owner = scope_of(ctx.share())
+        if is_nullable(owner.share()) { owner = idx_gp(ctx.share(), "root") }
+        var oidx = idx_find_owner(owner.share())
+        var names = JsVal.of_array()
+        if oidx >= 0 {
+            names = _active_names.get(oidx).share()
+        } else {
+            _active_owners.push(owner.share())
+            _active_names.push(names.share())
+        }
+        if idx_has_name(names.share(), server_name.clone()) {
+            throw_plain_error("Error", "mcp-client: serverName \"" + server_name + "\" is already in use by another mcp-client instance — pick a unique serverName in cordis.yml")
+        }
+        names.arr_push(JsVal.of_str(server_name.clone()))
+        var cell = register_status_cell(idx_gp(ctx.share(), "fiber"), idx_mk_cb("warn_sink", st.share()))
+        st.set_str("status", cell)
+        var dst = JsVal.of_object()
+        dst.set_str("ctx", ctx)
+        dst.set_str("owner", owner)
+        dst.set_str("serverName", JsVal.of_str(server_name))
+        dst.set_str("status", cell)
+        return idx_mk_cb("effect_cleanup", dst)
+    }
+    if op == "effect_cleanup" {
+        var ctx = idx_gp(st.share(), "ctx")
+        var fiber = idx_gp(ctx, "fiber")
+        var uid = idx_gp(fiber, "uid")
+        if is_nullable(uid) {
+            var status = idx_gp(st.share(), "status")
+            var df = idx_gp(status.share(), "detach")
+            if df.tag() == TAG_FUNC {
+                var _d = proxy_apply(df, status, List<JsVal>.new())
+            }
+        }
+        var owner = idx_gp(st.share(), "owner")
+        var oidx = idx_find_owner(owner)
+        if oidx >= 0 {
+            var names = _active_names.get(oidx).share()
+            var target = idx_gp(st, "serverName").as_str()
+            var next = JsVal.of_array()
+            var i = 0
+            while i < names.arr_len() {
+                var v = names.arr_get(i)
+                if !(v.tag() == TAG_STR && v.as_str() == target) {
+                    next.arr_push(v)
+                }
+                i = i + 1
+            }
+            _active_names.set(oidx, next.move)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "conn_dispose" {
+        var existing = idx_gp(st.share(), "stopping")
+        if existing.tag() != TAG_UNDEF { return existing }
+        var conn = idx_gp(st.share(), "connection")
+        var p = proxy_apply(idx_gp(conn.share(), "dispose"), conn, List<JsVal>.new())
+        st.set_str("stopping", p.share())
+        return p
+    }
+    if op == "conn_effect" {
+        return idx_mk_cb("conn_dispose", st)
+    }
+    if op == "after_ready" {
+        var outcome = JsVal.of_object()
+        if args.len() > 0 { outcome = args.get(0).share() }
+        var err = idx_gp(outcome, "error")
+        var fail_v = idx_gp(st.share(), "failOnStartupError")
+        var fail_on_err = fail_v.tag() == TAG_BOOL && fail_v.as_bool()
+        if err.tag() != TAG_UNDEF && fail_on_err {
+            var sname = idx_gp(st, "serverName").as_str()
+            throw_plain_error("Error", "mcp-client(" + sname + "): initial connection or tool synchronization failed")
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type IdxCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return idx_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IdxCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn idx_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), IdxCb { op: op, st: st })
+}
+
+/// Connect one MCP server and publish its initial tool generation (`apply`).
+pub fn apply(ctx JsVal, config JsVal) JsVal {
+    var server_name = idx_gp(config.share(), "serverName").as_str()
+    var policy = resolve_reconnect_policy(idx_gp(config.share(), "reconnect"), "mcp-client(" + server_name + "): reconnect")
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("serverName", JsVal.of_str(server_name.clone()))
+    st.set_str("expandTemplates", idx_gp(config.share(), "expandTemplates"))
+    st.set_str("failOnStartupError", idx_gp(config.share(), "failOnStartupError"))
+    st.set_str("status", JsVal.of_undefined())
+    st.set_str("stopping", JsVal.of_undefined())
+
+    var ef = idx_gp(ctx.share(), "effect")
+    if ef.tag() == TAG_FUNC {
+        var ea = List<JsVal>.new()
+        ea.push(idx_mk_cb("effect_setup", st.share()))
+        ea.push(JsVal.of_str("mcp-client.serverName"))
+        var _e = proxy_apply(ef.share(), ctx.share(), ea)
+    }
+    var status = idx_gp(st.share(), "status")
+    if status.tag() == TAG_OBJECT {
+        var closure = proxy_apply(idx_gp(status.share(), "closure"), status.share(), List<JsVal>.new())
+        var conf_v = idx_gp(closure.share(), "closeConfirmed")
+        var conf = conf_v.tag() == TAG_BOOL && conf_v.as_bool()
+        if !conf || idx_gp(closure, "cleanupError").tag() != TAG_UNDEF {
+            throw_plain_error("Error", "mcp-client(" + server_name + "): previous connection cleanup is incomplete; restart the Host")
+        }
+    }
+    var conn = start_connection(ctx.share(), config, policy, status)
+    st.set_str("connection", conn.share())
+    if ef.tag() == TAG_FUNC {
+        var ea2 = List<JsVal>.new()
+        ea2.push(idx_mk_cb("conn_effect", st.share()))
+        ea2.push(JsVal.of_str("mcp-client.connection"))
+        var _e2 = proxy_apply(ef, ctx.share(), ea2)
+    }
+    register_server_context(ctx, server_name, conn.share())
+    return promise_then(idx_gp(conn, "ready"), idx_mk_cb("after_ready", st), JsVal.of_undefined())
+}

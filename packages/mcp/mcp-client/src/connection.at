@@ -1,0 +1,794 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-client` connection supervisor mirrored from
+// `packages/mcp/mcp-client/src/connection.ts`
+// (blob 448ef66f589225e05a8d165b9c35ed93e37f364f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `@modelcontextprotocol/client` `Client` is constructed via optional
+// `mcp_client_get_host().createClient(...)` hook.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.create_abort_controller
+use util_values.index.deep_equal_json
+use credentials.mcp_template_binding_create
+use deadline.mcp_client_get_host
+use deadline.with_deadline
+use diagnostic.mcp_local_error_create
+use generation.mcp_generation_create
+use tools.sync_tools
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default automatic reconnect policy (`RECONNECT_DEFAULTS`).
+pub const RECONNECT_DEFAULT_ENABLED bool = true
+pub const RECONNECT_DEFAULT_INITIAL_DELAY_MS int = 500
+pub const RECONNECT_DEFAULT_MAX_DELAY_MS int = 30000
+pub const RECONNECT_DEFAULT_MAX_ATTEMPTS int = 10
+
+/// Default UTF-8 byte limit for attributed server instructions.
+pub const DEFAULT_MAX_INSTRUCTION_BYTES int = 32768
+
+/// Type marker for `ReconnectConfig`.
+pub type ReconnectConfig {
+    pub raw JsVal
+}
+
+/// Type marker for `ResolvedReconnectPolicy`.
+pub type ResolvedReconnectPolicy {
+    pub raw JsVal
+}
+
+/// Type marker for `ConnectionOutcome`.
+pub type ConnectionOutcome {
+    pub raw JsVal
+}
+
+/// Type marker for `ConnectionHandle`.
+pub type ConnectionHandle {
+    pub js_val JsVal
+}
+
+fn cn_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cn_is_known_reconnect_key(k Str) bool {
+    return k == "enabled" || k == "initialDelayMs" || k == "maxDelayMs" || k == "maxAttempts"
+}
+
+fn cn_check_delay(val JsVal, name Str, path Str) int {
+    var ok = false
+    var out = 0
+    if val.tag() == TAG_INT {
+        var iv = val.as_int()
+        if iv > 0 && iv <= MAX_TIMER_DELAY_MS {
+            ok = true
+            out = iv
+        }
+    } else if val.tag() == TAG_FLOAT {
+        var fv = val.as_f64()
+        if fv > 0.0d && fv <= 2147483647.0d {
+            ok = true
+            out = fv.to(i64).to(int)
+            if out < 1 { out = 1 }
+        }
+    }
+    if !ok {
+        throw_plain_error("Error", path + "." + name + " must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+    }
+    return out
+}
+
+/// Validate and freeze the reconnect policy (`resolveReconnectPolicy`).
+pub fn resolve_reconnect_policy(config JsVal, path Str) JsVal {
+    if !is_nullable(config.share()) && config.tag() == TAG_OBJECT {
+        var keys = config.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            if !cn_is_known_reconnect_key(k.clone()) {
+                throw_plain_error("Error", path + "." + k + " is not a reconnect option")
+            }
+            i = i + 1
+        }
+    }
+    var enabled = RECONNECT_DEFAULT_ENABLED
+    var initial_ms = RECONNECT_DEFAULT_INITIAL_DELAY_MS
+    var max_ms = RECONNECT_DEFAULT_MAX_DELAY_MS
+    var max_attempts = RECONNECT_DEFAULT_MAX_ATTEMPTS
+    if !is_nullable(config.share()) && config.tag() == TAG_OBJECT {
+        var ev = cn_gp(config.share(), "enabled")
+        if !is_nullable(ev.share()) && ev.tag() == TAG_BOOL {
+            enabled = ev.as_bool()
+        }
+        var iv = cn_gp(config.share(), "initialDelayMs")
+        if !is_nullable(iv.share()) {
+            initial_ms = cn_check_delay(iv, "initialDelayMs", path.clone())
+        }
+        var mv = cn_gp(config.share(), "maxDelayMs")
+        if !is_nullable(mv.share()) {
+            max_ms = cn_check_delay(mv, "maxDelayMs", path.clone())
+        }
+        var av = cn_gp(config, "maxAttempts")
+        if !is_nullable(av.share()) {
+            if av.tag() == TAG_INT && av.as_int() >= 1 {
+                max_attempts = av.as_int()
+            } else {
+                throw_plain_error("Error", path + ".maxAttempts must be a positive integer")
+            }
+        }
+    }
+    if initial_ms > max_ms {
+        throw_plain_error("Error", path + ".initialDelayMs must be less than or equal to maxDelayMs")
+    }
+    var policy = JsVal.of_object()
+    policy.set_str("enabled", JsVal.of_bool(enabled))
+    policy.set_str("initialDelayMs", JsVal.of_int(initial_ms))
+    policy.set_str("maxDelayMs", JsVal.of_int(max_ms))
+    policy.set_str("maxAttempts", JsVal.of_int(max_attempts))
+    return policy
+}
+
+fn cn_now_ms() int {
+    var host = mcp_client_get_host()
+    var nf = cn_gp(host.share(), "now")
+    if nf.tag() == TAG_FUNC {
+        var v = proxy_apply(nf, host, List<JsVal>.new())
+        if v.tag() == TAG_INT { return v.as_int() }
+        if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    }
+    return 0
+}
+
+fn cn_trim_end(s Str) Str {
+    var end = s.len()
+    while end > 0 {
+        var cp = s.char_at(end - 1).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 13 || cp == 10 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if end == s.len() { return s }
+    return s.slice(0, end).to(Str)
+}
+
+fn cn_utf8_len(s Str) int {
+    var bytes = 0
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 128 { bytes = bytes + 1 }
+        else if cp < 2048 { bytes = bytes + 2 }
+        else if cp < 65536 { bytes = bytes + 3 }
+        else { bytes = bytes + 4 }
+        i = i + 1
+    }
+    return bytes
+}
+
+fn cn_diag(st JsVal, err JsVal, operation Str) Str {
+    var b = cn_gp(st, "binding")
+    var a = List<JsVal>.new()
+    a.push(err)
+    a.push(JsVal.of_str(operation))
+    var r = proxy_apply(cn_gp(b.share(), "diagnostic"), b, a)
+    if r.tag() == TAG_STR { return r.as_str() }
+    return "MCP error"
+}
+
+fn cn_log(ctx JsVal, level Str, msg Str) void {
+    var logger = cn_gp(ctx, "logger")
+    var lf = cn_gp(logger.share(), level)
+    if lf.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(msg))
+        var _r = proxy_apply(lf, logger, a)
+    }
+}
+
+fn cn_status_update(st JsVal, obj JsVal) void {
+    var status = cn_gp(st, "status")
+    var uf = cn_gp(status.share(), "update")
+    if uf.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(obj)
+        var _r = proxy_apply(uf, status, a)
+    }
+}
+
+fn cn_resolve_ready(st JsVal, outcome JsVal) void {
+    var r = cn_gp(st, "readyResolve")
+    if r.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(outcome)
+        var _r = proxy_apply(r, JsVal.of_undefined(), a)
+    }
+}
+
+fn cn_is_stopped(st JsVal) bool {
+    var dv = cn_gp(st.share(), "disposed")
+    var disposed = dv.tag() == TAG_BOOL && dv.as_bool()
+    var cf = cn_gp(st, "closureFailure")
+    return disposed || cf.tag() != TAG_UNDEF
+}
+
+fn cn_stop_timers(st JsVal) void {
+    var timer = cn_gp(st.share(), "reconnectTimer")
+    if !is_nullable(timer.share()) {
+        var host = mcp_client_get_host()
+        var cf = cn_gp(host.share(), "clearTimeout")
+        if cf.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(timer)
+            var _r = proxy_apply(cf, host, a)
+        }
+    }
+    st.set_str("reconnectTimer", JsVal.of_undefined())
+}
+
+fn cn_clear_tools(st JsVal) void {
+    var disposers = cn_gp(st.share(), "disposers")
+    var keys = disposers.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var df = cn_gp(disposers.share(), keys.get(i).clone())
+        if df.tag() == TAG_FUNC {
+            var threw = false
+            var err_v = JsVal.of_undefined()
+            try {
+                var _d = proxy_apply(df, JsVal.of_undefined(), List<JsVal>.new())
+            } catch m {
+                threw = true
+                err_v = take_thrown_val(m)
+            }
+            if threw {
+                var status = cn_gp(st.share(), "status")
+                var cur_c = proxy_apply(cn_gp(status.share(), "closure"), status.share(), List<JsVal>.new())
+                var cf = JsVal.of_object()
+                cf.set_str("closeConfirmed", cn_gp(cur_c, "closeConfirmed"))
+                var dmsg = cn_diag(st.share(), err_v, "tool cleanup")
+                cf.set_str("cleanupError", JsVal.of_str(dmsg.clone()))
+                st.set_str("closureFailure", cf.share())
+                var rca = List<JsVal>.new()
+                rca.push(cf)
+                var _rc = proxy_apply(cn_gp(status.share(), "recordClosure"), status, rca)
+                cn_log(cn_gp(st.share(), "ctx"), "error", cn_gp(st.share(), "label").as_str() + ": tool cleanup failed: " + dmsg)
+            }
+        }
+        i = i + 1
+    }
+    st.set_str("disposers", JsVal.of_object())
+    st.set_str("serverInstructions", JsVal.of_str(""))
+}
+
+fn cn_schedule_reconnect(st JsVal, err_msg Str, connected_at JsVal) void {
+    if cn_is_stopped(st.share()) { return }
+    var policy = cn_gp(st.share(), "policy")
+    var en_v = cn_gp(policy.share(), "enabled")
+    var enabled = en_v.tag() == TAG_BOOL && en_v.as_bool()
+    var label = cn_gp(st.share(), "label").as_str()
+    var ctx = cn_gp(st.share(), "ctx")
+    if !enabled {
+        var msg = "connection failed and reconnect is disabled — no tools were registered; reload the plugin or restart the Host to connect"
+        if connected_at.tag() != TAG_UNDEF {
+            msg = "connection lost and reconnect is disabled — registered tools will fail until an HMR reload or Host restart"
+        }
+        var f_obj = JsVal.of_object()
+        f_obj.set_str("state", JsVal.of_str("failed"))
+        f_obj.set_str("reason", JsVal.of_str("reconnect-disabled"))
+        f_obj.set_str("lastError", JsVal.of_str(err_msg))
+        cn_status_update(st, f_obj)
+        cn_log(ctx, "error", label + ": " + msg)
+        return
+    }
+    var max_delay = cn_gp(policy.share(), "maxDelayMs").as_int()
+    var init_delay = cn_gp(policy.share(), "initialDelayMs").as_int()
+    var max_attempts = cn_gp(policy, "maxAttempts").as_int()
+    var failed = cn_gp(st.share(), "failedAttempts").as_int()
+    if connected_at.tag() == TAG_INT && (cn_now_ms() - connected_at.as_int()) >= max_delay {
+        failed = 0
+    }
+    failed = failed + 1
+    st.set_str("failedAttempts", JsVal.of_int(failed))
+    if failed > max_attempts {
+        cn_clear_tools(st.share())
+        var g_obj = JsVal.of_object()
+        g_obj.set_str("state", JsVal.of_str("failed"))
+        g_obj.set_str("reason", JsVal.of_str("gave-up"))
+        g_obj.set_str("lastError", JsVal.of_str(err_msg))
+        cn_status_update(st, g_obj)
+        cn_log(ctx, "error", label + ": giving up after " + max_attempts.to(Str) + " consecutive failed reconnect attempts — tools unregistered; reload the plugin or restart the Host to reconnect")
+        return
+    }
+    var delay_ms = init_delay
+    var s = 1
+    while s < failed {
+        if delay_ms >= max_delay {
+            delay_ms = max_delay
+            break
+        }
+        delay_ms = delay_ms * 2
+        if delay_ms > max_delay { delay_ms = max_delay }
+        s = s + 1
+    }
+    var action = "connection failed; retrying"
+    if connected_at.tag() != TAG_UNDEF { action = "connection lost; reconnecting" }
+    cn_log(ctx, "warn", label + ": " + action + " in " + delay_ms.to(Str) + "ms (attempt " + failed.to(Str) + "/" + max_attempts.to(Str) + ")")
+    var r_obj = JsVal.of_object()
+    r_obj.set_str("state", JsVal.of_str("reconnecting"))
+    r_obj.set_str("attempt", JsVal.of_int(failed))
+    r_obj.set_str("maxAttempts", JsVal.of_int(max_attempts))
+    r_obj.set_str("nextRetryAtMs", JsVal.of_int(cn_now_ms() + delay_ms))
+    r_obj.set_str("lastError", JsVal.of_str(err_msg))
+    cn_status_update(st.share(), r_obj)
+    var host = mcp_client_get_host()
+    var stf = cn_gp(host.share(), "setTimeout")
+    if stf.tag() == TAG_FUNC {
+        var sa = List<JsVal>.new()
+        sa.push(cn_mk_cb("reconnect_fire", st.share()))
+        sa.push(JsVal.of_int(delay_ms))
+        var handle = proxy_apply(stf, host, sa)
+        st.set_str("reconnectTimer", handle.share())
+        if handle.tag() == TAG_OBJECT {
+            var uf = cn_gp(handle.share(), "unref")
+            if uf.tag() == TAG_FUNC {
+                var _u = proxy_apply(uf, handle, List<JsVal>.new())
+            }
+        }
+    }
+}
+
+fn cn_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "instructions" {
+        return cn_gp(st, "serverInstructions")
+    }
+    if op == "diag_cleanup" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        return JsVal.of_str(cn_diag(st, err, "cleanup"))
+    }
+    if op == "connect_gen" {
+        if cn_is_stopped(st.share()) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var host = mcp_client_get_host()
+        var cc = cn_gp(host.share(), "createClient")
+        var client = JsVal.of_object()
+        if cc.tag() == TAG_FUNC {
+            var info = JsVal.of_object()
+            info.set_str("name", JsVal.of_str("dsh-mcp-client"))
+            info.set_str("version", JsVal.of_str("0.0.1"))
+            var copts = JsVal.of_object()
+            copts.set_str("capabilities", JsVal.of_object())
+            var ca = List<JsVal>.new()
+            ca.push(info)
+            ca.push(copts)
+            client = proxy_apply(cc, host, ca)
+        }
+        var cfg = cn_gp(st.share(), "config")
+        var cto_v = cn_gp(cfg.share(), "closeTimeoutMs")
+        var cto = 5000
+        if cto_v.tag() == TAG_INT { cto = cto_v.as_int() }
+        var wire = mcp_generation_create(client.share(), cto, cn_mk_cb("diag_cleanup", st.share()))
+        var rec = JsVal.of_object()
+        rec.set_str("wire", wire.share())
+        rec.set_str("connectedAt", JsVal.of_undefined())
+        st.set_str("current", rec.share())
+
+        var status = cn_gp(st.share(), "status")
+        var _op = proxy_apply(cn_gp(status.share(), "opened"), status, List<JsVal>.new())
+        var s_obj = JsVal.of_object()
+        s_obj.set_str("state", JsVal.of_str("connecting"))
+        s_obj.set_str("attempt", cn_gp(st.share(), "failedAttempts"))
+        cn_status_update(st.share(), s_obj)
+
+        var mst = JsVal.of_object()
+        mst.set_str("st", st.share())
+        mst.set_str("rec", rec.share())
+        mst.set_str("client", client.share())
+        var resolve_op_cb = cn_mk_cb("resolve_binding_op", st.share())
+        var ra = List<JsVal>.new()
+        ra.push(resolve_op_cb)
+        var rp = proxy_apply(cn_gp(wire.share(), "run"), wire, ra)
+        return promise_then(rp, cn_mk_cb("after_resolve_cfg", mst.share()), cn_mk_cb("on_connect_fail", mst))
+    }
+    if op == "resolve_binding_op" {
+        var sig = JsVal.of_undefined()
+        if args.len() > 0 { sig = args.get(0).share() }
+        var b = cn_gp(st, "binding")
+        var a = List<JsVal>.new()
+        a.push(sig)
+        return proxy_apply(cn_gp(b.share(), "resolve"), b, a)
+    }
+    if op == "after_resolve_cfg" {
+        var resolved = JsVal.of_undefined()
+        if args.len() > 0 { resolved = args.get(0).share() }
+        var base_st = cn_gp(st.share(), "st")
+        var rec = cn_gp(st.share(), "rec")
+        var bval = JsVal.of_object()
+        bval.set_str("config", resolved.share())
+        base_st.set_str("bindingValue", bval)
+        var wire = cn_gp(rec, "wire")
+        var cfg = cn_gp(base_st, "config")
+        var ca = List<JsVal>.new()
+        ca.push(resolved)
+        ca.push(cn_gp(cfg, "startupTimeoutMs"))
+        var cp = proxy_apply(cn_gp(wire.share(), "connect"), wire, ca)
+        return promise_then(cp, cn_mk_cb("after_connect_ok", st.share()), cn_mk_cb("on_connect_fail", st))
+    }
+    if op == "after_connect_ok" {
+        var base_st = cn_gp(st.share(), "st")
+        var rec = cn_gp(st.share(), "rec")
+        var client = cn_gp(st.share(), "client")
+        var cfg = cn_gp(base_st.share(), "config")
+        var label = cn_gp(base_st.share(), "label").as_str()
+        var text = ""
+        var gif = cn_gp(client.share(), "getInstructions")
+        if gif.tag() == TAG_FUNC {
+            var tv = proxy_apply(gif, client.share(), List<JsVal>.new())
+            if tv.tag() == TAG_STR { text = cn_trim_end(tv.as_str()) }
+        }
+        var instructions = ""
+        if text.len() > 0 {
+            instructions = "### MCP server: " + cn_gp(cfg.share(), "serverName").as_str() + "\n\n" + text
+        }
+        var max_b_v = cn_gp(cfg.share(), "maxInstructionBytes")
+        var max_b = DEFAULT_MAX_INSTRUCTION_BYTES
+        if max_b_v.tag() == TAG_INT { max_b = max_b_v.as_int() }
+        if cn_utf8_len(instructions.clone()) > max_b {
+            var ia = List<JsVal>.new()
+            ia.push(mcp_local_error_create(label + ": server instructions exceed maxInstructionBytes (" + max_b.to(Str) + ")"))
+            return cn_dispatch("on_connect_fail", st, ia)
+        }
+        base_st.set_str("serverInstructions", JsVal.of_str(instructions))
+        var sync_opts = JsVal.of_object()
+        sync_opts.set_str("serverName", cn_gp(cfg.share(), "serverName"))
+        sync_opts.set_str("toolCallTimeoutMs", cn_gp(cfg.share(), "toolCallTimeoutMs"))
+        var wire = cn_gp(rec.share(), "wire")
+        var ac = cn_gp(wire, "lifetime")
+        sync_opts.set_str("signal", cn_gp(ac, "signal"))
+        var sp = sync_tools(client, cn_gp(base_st.share(), "ctx"), sync_opts, cn_gp(base_st.share(), "disposers"), JsVal.of_undefined())
+        return promise_then(sp, cn_mk_cb("after_sync_ok", st.share()), cn_mk_cb("on_connect_fail", st))
+    }
+    if op == "after_sync_ok" {
+        var new_disp = JsVal.of_object()
+        if args.len() > 0 { new_disp = args.get(0).share() }
+        var base_st = cn_gp(st.share(), "st")
+        var rec = cn_gp(st, "rec")
+        base_st.set_str("disposers", new_disp.share())
+        var now = cn_now_ms()
+        rec.set_str("connectedAt", JsVal.of_int(now))
+        var c_obj = JsVal.of_object()
+        c_obj.set_str("state", JsVal.of_str("connected"))
+        c_obj.set_str("toolCount", JsVal.of_int(new_disp.own_enumerable_string_keys().len()))
+        c_obj.set_str("connectedAt", JsVal.of_int(now))
+        cn_status_update(base_st.share(), c_obj)
+        cn_resolve_ready(base_st, JsVal.of_object())
+        return JsVal.of_undefined()
+    }
+    if op == "reconnect_fire" {
+        st.set_str("reconnectTimer", JsVal.of_undefined())
+        return cn_dispatch("connect_gen", st, List<JsVal>.new())
+    }
+    if op == "on_connect_fail" {
+        var err = mcp_local_error_create("MCP connection failed")
+        if args.len() > 0 { err = args.get(0).share() }
+        var base_st = cn_gp(st.share(), "st")
+        var rec = cn_gp(st, "rec")
+        base_st.set_str("current", JsVal.of_undefined())
+        var fst = JsVal.of_object()
+        fst.set_str("st", base_st.share())
+        fst.set_str("err", err.share())
+        fst.set_str("connectedAt", cn_gp(rec.share(), "connectedAt"))
+        var wire = cn_gp(rec, "wire")
+        var close_p = promise_resolve(JsVal.of_object())
+        if wire.tag() == TAG_OBJECT {
+            var wf = cn_gp(wire.share(), "close")
+            if wf.tag() == TAG_FUNC {
+                close_p = proxy_apply(wf, wire, List<JsVal>.new())
+            }
+        }
+        return promise_then(close_p, cn_mk_cb("after_fail_close", fst.share()), cn_mk_cb("after_fail_close", fst))
+    }
+    if op == "after_fail_close" {
+        var base_st = cn_gp(st.share(), "st")
+        var err = cn_gp(st.share(), "err")
+        var connected_at = cn_gp(st, "connectedAt")
+        var close_res = JsVal.of_object()
+        if args.len() > 0 { close_res = args.get(0).share() }
+        var conf_v = cn_gp(close_res.share(), "closeConfirmed")
+        var confirmed = conf_v.tag() == TAG_UNDEF || (conf_v.tag() == TAG_BOOL && conf_v.as_bool())
+        var ce = cn_gp(close_res.share(), "cleanupError")
+        var status = cn_gp(base_st.share(), "status")
+        if close_res.tag() == TAG_OBJECT && conf_v.tag() == TAG_BOOL {
+            var rca = List<JsVal>.new()
+            rca.push(close_res.share())
+            var _rc = proxy_apply(cn_gp(status.share(), "recordClosure"), status.share(), rca)
+        }
+        if !confirmed || ce.tag() != TAG_UNDEF {
+            base_st.set_str("closureFailure", close_res)
+            var umsg = "MCP cleanup incomplete"
+            if ce.tag() == TAG_STR { umsg = ce.as_str() }
+            var u_obj = JsVal.of_object()
+            u_obj.set_str("state", JsVal.of_str("failed"))
+            u_obj.set_str("reason", JsVal.of_str("unclosed-generation"))
+            u_obj.set_str("lastError", JsVal.of_str(umsg.clone()))
+            cn_status_update(base_st.share(), u_obj)
+            var u_out = JsVal.of_object()
+            u_out.set_str("error", mcp_local_error_create(umsg))
+            cn_resolve_ready(base_st, u_out)
+            return JsVal.of_undefined()
+        }
+        var dmsg = cn_diag(base_st.share(), err.share(), "startup")
+        var cfg = cn_gp(base_st.share(), "config")
+        var ev_flag = cn_gp(cfg, "expandTemplates")
+        var expand = ev_flag.tag() == TAG_BOOL && ev_flag.as_bool()
+        var outcome = JsVal.of_object()
+        if expand {
+            outcome.set_str("error", mcp_local_error_create(dmsg.clone()))
+        } else {
+            outcome.set_str("error", err.share())
+        }
+        cn_resolve_ready(base_st.share(), outcome)
+        if cn_is_stopped(base_st.share()) { return JsVal.of_undefined() }
+        var is_missing = false
+        if err.tag() == TAG_OBJECT {
+            var mf = cn_gp(err.share(), "__isMissingTemplateValue")
+            is_missing = mf.tag() == TAG_BOOL && mf.as_bool()
+        }
+        if is_missing {
+            base_st.set_str("bindingValue", JsVal.of_object())
+            var w_obj = JsVal.of_object()
+            w_obj.set_str("state", JsVal.of_str("waiting-credentials"))
+            w_obj.set_str("lastError", JsVal.of_str(cn_diag(base_st.share(), err, "credential resolution")))
+            cn_status_update(base_st, w_obj)
+            return JsVal.of_undefined()
+        }
+        cn_log(cn_gp(base_st.share(), "ctx"), "warn", cn_gp(base_st.share(), "label").as_str() + ": connection attempt failed: " + dmsg)
+        cn_schedule_reconnect(base_st, dmsg, connected_at)
+        return JsVal.of_undefined()
+    }
+    if op == "res_exec_op" {
+        var base_st = cn_gp(st.share(), "st")
+        var rec = cn_gp(st.share(), "rec")
+        var req = cn_gp(st.share(), "req")
+        var sig = JsVal.of_undefined()
+        if args.len() > 0 { sig = args.get(0).share() }
+        var wire = cn_gp(rec, "wire")
+        var client = cn_gp(wire, "client")
+        var cfg = cn_gp(base_st, "config")
+        var opts = JsVal.of_object()
+        opts.set_str("signal", sig)
+        opts.set_str("timeout", cn_gp(cfg, "toolCallTimeoutMs"))
+        var listable = false
+        var caps_fn = cn_gp(client.share(), "getServerCapabilities")
+        if caps_fn.tag() == TAG_FUNC {
+            var caps = proxy_apply(caps_fn, client.share(), List<JsVal>.new())
+            if caps.tag() == TAG_OBJECT && cn_gp(caps, "resources").tag() != TAG_UNDEF {
+                listable = true
+            }
+        }
+        var method = cn_gp(req.share(), "method").as_str()
+        if method == "resources/list" {
+            if !listable {
+                var empty = JsVal.of_object()
+                empty.set_str("resources", JsVal.of_array())
+                return promise_resolve(empty)
+            }
+            var cur_v = cn_gp(req, "cursor")
+            var arg0 = JsVal.of_undefined()
+            if cur_v.tag() == TAG_STR {
+                arg0 = JsVal.of_object()
+                arg0.set_str("cursor", cur_v)
+            }
+            var la = List<JsVal>.new()
+            la.push(arg0)
+            la.push(opts)
+            return proxy_apply(cn_gp(client.share(), "listResources"), client, la)
+        }
+        if method == "resources/templates/list" {
+            if !listable {
+                var empty2 = JsVal.of_object()
+                empty2.set_str("resourceTemplates", JsVal.of_array())
+                return promise_resolve(empty2)
+            }
+            var cur_v2 = cn_gp(req, "cursor")
+            var arg0_2 = JsVal.of_undefined()
+            if cur_v2.tag() == TAG_STR {
+                arg0_2 = JsVal.of_object()
+                arg0_2.set_str("cursor", cur_v2)
+            }
+            var ta = List<JsVal>.new()
+            ta.push(arg0_2)
+            ta.push(opts)
+            return proxy_apply(cn_gp(client.share(), "listResourceTemplates"), client, ta)
+        }
+        if method == "resources/read" {
+            var read_arg = JsVal.of_object()
+            read_arg.set_str("uri", cn_gp(req, "uri"))
+            var ra = List<JsVal>.new()
+            ra.push(read_arg)
+            ra.push(opts)
+            return proxy_apply(cn_gp(client.share(), "readResource"), client, ra)
+        }
+        var ue = JsVal.of_object()
+        ue.set_str("name", JsVal.of_str("Error"))
+        ue.set_str("message", JsVal.of_str("Unsupported resource request method: " + method))
+        return promise_reject(ue)
+    }
+    if op == "res_req_err" {
+        var base_st = cn_gp(st.share(), "st")
+        var method = cn_gp(st, "method").as_str()
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var cfg = cn_gp(base_st.share(), "config")
+        var ev_flag = cn_gp(cfg, "expandTemplates")
+        var expand = ev_flag.tag() == TAG_BOOL && ev_flag.as_bool()
+        if expand {
+            var e = JsVal.of_object()
+            e.set_str("name", JsVal.of_str("Error"))
+            e.set_str("message", JsVal.of_str(cn_diag(base_st, err, method)))
+            return promise_reject(e)
+        }
+        return promise_reject(err)
+    }
+    if op == "res_request" {
+        var base_st = st
+        var cur = cn_gp(base_st.share(), "current")
+        var label = cn_gp(base_st.share(), "label").as_str()
+        if is_nullable(cur.share()) || cn_gp(cur.share(), "connectedAt").tag() == TAG_UNDEF {
+            var e = JsVal.of_object()
+            e.set_str("name", JsVal.of_str("Error"))
+            e.set_str("message", JsVal.of_str(label + ": server is disconnected"))
+            return promise_reject(e)
+        }
+        var req = JsVal.of_object()
+        if args.len() > 0 { req = args.get(0).share() }
+        var wire = cn_gp(cur.share(), "wire")
+        var rst = JsVal.of_object()
+        rst.set_str("st", base_st.share())
+        rst.set_str("rec", cur)
+        rst.set_str("req", req.share())
+        var ra = List<JsVal>.new()
+        ra.push(cn_mk_cb("res_exec_op", rst))
+        var rp = proxy_apply(cn_gp(wire.share(), "run"), wire, ra)
+        var est = JsVal.of_object()
+        est.set_str("st", base_st)
+        est.set_str("method", cn_gp(req, "method"))
+        return promise_then(rp, JsVal.of_undefined(), cn_mk_cb("res_req_err", est))
+    }
+    if op == "after_dispose_close" {
+        var close_res = JsVal.of_object()
+        if args.len() > 0 { close_res = args.get(0).share() }
+        var status = cn_gp(st.share(), "status")
+        var conf_v = cn_gp(close_res.share(), "closeConfirmed")
+        if close_res.tag() == TAG_OBJECT && conf_v.tag() == TAG_BOOL {
+            var rca = List<JsVal>.new()
+            rca.push(close_res.share())
+            var _rc = proxy_apply(cn_gp(status.share(), "recordClosure"), status.share(), rca)
+        }
+        cn_clear_tools(st.share())
+        var final_res = proxy_apply(cn_gp(status.share(), "closure"), status.share(), List<JsVal>.new())
+        var c_obj = JsVal.of_object()
+        c_obj.set_str("state", JsVal.of_str("closed"))
+        c_obj.set_str("result", final_res.share())
+        cn_status_update(st.share(), c_obj)
+        var fc_v = cn_gp(final_res.share(), "closeConfirmed")
+        var fc = fc_v.tag() == TAG_BOOL && fc_v.as_bool()
+        if !fc || cn_gp(final_res, "cleanupError").tag() != TAG_UNDEF {
+            cn_log(cn_gp(st.share(), "ctx"), "error", cn_gp(st, "label").as_str() + ": cleanup incomplete")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        var err_d = JsVal.of_object()
+        err_d.set_str("name", JsVal.of_str("Error"))
+        err_d.set_str("message", JsVal.of_str("MCP client disposed"))
+        var out_d = JsVal.of_object()
+        out_d.set_str("error", err_d.share())
+        cn_resolve_ready(st.share(), out_d)
+        var ac = cn_gp(st.share(), "lifetime")
+        var af = cn_gp(ac.share(), "abort")
+        if af.tag() == TAG_FUNC {
+            var aa = List<JsVal>.new()
+            aa.push(err_d)
+            var _ab = proxy_apply(af, ac, aa)
+        }
+        cn_stop_timers(st.share())
+        var cur = cn_gp(st.share(), "current")
+        st.set_str("current", JsVal.of_undefined())
+        var close_p = promise_resolve(JsVal.of_undefined())
+        if !is_nullable(cur.share()) {
+            var wire = cn_gp(cur, "wire")
+            if wire.tag() == TAG_OBJECT {
+                var wf = cn_gp(wire.share(), "close")
+                if wf.tag() == TAG_FUNC {
+                    close_p = proxy_apply(wf, wire, List<JsVal>.new())
+                }
+            }
+        }
+        return promise_then(close_p, cn_mk_cb("after_dispose_close", st.share()), cn_mk_cb("after_dispose_close", st))
+    }
+    return JsVal.of_undefined()
+}
+
+type CnCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return cn_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CnCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn cn_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CnCb { op: op, st: st })
+}
+
+/// Start the supervised connection for one MCP server (`startConnection`).
+pub fn start_connection(ctx JsVal, config JsVal, policy JsVal, status JsVal) JsVal {
+    var server_name = cn_gp(config.share(), "serverName").as_str()
+    var label = "mcp-client(" + server_name + ")"
+    var binding = mcp_template_binding_create(ctx.share(), config.share())
+    var readiness = promise_with_resolvers()
+    var ac = create_abort_controller()
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("config", config)
+    st.set_str("policy", policy)
+    st.set_str("status", status)
+    st.set_str("label", JsVal.of_str(label))
+    st.set_str("binding", binding)
+    st.set_str("lifetime", ac)
+    st.set_str("readyResolve", cn_gp(readiness.share(), "resolve"))
+    st.set_str("current", JsVal.of_undefined())
+    st.set_str("bindingValue", JsVal.of_undefined())
+    st.set_str("disposed", JsVal.of_bool(false))
+    st.set_str("serverInstructions", JsVal.of_str(""))
+    st.set_str("disposers", JsVal.of_object())
+    st.set_str("reconnectTimer", JsVal.of_undefined())
+    st.set_str("failedAttempts", JsVal.of_int(0))
+    st.set_str("closureFailure", JsVal.of_undefined())
+
+    var _boot = promise_then(promise_resolve(JsVal.of_undefined()), cn_mk_cb("connect_gen", st.share()), JsVal.of_undefined())
+
+    var resources = JsVal.of_object()
+    resources.set_str("request", cn_mk_cb("res_request", st.share()))
+
+    var handle = JsVal.of_object()
+    handle.set_str("ready", cn_gp(readiness, "promise"))
+    handle.set_str("instructions", cn_mk_cb("instructions", st.share()))
+    handle.set_str("resources", resources)
+    handle.set_str("dispose", cn_mk_cb("dispose", st))
+    return handle
+}
