@@ -1,6 +1,6 @@
 # PLAN-257 — `@deepseek-ai/dsh-subprocess-local` Slice 2/2 (8/17 Closure, `packages/subprocess/*` 100%)
 
-- **Status**: In Progress (`plan-257-dev`)
+- **Status**: Completed (`archived`)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-subprocess-local` (Slice 2/2 closure; closes `packages/subprocess/*` 100%)
 - **Depends On**: `027`, `043`, `082`, `104`, `111`, `112`, `256`
