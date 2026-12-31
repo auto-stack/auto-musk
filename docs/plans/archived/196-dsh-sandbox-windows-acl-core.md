@@ -1,7 +1,8 @@
 # PLAN-196 — `@deepseek-ai/dsh-sandbox-windows-acl`（第 1/2 片，6/11 文件）
 
 ## 元信息
-- **状态**: 进行中（待验证与独立复审）
+- **状态**: 已完成（`VERDICT: PASS`，已归档）
+- **实现提交**: `0908875`, `97c588e`（`plan-196-dev`）
 - **上游锚点**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **目标包**: `@deepseek-ai/dsh-sandbox-windows-acl` (`packages/sandbox/sandbox-windows-acl`, 第 1/2 片：6/11 文件；其余 5 文件交接 `PLAN-197`)
 - **前置**: `104`, `111`, `112`（`dsh-lazy-require`, `dsh-win32-process`）；纯 Auto SHA-256 复用 `dsh-attachment-local`
@@ -23,7 +24,7 @@
 - `realpathSync.native`（`path_boundary.at`）、`mkdirSync`（`acl.at`）、`process.pid`（`token.at`）通过可注入纯 Auto host seam 抽象，并在对应 symbol map `[gaps]` 中记录。
 
 ## 验证清单
-- [ ] `check-source 196` 通过
-- [ ] `compare 196`（Windows Vitest + TS/Auto 3 用例轨迹 + TS 类型探针）通过
-- [ ] `tests/test_dsh_196_sandbox_windows_acl_core.py` 4/4（含 5/5 变异击杀）通过
-- [ ] 独立只读复审通过
+- [x] `check-source 196` 通过（`manifests=397 vendor=9 symbols=34`）
+- [x] `compare 196` 通过（`vitest=91/91 auto_cases=3 traces=6 bin_sha256=65acbd356082d2ca`）
+- [x] `tests/test_dsh_196_sandbox_windows_acl_core.py` 4/4（含 5/5 变异击杀，`2505.310s`）通过
+- [x] 独立只读复审通过（Round-2 `VERDICT: PASS`，0 阻塞项）
