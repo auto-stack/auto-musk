@@ -9,11 +9,14 @@
 use cosmokit.index.JsKey
 use cosmokit.index.JsVal
 use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
 use schemastery.index.schema_array
 use schemastery.index.schema_natural
 use schemastery.index.schema_object
 use schemastery.index.schema_string
+use cordis.index.Context
 use cordis.index.JsCallable
+use cordis.index.Service
 use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.proxy_apply
@@ -220,19 +223,85 @@ fn sl_is_blank_or_multiline(s Str) bool {
     return !has_non_ws
 }
 
-fn sl_assert_positive_finite(name Str, val JsVal) int {
+fn sl_assert_positive_finite(name Str, val JsVal) JsVal {
     var float_tag = JsVal.of_float(0.0d).tag()
     if val.tag() == TAG_INT {
         var iv = val.as_int()
-        if iv > 0 { return iv }
+        if iv > 0 { return JsVal.of_int(iv) }
     } else if val.tag() == float_tag {
         var fv = val.as_f64()
         if fv > 0.0d && fv - fv == 0.0d {
-            return fv.to(i64).to(int)
+            return JsVal.of_float(fv)
         }
     }
     throw_plain_error("Error", "sandbox-local: " + name + " must be a positive finite number")
-    return 0
+    return JsVal.of_int(0)
+}
+
+fn sl_timeout_ms_int(val JsVal) int {
+    var float_tag = JsVal.of_float(0.0d).tag()
+    if val.tag() == TAG_INT {
+        return val.as_int()
+    }
+    if val.tag() == float_tag {
+        var fv = val.as_f64()
+        var trunc = fv.to(i64).to(f64)
+        if fv > trunc {
+            return (trunc + 1.0d).to(i64).to(int)
+        }
+        return trunc.to(i64).to(int)
+    }
+    return 5000
+}
+
+fn sl_hex_digit(n int) Str {
+    if n < 10 { return n.to(Str) }
+    if n == 10 { return "A" }
+    if n == 11 { return "B" }
+    if n == 12 { return "C" }
+    if n == 13 { return "D" }
+    if n == 14 { return "E" }
+    return "F"
+}
+
+fn sl_encode_uri_component(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        var unreserved = (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 45 || cp == 95 || cp == 46 || cp == 33 || cp == 126 || cp == 42 || cp == 39 || cp == 40 || cp == 41
+        if unreserved {
+            out = out + s.slice(i, i + 1).to(Str)
+        } else if cp < 128 {
+            var hi = cp / 16
+            var lo = cp % 16
+            out = out + "%" + sl_hex_digit(hi) + sl_hex_digit(lo)
+        } else if cp < 2048 {
+            var b1 = 192 + cp / 64
+            var b2 = 128 + cp % 64
+            out = out + "%" + sl_hex_digit(b1 / 16) + sl_hex_digit(b1 % 16) + "%" + sl_hex_digit(b2 / 16) + sl_hex_digit(b2 % 16)
+        } else {
+            var b1 = 224 + cp / 4096
+            var rem = cp % 4096
+            var b2 = 128 + rem / 64
+            var b3 = 128 + rem % 64
+            out = out + "%" + sl_hex_digit(b1 / 16) + sl_hex_digit(b1 % 16) + "%" + sl_hex_digit(b2 / 16) + sl_hex_digit(b2 % 16) + "%" + sl_hex_digit(b3 / 16) + sl_hex_digit(b3 % 16)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sl_has_own(obj JsVal, key Str) bool {
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
 
 fn sl_arr_clone(arr JsVal) JsVal {
@@ -381,10 +450,11 @@ fn sl_win_acl_invocation(internals JsVal) JsVal {
     }
     var src_entry = sl_host_str("sourceRunnerEntry", "runner.ts")
     var src_cfg = sl_host_str("sourceConfig", "tsconfig.base.json")
-    var reg = "import { register } from \"tsx/esm/api\"; register({ tsconfig: \"" + src_cfg + "\" });"
+    var tsx_url = sl_host_str("tsxApiUrl", "tsx/esm/api")
+    var reg = "import { register } from " + js_json_stringify(JsVal.of_str(tsx_url)) + "; register({ tsconfig: " + js_json_stringify(JsVal.of_str(src_cfg)) + " });"
     out.arr_push(JsVal.of_str(exec_path))
     out.arr_push(JsVal.of_str("--import"))
-    out.arr_push(JsVal.of_str("data:text/javascript," + reg))
+    out.arr_push(JsVal.of_str("data:text/javascript," + sl_encode_uri_component(reg)))
     out.arr_push(JsVal.of_str(src_entry))
     return out
 }
@@ -492,17 +562,25 @@ fn sl_select_runner(st JsVal, inst JsVal, mode Str) JsVal {
         if clen == 0 {
             cached = JsVal.of_str("unavailable")
         } else if clen == 1 {
-            var sole = chain.arr_get(0).as_str()
+            var sole_v = chain.arr_get(0)
+            if sole_v.tag() != TAG_STR {
+                throw_plain_error("TypeError", "sandbox-local: runner chain entry must be a string")
+            }
+            var sole = sole_v.as_str()
             var sel1 = JsVal.of_object()
             sel1.set_str("runner", JsVal.of_str(sole.clone()))
             sel1.set_str("enforcement", JsVal.of_str(sl_static_enforcement(sole)))
             cached = sel1
         } else {
-            var timeout_ms = sl_gp(st.share(), "probeTimeoutMs").as_int()
+            var timeout_ms = sl_timeout_ms_int(sl_gp(st.share(), "probeTimeoutMs"))
             var found = false
             var i = 0
             while i < clen {
-                var rname = chain.arr_get(i).as_str()
+                var rname_v = chain.arr_get(i)
+                if rname_v.tag() != TAG_STR {
+                    throw_plain_error("TypeError", "sandbox-local: runner chain entry must be a string")
+                }
+                var rname = rname_v.as_str()
                 var enf = sl_probe_runner(rname.clone(), internals.share(), timeout_ms)
                 if enf != "unusable" {
                     var sel2 = JsVal.of_object()
@@ -568,7 +646,7 @@ fn sl_materialize_acl_grant(st JsVal, inst JsVal, session_id Str, ws_root Str) J
     }
     var ws_grants = sl_gp(st.share(), "workspaceGrants")
     var w_sid = workspace_write_sid(ws_root.clone())
-    if sl_gp(ws_grants.share(), ws_root.clone()).tag() == TAG_UNDEF {
+    if !sl_has_own(ws_grants.share(), ws_root.clone()) {
         var wg = JsVal.of_undefined()
         var threw_wc = false
         var err_wc = JsVal.of_undefined()
@@ -603,11 +681,16 @@ fn sl_materialize_acl_grant(st JsVal, inst JsVal, session_id Str, ws_root Str) J
         }
         ws_grants.set_str(ws_root.clone(), wg)
     }
-    var cap_key = session_id + "\u0000" + ws_root
+    var key_arr = JsVal.of_array()
+    key_arr.arr_push(JsVal.of_str(session_id))
+    key_arr.arr_push(JsVal.of_str(ws_root))
+    var cap_key = js_json_stringify(key_arr)
     var temp_caps = sl_gp(st, "tempCapabilities")
-    var existing = sl_gp(temp_caps.share(), cap_key.clone())
-    if existing.tag() == TAG_OBJECT {
-        return existing
+    if sl_has_own(temp_caps.share(), cap_key.clone()) {
+        var existing = sl_gp(temp_caps.share(), cap_key.clone())
+        if existing.tag() == TAG_OBJECT {
+            return existing
+        }
     }
     var temp_dir = ""
     var threw_td = false
@@ -648,7 +731,7 @@ fn sl_materialize_acl_grant(st JsVal, inst JsVal, session_id Str, ws_root Str) J
         } catch m3 {
             t_clean.arr_push(take_thrown_val(m3))
         }
-        throw_js_val(sl_acl_prep_failure("private temp grant", err_tg, t_clean))
+        throw_js_val(sl_acl_prep_failure("temp grant materialization", err_tg, t_clean))
     }
     var cap = JsVal.of_object()
     cap.set_str("dir", JsVal.of_str(temp_dir))
@@ -903,13 +986,22 @@ pub fn local_sandbox_provider_create(ctx JsVal, config JsVal) JsVal {
         si = si + 1
     }
     var pt_v = sl_gp(config, "probeTimeoutMs")
-    var pt = 5000
+    var pt = JsVal.of_int(5000)
     if pt_v.tag() != TAG_UNDEF {
         pt = sl_assert_positive_finite("probeTimeoutMs", pt_v)
     }
 
     var inst = JsVal.of_object()
     var ctx_obj = ctx.share()
+    var refl = sl_gp(ctx_obj.share(), "reflect")
+    if !is_nullable(refl.share()) {
+        var rid = 0
+        var rv = sl_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT {
+            rid = rv.as_int()
+        }
+        inst = Service.construct(inst, Context { js_val: ctx_obj.share(), root_id: rid }, JsVal.of_str("sandbox"))
+    }
     inst.set_str("internals", JsVal.of_object())
 
     var st = JsVal.of_object()
@@ -921,7 +1013,7 @@ pub fn local_sandbox_provider_create(ctx JsVal, config JsVal) JsVal {
         st.set_str("runnerCommand", JsVal.of_undefined())
     }
     st.set_str("configuredRunnerFailureSignatures", sigs)
-    st.set_str("probeTimeoutMs", JsVal.of_int(pt))
+    st.set_str("probeTimeoutMs", pt)
     st.set_str("selectedRunner", JsVal.of_undefined())
     st.set_str("workspaceGrants", JsVal.of_object())
     st.set_str("tempCapabilities", JsVal.of_object())

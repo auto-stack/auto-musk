@@ -113,8 +113,8 @@ class Plan199SandboxLocalTest(unittest.TestCase):
             (
                 "skip_zero_timeout_check",
                 "packages/sandbox/sandbox-local/src/index.at",
-                "if iv > 0 { return iv }",
-                "if iv >= 0 { return iv }",
+                "if iv > 0 { return JsVal.of_int(iv) }",
+                "if iv >= 0 { return JsVal.of_int(iv) }",
             ),
             (
                 "drop_linux_landlock_rung",
