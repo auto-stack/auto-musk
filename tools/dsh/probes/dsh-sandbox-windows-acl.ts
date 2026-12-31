@@ -41,6 +41,7 @@ function makeSandboxStubs(tempRoot: string): {
     failTokenClose: false,
     restrictedToken: 99n,
     revokeCount: 0,
+    getSecCount: 0,
     waitCalls: 0,
     capturedTokenOk: false,
   }
@@ -82,6 +83,7 @@ function makeSandboxStubs(tempRoot: string): {
       _p: unknown, _t: unknown, _i: unknown, _o: unknown, _g: unknown,
       dacl: NativePtr, sacl: NativePtr, desc: NativePtr,
     ) => {
+      state.getSecCount += 1
       if (state.failReads) return 2
       koffi.encode(dacl, PVOID, 0n)
       koffi.encode(sacl, PVOID, 0n)
@@ -238,7 +240,9 @@ async function main(): Promise<void> {
     grant.add('C:\\ws', true)
     grant.add('C:\\tmp-sess', false)
     const paths = [...grant.paths]
+    g1.state.getSecCount = 0
     grant.dispose()
+    const disposeGetSecCalls = g1.state.getSecCount
 
     const g2 = makeSandboxStubs(scratch)
     const grant2 = AclWriteGrant.create('S-1-4-42-42', g2.api)
@@ -256,6 +260,7 @@ async function main(): Promise<void> {
     emit('case_1_write_grant_lifecycle', 2, 'grant_add_and_dispose', {
       paths,
       revokeCount: g1.state.revokeCount,
+      disposeGetSecCalls,
       disposeRevokeAgg,
       disposeFreeAgg,
     })
