@@ -1,0 +1,1073 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.create_abort_controller
+use dsh_client_store.index.create_snapshot_store
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_of
+use dsh_api_gateway.client.remote_stream.create_remote_stream
+use dsh_api_terminal_controller.client.shell_preference.preferred_shell
+use dsh_api_terminal_controller.client.shell_preference.remember_shell
+use dsh_api_terminal_controller.client.shell_preference.reset_tc_client_hooks
+use dsh_api_terminal_controller.client.shell_preference.set_tc_client_console_error
+use dsh_api_terminal_controller.client.shell_preference.set_tc_client_local_storage
+use dsh_api_terminal_controller.client.bindings.TerminalBindings
+use dsh_api_terminal_controller.client.close_requests.TerminalCloseRequests
+use dsh_api_terminal_controller.client.inventory.TerminalInventory
+use dsh_api_terminal_controller.client.retention.TerminalWindowHold
+use dsh_api_terminal_controller.client.roster.TerminalRosters
+use dsh_api_terminal_controller.client.model.TerminalView
+use dsh_api_terminal_controller.client.index.apply
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn t_emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn t_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn t_has_own(obj JsVal, key Str) bool {
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn t_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn t_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn t_flush() void {
+    var i = 0
+    while i < 50 {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn t_cap(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    var _t = promise_then(promise_resolve(p), t_mk_cb("cap_ok", box.share()), t_mk_cb("cap_err", box.share()))
+    t_flush()
+    return box
+}
+
+fn t_ok_res(v JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("ok", JsVal.of_bool(true))
+    o.set_str("value", v)
+    return o
+}
+
+fn t_err_res(e JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("ok", JsVal.of_bool(false))
+    o.set_str("error", e)
+    return o
+}
+
+fn t_mk_err(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn t_mk_storage() JsVal {
+    var st = JsVal.of_object()
+    var data = JsVal.of_object_null_proto()
+    var order = JsVal.of_array()
+    st.set_str("data", data.share())
+    st.set_str("order", order.share())
+    st.set_str("throwRead", JsVal.of_bool(false))
+    st.set_str("throwWrite", JsVal.of_bool(false))
+    var obj = JsVal.of_object()
+    obj.set_str("_st", st.share())
+    obj.set_str("length", JsVal.of_int(0))
+    obj.set_str("key", t_mk_cb("ls_key", st.share()))
+    obj.set_str("getItem", t_mk_cb("ls_get", st.share()))
+    obj.set_str("setItem", t_mk_cb("ls_set", st.share()))
+    obj.set_str("removeItem", t_mk_cb("ls_rm", st.share()))
+    st.set_str("obj", obj.share())
+    return obj
+}
+
+fn t_ls_sync(st JsVal) void {
+    t_gp(st.share(), "obj").set_str("length", JsVal.of_int(t_gp(st, "order").arr_len()))
+}
+
+fn t_ls_raw_set(ls JsVal, k Str, v Str) void {
+    var st = t_gp(ls, "_st")
+    var data = t_gp(st.share(), "data")
+    var order = t_gp(st.share(), "order")
+    if !t_has_own(data.share(), k.clone()) {
+        order.arr_push(JsVal.of_str(k.clone()))
+    }
+    data.set_str(k, JsVal.of_str(v))
+    t_ls_sync(st)
+}
+
+fn t_ls_raw_clear(ls JsVal) void {
+    var st = t_gp(ls, "_st")
+    st.set_str("data", JsVal.of_object_null_proto())
+    st.set_str("order", JsVal.of_array())
+    t_ls_sync(st)
+}
+
+fn t_mk_queue() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("q", JsVal.of_array())
+    st.set_str("wakers", JsVal.of_array())
+    st.set_str("ended", JsVal.of_bool(false))
+    st.set_str("failed", JsVal.of_bool(false))
+    st.set_str("failErr", JsVal.of_undefined())
+    var iter = JsVal.of_object()
+    iter.set_str("next", t_mk_cb("q_next", st.share()))
+    iter.set_str("return", t_mk_cb("q_return", st.share()))
+    iter.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("self_iter", st.share()))
+    var obj = JsVal.of_object()
+    obj.set_str("_st", st)
+    obj.set_str("iter", iter)
+    return obj
+}
+
+fn t_q_wake(st JsVal) void {
+    var w = t_gp(st, "wakers")
+    while w.arr_len() > 0 {
+        var f = w.arr_get(0)
+        w.arr_splice_remove_one(0)
+        var _r = t_call_0(f, JsVal.of_undefined())
+    }
+}
+
+fn t_q_push(q JsVal, val JsVal) void {
+    var st = t_gp(q, "_st")
+    var step = JsVal.of_object()
+    step.set_str("done", JsVal.of_bool(false))
+    step.set_str("value", val)
+    t_gp(st.share(), "q").arr_push(step)
+    t_q_wake(st)
+}
+
+fn t_q_end(q JsVal) void {
+    var st = t_gp(q, "_st")
+    st.set_str("ended", JsVal.of_bool(true))
+    var step = JsVal.of_object()
+    step.set_str("done", JsVal.of_bool(true))
+    step.set_str("value", JsVal.of_undefined())
+    t_gp(st.share(), "q").arr_push(step)
+    t_q_wake(st)
+}
+
+fn t_q_fail(q JsVal, err JsVal) void {
+    var st = t_gp(q, "_st")
+    st.set_str("failed", JsVal.of_bool(true))
+    st.set_str("failErr", err)
+    t_q_wake(st)
+}
+
+fn t_q_bind_abort(q JsVal, sig JsVal) void {
+    if is_nullable(sig.share()) { return }
+    if t_bool(t_gp(sig.share(), "aborted")) {
+        t_q_end(q)
+        return
+    }
+    var add_fn = t_gp(sig.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var once = JsVal.of_object()
+        once.set_str("once", JsVal.of_bool(true))
+        var _a = t_call_3(add_fn, sig, JsVal.of_str("abort"), t_mk_cb("q_abort_end", q), once)
+    }
+}
+
+fn t_mk_info(id Str, title Str, cols int, rows int) JsVal {
+    var sh = JsVal.of_object()
+    sh.set_str("path", JsVal.of_str("/bin/sh"))
+    sh.set_str("name", JsVal.of_str("sh"))
+    sh.set_str("args", JsVal.of_array())
+    var o = JsVal.of_object()
+    o.set_str("id", JsVal.of_str(id))
+    o.set_str("shell", sh)
+    o.set_str("title", JsVal.of_str(title))
+    o.set_str("cwd", JsVal.of_str("/work"))
+    o.set_str("cols", JsVal.of_int(cols))
+    o.set_str("rows", JsVal.of_int(rows))
+    o.set_str("state", JsVal.of_str("running"))
+    o.set_str("exitCode", JsVal.of_null())
+    o.set_str("origin", JsVal.of_str("user"))
+    o.set_str("control", JsVal.of_str("user"))
+    return o
+}
+
+fn t_mk_env(max_in int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("maxCols", JsVal.of_int(120))
+    o.set_str("maxRows", JsVal.of_int(40))
+    o.set_str("maxInputBytes", JsVal.of_int(max_in))
+    o.set_str("maxBufferedBytes", JsVal.of_int(512))
+    return o
+}
+
+fn t_mk_shells() JsVal {
+    var arr = JsVal.of_array()
+    var s1 = JsVal.of_object()
+    s1.set_str("path", JsVal.of_str("/bin/bash"))
+    s1.set_str("name", JsVal.of_str("bash"))
+    s1.set_str("args", JsVal.of_array())
+    var s2 = JsVal.of_object()
+    s2.set_str("path", JsVal.of_str("/bin/zsh"))
+    s2.set_str("name", JsVal.of_str("zsh"))
+    s2.set_str("args", JsVal.of_array())
+    arr.arr_push(s1)
+    arr.arr_push(s2)
+    return arr
+}
+
+fn t_mk_snapshot(id Str, title Str, seq int) JsVal {
+    var scr = JsVal.of_object()
+    scr.set_str("cols", JsVal.of_int(80))
+    scr.set_str("rows", JsVal.of_int(24))
+    scr.set_str("lines", JsVal.of_array())
+    scr.set_str("cursorX", JsVal.of_int(0))
+    scr.set_str("cursorY", JsVal.of_int(0))
+    var iw = JsVal.of_object()
+    iw.set_str("maxBytes", JsVal.of_int(120))
+    iw.set_str("frameOverheadBytes", JsVal.of_int(10))
+    var f = JsVal.of_object()
+    f.set_str("type", JsVal.of_str("snapshot"))
+    f.set_str("sequence", JsVal.of_int(seq))
+    f.set_str("info", t_mk_info(id, title, 80, 24))
+    f.set_str("writable", JsVal.of_bool(true))
+    f.set_str("screen", scr)
+    f.set_str("inputWindow", iw)
+    return f
+}
+
+fn t_mk_conn() JsVal {
+    var c = JsVal.of_object()
+    c.set_str("generation", create_snapshot_store(JsVal.of_undefined(), JsVal.of_undefined()))
+    return c
+}
+
+fn t_mk_gw(conn JsVal, tracker JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("conn", conn)
+    st.set_str("tracker", tracker)
+    var gw = JsVal.of_object()
+    gw.set_str("$stream", t_mk_cb("gw_stream", st))
+    return gw
+}
+
+fn t_str_or_null(v JsVal) JsVal {
+    if v.tag() == TAG_STR { return v }
+    return JsVal.of_null()
+}
+
+fn t_ids_of(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(t_gp(arr.arr_get(i), "id"))
+        i = i + 1
+    }
+    return out
+}
+
+fn t_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "cap_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "cap_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ls_key" {
+        var idx = t_arg(args, 0).as_int()
+        var ord = t_gp(st, "order")
+        if idx >= 0 && idx < ord.arr_len() { return ord.arr_get(idx) }
+        return JsVal.of_null()
+    }
+    if op == "ls_get" {
+        if t_bool(t_gp(st.share(), "throwRead")) {
+            var _e = t_mk_err("storage read blocked")
+            throw_js_val(_e)
+        }
+        var data = t_gp(st, "data")
+        var k = t_str(t_arg(args, 0))
+        if t_has_own(data.share(), k.clone()) { return t_gp(data, k) }
+        return JsVal.of_null()
+    }
+    if op == "ls_set" {
+        if t_bool(t_gp(st.share(), "throwWrite")) {
+            var _e = t_mk_err("storage write blocked")
+            throw_js_val(_e)
+        }
+        var k = t_str(t_arg(args, 0))
+        var v = t_arg(args, 1)
+        var data = t_gp(st.share(), "data")
+        var order = t_gp(st.share(), "order")
+        if !t_has_own(data.share(), k.clone()) { order.arr_push(JsVal.of_str(k.clone())) }
+        data.set_str(k, v)
+        t_ls_sync(st)
+        return JsVal.of_undefined()
+    }
+    if op == "ls_rm" {
+        if t_bool(t_gp(st.share(), "throwWrite")) {
+            var _e = t_mk_err("storage write blocked")
+            throw_js_val(_e)
+        }
+        var k = t_str(t_arg(args, 0))
+        var data = t_gp(st.share(), "data")
+        if t_has_own(data.share(), k.clone()) {
+            var _d = data.delete_own(JsKey.str(k.clone()))
+            var order = t_gp(st.share(), "order")
+            var i = 0
+            while i < order.arr_len() {
+                if t_str(order.arr_get(i)) == k {
+                    order.arr_splice_remove_one(i)
+                    i = order.arr_len()
+                } else { i = i + 1 }
+            }
+            t_ls_sync(st)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "log_err" {
+        st.arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "q_next" {
+        var q = t_gp(st.share(), "q")
+        if q.arr_len() > 0 {
+            var item = q.arr_get(0)
+            q.arr_splice_remove_one(0)
+            return promise_resolve(item)
+        }
+        if t_bool(t_gp(st.share(), "failed")) {
+            return promise_then(promise_resolve(JsVal.of_undefined()), t_mk_cb("q_throw", st), JsVal.of_undefined())
+        }
+        if t_bool(t_gp(st.share(), "ended")) {
+            var d = JsVal.of_object()
+            d.set_str("done", JsVal.of_bool(true))
+            d.set_str("value", JsVal.of_undefined())
+            return promise_resolve(d)
+        }
+        var wr = promise_with_resolvers()
+        t_gp(st.share(), "wakers").arr_push(t_gp(wr.share(), "resolve"))
+        return promise_then(t_gp(wr, "promise"), t_mk_cb("q_next_retry", st), JsVal.of_undefined())
+    }
+    if op == "q_next_retry" {
+        return t_dispatch("q_next", st, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "q_throw" {
+        throw_js_val(t_gp(st, "failErr"))
+    }
+    if op == "q_return" {
+        st.set_str("ended", JsVal.of_bool(true))
+        var d = JsVal.of_object()
+        d.set_str("done", JsVal.of_bool(true))
+        d.set_str("value", JsVal.of_undefined())
+        t_q_wake(st)
+        return promise_resolve(d)
+    }
+    if op == "gw_stream" {
+        var tracker = t_gp(st.share(), "tracker")
+        if tracker.tag() != TAG_UNDEF {
+            tracker.set_str("openCount", JsVal.of_int(t_gp(tracker.share(), "openCount").as_int() + 1))
+        }
+        var s = create_remote_stream(t_gp(st, "conn"), t_arg(args, 0))
+        if tracker.tag() != TAG_UNDEF {
+            var orig = t_gp(s.share(), "dispose")
+            var dst = JsVal.of_object()
+            dst.set_str("orig", orig)
+            dst.set_str("tracker", tracker)
+            s.set_str("dispose", t_mk_cb("gw_disp", dst))
+        }
+        return s
+    }
+    if op == "gw_disp" {
+        var tracker = t_gp(st.share(), "tracker")
+        tracker.set_str("disposedCount", JsVal.of_int(t_gp(tracker.share(), "disposedCount").as_int() + 1))
+        return t_call_0(t_gp(st, "orig"), JsVal.of_undefined())
+    }
+    if op == "inv_load" {
+        st.set_str("calls", JsVal.of_int(t_gp(st.share(), "calls").as_int() + 1))
+        return t_gp(t_gp(st, "deferred"), "promise")
+    }
+    if op == "q_abort_end" {
+        t_q_end(st)
+        return JsVal.of_undefined()
+    }
+    if op == "hold_retain" {
+        var hq = t_gp(st, "q")
+        t_q_bind_abort(hq.share(), t_arg(args, 2))
+        return t_gp(hq, "iter")
+    }
+    if op == "r_watch" {
+        var cur = t_gp(st, "cur")
+        t_q_bind_abort(cur.share(), t_arg(args, 1))
+        return t_gp(cur, "iter")
+    }
+    if op == "r_recv" {
+        t_gp(st, "received").arr_push(t_ids_of(t_arg(args, 1)))
+        return JsVal.of_undefined()
+    }
+    if op == "r_fail" {
+        t_gp(st, "errors").arr_push(t_gp(t_arg(args, 0), "message"))
+        return JsVal.of_undefined()
+    }
+    if op == "r_l1" {
+        throw_js_val(t_mk_err("listener boom"))
+    }
+    if op == "r_l2" {
+        t_gp(st, "l2").arr_push(t_ids_of(t_arg(args, 0)))
+        return JsVal.of_undefined()
+    }
+    if op == "r_l3" {
+        t_gp(st, "l3").arr_push(t_ids_of(t_arg(args, 0)))
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "res_ok" {
+        return JsVal.of_str("ok")
+    }
+    if op == "res_name" {
+        return t_gp(t_arg(args, 0), "name")
+    }
+    if op == "v_env" {
+        return promise_resolve(t_ok_res(t_mk_env(t_gp(st, "maxIn").as_int())))
+    }
+    if op == "v_shells" {
+        return promise_resolve(t_ok_res(t_mk_shells()))
+    }
+    if op == "v_create" {
+        var req = t_arg(args, 1)
+        t_gp(st, "createReqs").arr_push(req.share())
+        var id = t_str(t_gp(req.share(), "id"))
+        return promise_resolve(t_ok_res(t_mk_info(id, "zsh", t_gp(req.share(), "cols").as_int(), t_gp(req, "rows").as_int())))
+    }
+    if op == "v_attach" {
+        var h = JsVal.of_object()
+        var hst = JsVal.of_object()
+        hst.set_str("sent", t_gp(st.share(), "sent"))
+        h.set_str("send", t_mk_cb("v_send", hst))
+        var q = t_gp(st, "q")
+        t_q_bind_abort(q.share(), t_arg(args, 2))
+        var qit = t_gp(q, "iter")
+        h.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("iter_from_obj", qit))
+        return h
+    }
+    if op == "iter_from_obj" {
+        var fn_v = proxy_get(st.share(), JsKey.sym(sym_async_iterator()), st.share())
+        return t_call_0(fn_v, st)
+    }
+    if op == "v_send" {
+        t_gp(st, "sent").arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "v_rename" {
+        t_gp(st, "renameReqs").arr_push(t_arg(args, 2))
+        return promise_resolve(t_ok_res(JsVal.of_undefined()))
+    }
+    if op == "v_close" {
+        t_gp(st, "closedIds").arr_push(t_arg(args, 1))
+        return promise_resolve(t_ok_res(JsVal.of_undefined()))
+    }
+    if op == "v_list_empty" {
+        return promise_resolve(t_ok_res(JsVal.of_array()))
+    }
+    if op == "c4_list" {
+        st.set_str("listCalls", JsVal.of_int(t_gp(st.share(), "listCalls").as_int() + 1))
+        var arr = JsVal.of_array()
+        arr.arr_push(t_mk_info("term-a", "A", 80, 24))
+        arr.arr_push(t_mk_info("term-b", "B", 80, 24))
+        return promise_resolve(t_ok_res(arr))
+    }
+    if op == "c4_retain" {
+        st.set_str("retainCalls", JsVal.of_int(t_gp(st, "retainCalls").as_int() + 1))
+        var q = t_mk_queue()
+        t_q_bind_abort(q.share(), t_arg(args, 2))
+        var f = JsVal.of_object()
+        f.set_str("type", JsVal.of_str("retained"))
+        t_q_push(q.share(), f)
+        return t_gp(q, "iter")
+    }
+    if op == "c4_attach" {
+        var h = JsVal.of_object()
+        h.set_str("send", t_mk_cb("noop", JsVal.of_undefined()))
+        var q = t_mk_queue()
+        t_q_bind_abort(q.share(), t_arg(args, 2))
+        h.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("iter_from_obj", t_gp(q, "iter")))
+        return h
+    }
+    if op == "c4_watch" {
+        var q = t_mk_queue()
+        t_q_bind_abort(q.share(), t_arg(args, 1))
+        return t_gp(q, "iter")
+    }
+    if op == "c4_close" {
+        st.set_str("closeCalls", JsVal.of_int(t_gp(st.share(), "closeCalls").as_int() + 1))
+        var cq = t_gp(st, "closeQ")
+        if cq.arr_len() > 0 {
+            var item = cq.arr_get(0)
+            cq.arr_splice_remove_one(0)
+            return promise_resolve(item)
+        }
+        return promise_resolve(t_ok_res(JsVal.of_undefined()))
+    }
+    if op == "ctx_get" {
+        return t_gp(st, t_str(t_arg(args, 0)))
+    }
+    if op == "ctx_on" {
+        var ev = t_str(t_arg(args, 0))
+        var cb = t_arg(args, 1)
+        if !t_has_own(st.share(), ev.clone()) { st.set_str(ev.clone(), JsVal.of_array()) }
+        t_gp(st, ev).arr_push(cb)
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_effect" {
+        var setup = t_arg(args, 0)
+        var d = t_call_0(setup, JsVal.of_undefined())
+        st.arr_push(d)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_storage_bindings_and_close_requests"
+    var ls = t_mk_storage()
+    var errs = JsVal.of_array()
+    set_tc_client_local_storage(ls.share())
+    set_tc_client_console_error(t_mk_cb("log_err", errs.share()))
+
+    var pref0 = preferred_shell()
+    remember_shell("/bin/zsh")
+    var pref1 = preferred_shell()
+
+    var a = TerminalBindings.create()
+    var b = TerminalBindings.create()
+    a.set("s1", "c1", "t1")
+    b.set("s1", "c2", "t2")
+    a.delete("s1", "c1")
+    var reloaded = TerminalBindings.create()
+    t_ls_raw_set(ls.share(), "dsh.terminal.binding.v1.[\"s1\",\"bad\"]", "\"bad/id\"")
+    t_ls_raw_set(ls.share(), "dsh.terminal.binding.v1.[\"s1\",\"broken\"]", "{broken")
+    var ls_st = t_gp(ls.share(), "_st")
+    ls_st.set_str("throwRead", JsVal.of_bool(true))
+    var cached_while_blocked = b.get("s1", "c2")
+    var miss_while_blocked = reloaded.get("s1", "missing")
+    ls_st.set_str("throwRead", JsVal.of_bool(false))
+    ls_st.set_str("throwWrite", JsVal.of_bool(true))
+    b.set("s1", "c3", "t3")
+    var write_err_count = errs.arr_len()
+    ls_st.set_str("throwWrite", JsVal.of_bool(false))
+
+    var d1 = JsVal.of_object()
+    d1.set_str("pref0", pref0)
+    d1.set_str("pref1", pref1)
+    d1.set_str("reloadedC1", t_str_or_null(reloaded.get("s1", "c1")))
+    d1.set_str("reloadedC2", t_str_or_null(reloaded.get("s1", "c2")))
+    d1.set_str("badId", t_str_or_null(reloaded.get("s1", "bad")))
+    d1.set_str("badJson", t_str_or_null(reloaded.get("s1", "broken")))
+    d1.set_str("cachedWhileBlocked", t_str_or_null(cached_while_blocked))
+    d1.set_str("missWhileBlocked", t_str_or_null(miss_while_blocked))
+    d1.set_str("writeErrCount", JsVal.of_int(write_err_count))
+    t_emit(cid, 1, "shell_pref_and_bindings", d1)
+
+    while errs.arr_len() > 0 { errs.arr_splice_remove_one(0) }
+    t_ls_raw_clear(ls.share())
+    var r_ok = JsVal.of_object()
+    r_ok.set_str("sessionId", JsVal.of_str("s1"))
+    r_ok.set_str("id", JsVal.of_str("t-ok"))
+    r_ok.set_str("title", JsVal.of_str("ok"))
+    t_ls_raw_set(ls.share(), "dsh.terminal.close.v1.t-ok", js_json_stringify(r_ok))
+    var r_bad = JsVal.of_object()
+    r_bad.set_str("sessionId", JsVal.of_str("s1"))
+    r_bad.set_str("id", JsVal.of_str("t-other"))
+    r_bad.set_str("title", JsVal.of_str("bad"))
+    t_ls_raw_set(ls.share(), "dsh.terminal.close.v1.wrong", js_json_stringify(r_bad))
+    t_ls_raw_set(ls, "other.key", "ignored")
+    var cr = TerminalCloseRequests.create()
+    var initial_ids = t_ids_of(cr.pending())
+    var rec_err_count = errs.arr_len()
+    var r2 = JsVal.of_object()
+    r2.set_str("sessionId", JsVal.of_str("s1"))
+    r2.set_str("id", JsVal.of_str("t-2"))
+    r2.set_str("title", JsVal.of_str("two"))
+    cr.save(r2)
+    cr.remove("t-ok")
+    var after_ids = t_ids_of(cr.pending())
+    var persisted = t_ids_of(TerminalCloseRequests.create().pending())
+
+    var d2 = JsVal.of_object()
+    d2.set_str("initialIds", initial_ids)
+    d2.set_str("recoveryErrCount", JsVal.of_int(rec_err_count))
+    d2.set_str("afterIds", after_ids)
+    d2.set_str("persisted", persisted)
+    t_emit(cid, 2, "close_requests_recovery", d2)
+    reset_tc_client_hooks()
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_inventory_and_window_hold"
+    var def = promise_with_resolvers()
+    var lst = JsVal.of_object()
+    lst.set_str("calls", JsVal.of_int(0))
+    lst.set_str("deferred", def.share())
+    var inv = TerminalInventory.create(t_mk_cb("inv_load", lst.share()))
+    var p1 = inv.read(false)
+    var p2 = inv.read(false)
+    var same_p = p1.same_ref(p2)
+    inv.update(t_mk_info("t2", "two", 80, 24))
+    inv.remove("t1")
+    var rlist = JsVal.of_array()
+    rlist.arr_push(t_mk_info("t2", "two-v2", 80, 24))
+    rlist.arr_push(t_mk_info("t3", "three", 80, 24))
+    inv.reconcile(rlist)
+    var v1 = JsVal.of_array()
+    v1.arr_push(t_mk_info("t1", "one", 80, 24))
+    v1.arr_push(t_mk_info("t4", "four", 80, 24))
+    var _r1 = t_call_1(t_gp(def, "resolve"), JsVal.of_undefined(), t_ok_res(v1))
+    var c1 = t_cap(p1)
+    var m1 = t_gp(c1, "val")
+    var keys1 = t_call_0(t_gp(m1.share(), "keys"), m1.share())
+    var t2_title = t_gp(t_call_1(t_gp(m1.share(), "get"), m1, JsVal.of_str("t2")), "title")
+    var _cc = t_cap(inv.read(false))
+    var calls_after_cached = t_gp(lst.share(), "calls").as_int()
+
+    def = promise_with_resolvers()
+    lst.set_str("deferred", def.share())
+    var pr = inv.reset()
+    var _rj = t_call_1(t_gp(def, "reject"), JsVal.of_undefined(), t_mk_err("net down"))
+    var reset_err = t_gp(t_gp(t_cap(pr), "err"), "message")
+    var cached_fail_err = t_gp(t_gp(t_cap(inv.read(false)), "err"), "message")
+    var calls_after_fail = t_gp(lst.share(), "calls").as_int()
+
+    def = promise_with_resolvers()
+    lst.set_str("deferred", def.share())
+    var p3 = inv.read(true)
+    var v3 = JsVal.of_array()
+    v3.arr_push(t_mk_info("t5", "five", 80, 24))
+    var _r3 = t_call_1(t_gp(def, "resolve"), JsVal.of_undefined(), t_ok_res(v3))
+    var m3 = t_gp(t_cap(p3), "val")
+    var keys3 = t_call_0(t_gp(m3.share(), "keys"), m3)
+    var _dp = t_cap(inv.dispose())
+    var disposed_err = t_gp(t_gp(t_cap(inv.read(false)), "err"), "message")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("samePromise", JsVal.of_bool(same_p))
+    d1.set_str("keys1", keys1)
+    d1.set_str("t2Title", t2_title)
+    d1.set_str("callsAfterCached", JsVal.of_int(calls_after_cached))
+    d1.set_str("resetErr", reset_err)
+    d1.set_str("cachedFailErr", cached_fail_err)
+    d1.set_str("callsAfterFailCache", JsVal.of_int(calls_after_fail))
+    d1.set_str("keys3", keys3)
+    d1.set_str("disposedErr", disposed_err)
+    t_emit(cid, 1, "inventory_coalesce_and_overlay", d1)
+
+    var hold_q = t_mk_queue()
+    var gw = t_mk_gw(t_mk_conn(), JsVal.of_undefined())
+    var hrem = JsVal.of_object()
+    var hst = JsVal.of_object()
+    hst.set_str("q", hold_q.share())
+    hrem.set_str("retain", t_mk_cb("hold_retain", hst))
+    var whold = TerminalWindowHold.create(gw, hrem, JsVal.of_str("s1"), JsVal.of_str("t1"))
+    var ac1 = create_abort_controller()
+    var w1 = promise_then(whold.ready(t_gp(ac1.share(), "signal")), t_mk_cb("res_ok", JsVal.of_undefined()), t_mk_cb("res_name", JsVal.of_undefined()))
+    var _a1 = t_call_0(t_gp(ac1.share(), "abort"), ac1)
+    var c1_res = t_gp(t_cap(w1), "val")
+    var ac2 = create_abort_controller()
+    var w2 = promise_then(whold.ready(t_gp(ac2, "signal")), t_mk_cb("res_ok", JsVal.of_undefined()), t_mk_cb("res_name", JsVal.of_undefined()))
+    var rf = JsVal.of_object()
+    rf.set_str("type", JsVal.of_str("retained"))
+    t_q_push(hold_q.share(), rf)
+    var c2_res = t_gp(t_cap(w2), "val")
+    t_q_end(hold_q)
+    t_flush()
+    var failed_after_end = whold.failed()
+    var end_err = t_gp(t_cap(whold.ready(t_gp(create_abort_controller(), "signal"))), "err")
+    var end_code = t_gp(remote_error_of(end_err), "code")
+    var _hd = t_cap(whold.dispose())
+
+    var d2 = JsVal.of_object()
+    d2.set_str("c1Res", c1_res)
+    d2.set_str("c2Res", c2_res)
+    d2.set_str("failedAfterEnd", JsVal.of_bool(failed_after_end))
+    d2.set_str("endCode", end_code)
+    t_emit(cid, 2, "window_hold_ack_cancel_and_end", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_rosters_and_terminal_view"
+    var tracker = JsVal.of_object()
+    tracker.set_str("openCount", JsVal.of_int(0))
+    tracker.set_str("disposedCount", JsVal.of_int(0))
+    var gw = t_mk_gw(t_mk_conn(), tracker.share())
+    var qbox = JsVal.of_object()
+    var aq = t_mk_queue()
+    qbox.set_str("cur", aq.share())
+    var rrem = JsVal.of_object()
+    rrem.set_str("watch", t_mk_cb("r_watch", qbox.share()))
+    var received = JsVal.of_array()
+    var errors = JsVal.of_array()
+    var recv_st = JsVal.of_object()
+    recv_st.set_str("received", received.share())
+    var err_st = JsVal.of_object()
+    err_st.set_str("errors", errors.share())
+    var rosters = TerminalRosters.create(gw, rrem, t_mk_cb("r_recv", recv_st), t_mk_cb("r_fail", err_st))
+    var l2 = JsVal.of_array()
+    var l3 = JsVal.of_array()
+    var l2_st = JsVal.of_object()
+    l2_st.set_str("l2", l2.share())
+    var l3_st = JsVal.of_object()
+    l3_st.set_str("l3", l3.share())
+    var r1 = rosters.watch("s1", t_mk_cb("r_l1", JsVal.of_undefined()))
+    var r2 = rosters.watch("s1", t_mk_cb("r_l2", l2_st))
+    var list1 = JsVal.of_array()
+    list1.arr_push(t_mk_info("t1", "one", 80, 24))
+    t_q_push(aq, list1)
+    t_flush()
+    var r3 = rosters.watch("s1", t_mk_cb("r_l3", l3_st))
+    var _u1 = t_call_0(r1, JsVal.of_undefined())
+    var _u2 = t_call_0(r2, JsVal.of_undefined())
+    var disp_while_l3 = t_gp(tracker.share(), "disposedCount").as_int()
+    var _u3 = t_call_0(r3, JsVal.of_undefined())
+    t_flush()
+    var disp_after_last = t_gp(tracker.share(), "disposedCount").as_int()
+    aq = t_mk_queue()
+    qbox.set_str("cur", aq.share())
+    var r4 = rosters.watch("s1", t_mk_cb("noop", JsVal.of_undefined()))
+    t_q_fail(aq, t_mk_err("roster broke"))
+    t_flush()
+    aq = t_mk_queue()
+    qbox.set_str("cur", aq)
+    rosters.resume()
+    t_flush()
+    var _u4 = t_call_0(r4, JsVal.of_undefined())
+    var _rd = t_cap(rosters.dispose())
+
+    var has_break = false
+    var i = 0
+    while i < errors.arr_len() {
+        if t_str(errors.arr_get(i)) == "roster broke" { has_break = true }
+        i = i + 1
+    }
+    var d1 = JsVal.of_object()
+    d1.set_str("received", received)
+    d1.set_str("l2Seen", l2)
+    d1.set_str("l3Seen", l3)
+    d1.set_str("listenerErr", errors.arr_get(0))
+    d1.set_str("disposedWhileL3", JsVal.of_int(disp_while_l3))
+    d1.set_str("disposedAfterLast", JsVal.of_int(disp_after_last))
+    d1.set_str("openCount", t_gp(tracker, "openCount"))
+    d1.set_str("hasBreakErr", JsVal.of_bool(has_break))
+    t_emit(cid, 1, "rosters_share_replay_and_resume", d1)
+
+    var ls = t_mk_storage()
+    set_tc_client_local_storage(ls)
+    remember_shell("/bin/zsh")
+    var sent = JsVal.of_array()
+    var create_reqs = JsVal.of_array()
+    var rename_reqs = JsVal.of_array()
+    var closed_ids = JsVal.of_array()
+    var vq = t_mk_queue()
+    var vst = JsVal.of_object()
+    vst.set_str("maxIn", JsVal.of_int(100))
+    vst.set_str("sent", sent.share())
+    vst.set_str("createReqs", create_reqs.share())
+    vst.set_str("renameReqs", rename_reqs.share())
+    vst.set_str("closedIds", closed_ids.share())
+    vst.set_str("q", vq.share())
+    var vrem = JsVal.of_object()
+    vrem.set_str("environment", t_mk_cb("v_env", vst.share()))
+    vrem.set_str("shells", t_mk_cb("v_shells", vst.share()))
+    vrem.set_str("create", t_mk_cb("v_create", vst.share()))
+    vrem.set_str("attach", t_mk_cb("v_attach", vst.share()))
+    vrem.set_str("rename", t_mk_cb("v_rename", vst.share()))
+    vrem.set_str("close", t_mk_cb("v_close", vst.share()))
+    var vinv = TerminalInventory.create(t_mk_cb("v_list_empty", JsVal.of_undefined()))
+    var vgw = t_mk_gw(t_mk_conn(), JsVal.of_undefined())
+    var tv = TerminalView.create(JsVal.of_str("s1"), vrem.share(), vgw.share(), vinv.raw.share(), JsVal.of_str("tv1"), JsVal.of_bool(true), JsVal.of_undefined(), JsVal.of_undefined())
+    var unmount = tv.mount()
+    t_flush()
+    t_q_push(vq.share(), t_mk_snapshot("tv1", "zsh", 1))
+    t_flush()
+    var snap1 = t_call_0(t_gp(t_gp(tv.raw.share(), "state"), "getSnapshot"), t_gp(tv.raw.share(), "state"))
+    var rev1 = t_gp(t_gp(snap1, "render"), "revision").as_int()
+    tv.acknowledge(rev1)
+    t_flush()
+    tv.write("hi", true)
+    tv.resize(200, 100)
+    var ack1 = JsVal.of_object()
+    ack1.set_str("type", JsVal.of_str("ack"))
+    ack1.set_str("sequence", JsVal.of_int(1))
+    t_q_push(vq.share(), ack1)
+    var ack2 = JsVal.of_object()
+    ack2.set_str("type", JsVal.of_str("ack"))
+    ack2.set_str("sequence", JsVal.of_int(2))
+    ack2.set_str("refusal", JsVal.of_str("read-only"))
+    t_q_push(vq, ack2)
+    t_flush()
+    var snap2 = t_call_0(t_gp(t_gp(tv.raw.share(), "state"), "getSnapshot"), t_gp(tv.raw.share(), "state"))
+    var writable_after_ref = t_bool(t_gp(snap2, "writable"))
+    var _rn = t_cap(tv.rename("  Renamed  "))
+    var snap3 = t_call_0(t_gp(t_gp(tv.raw.share(), "state"), "getSnapshot"), t_gp(tv.raw.share(), "state"))
+    var renamed_title = t_str(t_gp(snap3, "title"))
+    var _cl = t_cap(tv.close())
+    var snap4 = t_call_0(t_gp(t_gp(tv.raw.share(), "state"), "getSnapshot"), t_gp(tv.raw.share(), "state"))
+    var closed_phase = t_str(t_gp(snap4, "phase"))
+    var _um = t_call_0(unmount, JsVal.of_undefined())
+    var _td = t_cap(tv.dispose())
+
+    var q2 = t_mk_queue()
+    var vst2 = JsVal.of_object()
+    vst2.set_str("maxIn", JsVal.of_int(10))
+    vst2.set_str("sent", JsVal.of_array())
+    vst2.set_str("createReqs", JsVal.of_array())
+    vst2.set_str("renameReqs", JsVal.of_array())
+    vst2.set_str("closedIds", JsVal.of_array())
+    vst2.set_str("q", q2.share())
+    var vrem2 = JsVal.of_object()
+    vrem2.set_str("environment", t_mk_cb("v_env", vst2.share()))
+    vrem2.set_str("shells", t_mk_cb("v_shells", vst2.share()))
+    vrem2.set_str("create", t_mk_cb("v_create", vst2.share()))
+    vrem2.set_str("attach", t_mk_cb("v_attach", vst2))
+    var tv2 = TerminalView.create(JsVal.of_str("s1"), vrem2, vgw, vinv.raw, JsVal.of_str("tv2"), JsVal.of_bool(true), JsVal.of_undefined(), JsVal.of_undefined())
+    var _um2 = tv2.mount()
+    t_flush()
+    t_q_push(q2, t_mk_snapshot("tv2", "zsh", 1))
+    t_flush()
+    tv2.write("中中中中", false)
+    var snap_o = t_call_0(t_gp(t_gp(tv2.raw.share(), "state"), "getSnapshot"), t_gp(tv2.raw.share(), "state"))
+    var over_issue = t_str(t_gp(snap_o, "issue"))
+    var _td2 = t_cap(tv2.dispose())
+
+    var sent_types = JsVal.of_array()
+    var j = 0
+    while j < sent.arr_len() {
+        sent_types.arr_push(t_gp(sent.arr_get(j), "type"))
+        j = j + 1
+    }
+    var d2 = JsVal.of_object()
+    d2.set_str("chosenShell", t_gp(create_reqs.arr_get(0), "shellPath"))
+    d2.set_str("sentTypes", sent_types)
+    d2.set_str("sentTyped", JsVal.of_bool(t_bool(t_gp(sent.arr_get(0), "typed"))))
+    d2.set_str("resizedCols", t_gp(sent.arr_get(1), "cols"))
+    d2.set_str("resizedRows", t_gp(sent.arr_get(1), "rows"))
+    d2.set_str("writableAfterRefusal", JsVal.of_bool(writable_after_ref))
+    d2.set_str("renamedTitle", JsVal.of_str(renamed_title))
+    d2.set_str("closedPhase", JsVal.of_str(closed_phase))
+    d2.set_str("closedIds", closed_ids)
+    d2.set_str("overIssue", JsVal.of_str(over_issue))
+    t_emit(cid, 2, "terminal_view_flow_and_limits", d2)
+    reset_tc_client_hooks()
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_client_terminals_lifecycle"
+    var ls = t_mk_storage()
+    set_tc_client_local_storage(ls)
+
+    var st = JsVal.of_object()
+    st.set_str("listCalls", JsVal.of_int(0))
+    st.set_str("retainCalls", JsVal.of_int(0))
+    st.set_str("closeCalls", JsVal.of_int(0))
+    var cq = JsVal.of_array()
+    cq.arr_push(t_err_res(t_mk_err("busy")))
+    cq.arr_push(t_ok_res(JsVal.of_undefined()))
+    cq.arr_push(t_err_res(remote_error_create("session/not-found", "gone", JsVal.of_object(), JsVal.of_undefined())))
+    st.set_str("closeQ", cq)
+    st.set_str("maxIn", JsVal.of_int(100))
+    st.set_str("createReqs", JsVal.of_array())
+    st.set_str("sent", JsVal.of_array())
+
+    var rem = JsVal.of_object()
+    rem.set_str("list", t_mk_cb("c4_list", st.share()))
+    rem.set_str("shells", t_mk_cb("v_shells", st.share()))
+    rem.set_str("environment", t_mk_cb("v_env", st.share()))
+    rem.set_str("create", t_mk_cb("v_create", st.share()))
+    rem.set_str("retain", t_mk_cb("c4_retain", st.share()))
+    rem.set_str("attach", t_mk_cb("c4_attach", st.share()))
+    rem.set_str("watch", t_mk_cb("c4_watch", st.share()))
+    rem.set_str("rename", t_mk_cb("v_rename", st.share()))
+    rem.set_str("close", t_mk_cb("c4_close", st.share()))
+
+    var conn = t_mk_conn()
+    var gw = t_mk_gw(conn.share(), JsVal.of_undefined())
+    gw.set_str("terminal", rem)
+    var ctx = Context.new()
+    var _p1 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("connection"), conn)
+    var _p2 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("remote"), gw)
+    apply(ctx.clone())
+    var svc = t_gp(ctx.js_val, "webTerminals")
+    var _ss = t_call_1(t_gp(svc.share(), "selectShell"), svc.share(), JsVal.of_str("/bin/zsh"))
+    var menu = t_gp(t_cap(t_call_2(t_gp(svc.share(), "launchShells"), svc.share(), JsVal.of_str("s1"), t_gp(create_abort_controller(), "signal"))), "val")
+    var _bd = t_call_3(t_gp(svc.share(), "bind"), svc.share(), JsVal.of_str("s1"), JsVal.of_str("c-a"), JsVal.of_str("term-a"))
+    var bound_a = t_call_2(t_gp(svc.share(), "boundTerminal"), svc.share(), JsVal.of_str("s1"), JsVal.of_str("c-a"))
+    var rep_a = t_bool(t_call_2(t_gp(svc.share(), "isRepresented"), svc.share(), JsVal.of_str("s1"), JsVal.of_str("term-a")))
+    var tabs = JsVal.of_array()
+    var tab = JsVal.of_object()
+    tab.set_str("sessionId", JsVal.of_str("s1"))
+    tab.set_str("tabId", JsVal.of_str("tab-a"))
+    tab.set_str("contentId", JsVal.of_str("c-a"))
+    tabs.arr_push(tab)
+    var _rt = t_call_1(t_gp(svc.share(), "retainTabs"), svc.share(), tabs)
+    t_flush()
+    var vargs = List<JsVal>.new()
+    vargs.push(JsVal.of_str("s1"))
+    vargs.push(JsVal.of_str("tab-a"))
+    vargs.push(JsVal.of_str("c-a"))
+    vargs.push(JsVal.of_str("term-a"))
+    var _vw = proxy_apply(t_gp(svc.share(), "view"), svc.share(), vargs)
+    t_flush()
+    var recovered = t_ids_of(t_gp(t_cap(t_call_2(t_gp(svc.share(), "recover"), svc.share(), JsVal.of_str("s1"), JsVal.of_bool(false))), "val"))
+
+    var d1 = JsVal.of_object()
+    d1.set_str("selectedShell", t_gp(menu, "selectedShell"))
+    d1.set_str("boundA", bound_a)
+    d1.set_str("repA", JsVal.of_bool(rep_a))
+    d1.set_str("retainCalls", t_gp(st.share(), "retainCalls"))
+    d1.set_str("recovered", recovered)
+    t_emit(cid, 1, "service_shells_views_and_holds", d1)
+
+    var _cl1 = t_call_3(t_gp(svc.share(), "close"), svc.share(), JsVal.of_str("s1"), JsVal.of_str("tab-a"), JsVal.of_str("c-a"))
+    t_flush()
+    var cf_store = t_gp(svc.share(), "closeFailures")
+    var fail1 = t_call_0(t_gp(cf_store.share(), "getSnapshot"), cf_store.share()).arr_len()
+    var _rc1 = t_call_1(t_gp(svc.share(), "retryClose"), svc.share(), JsVal.of_str("term-a"))
+    t_flush()
+    var fail2 = t_call_0(t_gp(cf_store.share(), "getSnapshot"), cf_store.share()).arr_len()
+    var cl2a = List<JsVal>.new()
+    cl2a.push(JsVal.of_str("s1"))
+    cl2a.push(JsVal.of_str("tab-b"))
+    cl2a.push(JsVal.of_str("c-b"))
+    cl2a.push(JsVal.of_str("term-b"))
+    var _cl2 = proxy_apply(t_gp(svc.share(), "close"), svc, cl2a)
+    t_flush()
+    var fail3 = t_call_0(t_gp(cf_store.share(), "getSnapshot"), cf_store).arr_len()
+
+    var list_before = t_gp(st.share(), "listCalls").as_int()
+    var _e1 = t_call_1(t_gp(ctx.js_val.share(), "emit"), ctx.js_val.share(), JsVal.of_str("connection/reset"))
+    t_flush()
+    var list_after1 = t_gp(st.share(), "listCalls").as_int()
+    var _e2 = t_call_1(t_gp(ctx.js_val.share(), "emit"), ctx.js_val.share(), JsVal.of_str("connection/reset"))
+    t_flush()
+    var list_after2 = t_gp(st.share(), "listCalls").as_int()
+    var fib = t_gp(ctx.js_val, "fiber")
+    var _ed = t_cap(t_call_0(t_gp(fib.share(), "dispose"), fib))
+
+    var d2 = JsVal.of_object()
+    d2.set_str("failCount1", JsVal.of_int(fail1))
+    d2.set_str("failCount2", JsVal.of_int(fail2))
+    d2.set_str("failCount3", JsVal.of_int(fail3))
+    d2.set_str("closeCalls", t_gp(st, "closeCalls"))
+    d2.set_str("listBeforeReset", JsVal.of_int(list_before))
+    d2.set_str("listAfterFirstReset", JsVal.of_int(list_after1))
+    d2.set_str("listAfterSecondReset", JsVal.of_int(list_after2))
+    t_emit(cid, 2, "close_failures_reset_and_dispose", d2)
+    reset_tc_client_hooks()
+    print("CASE_PASS|" + cid)
+}
+
+fn main() void {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}
