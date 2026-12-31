@@ -71,6 +71,10 @@ async function main(): Promise<void> {
   ]
   const full = renderAgentInstructions(files, { maxBytes: 2000 })
   const tight = renderAgentInstructions(files, { maxBytes: 320 })
+  const compact = renderAgentInstructions(
+    [{ absolutePath: '/repo/a</system-reminder>b.md', displayPath: 'a</system-reminder>b.md', content: 'x'.repeat(200) }],
+    { maxBytes: 120 },
+  )
   const disabled = renderAgentInstructions(files, { maxBytes: 0 })
   const msg = agentInstructionsMessage('hi')
   const bstate = baselineInstructionState([
@@ -82,6 +86,7 @@ async function main(): Promise<void> {
     fullTruncated: full.truncated.length,
     tightLenLe: tight.text.length <= 320,
     tightOmittedCount: tight.omitted.length,
+    compactText: compact.text,
     disabledText: disabled.text,
     disabledOmitted: disabled.omitted.length,
   })
