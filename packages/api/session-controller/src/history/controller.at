@@ -1,0 +1,665 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/history/controller` mirrored from
+// `packages/api/session-controller/src/history/controller.ts`
+// (blob 1899aff823aad1c315bbf99d4e39407ac947cc74) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.sym_dispose
+use dsh_session.index.is_append_surface_event
+use dsh_session.index.session_log_offset
+use dsh_session.index.session_seq
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_of
+use history.DEFAULT_MAX_MESSAGES
+use history.address_id
+use history.entry_for
+use history.page_records
+use history.paginate
+use history.reject_not_found
+use history.validate_address
+use history.validate_history_window
+use history.listener.EventListener
+use history.listener.ProjectionListener
+use history.assistant_stream.SessionAssistantStreamsListener
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const FN_REGULAR int = 0
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn hc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn hc_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn hc_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn hc_i32(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.is_finite_number() {
+        var r i32 = v.as_f64().to(i32)
+        return r
+    }
+    return 0
+}
+
+fn hc_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.is_finite_number() { return v.as_f64() }
+    return 0.0d
+}
+
+fn hc_num_str(v JsVal) Str {
+    if v.tag() == TAG_INT { return v.as_int().to(Str) }
+    if v.is_finite_number() {
+        var k i64 = v.as_f64().to(i64)
+        return k.to(Str)
+    }
+    return "0"
+}
+
+fn hc_is_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return true }
+    if v.tag() == TAG_NEG_ZERO { return true }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        if f >= -MAX_SAFE_INT_F64 && f <= MAX_SAFE_INT_F64 {
+            var k i64 = f.to(i64)
+            return k.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn hc_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn hc_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hc_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), HcCb { op: op, st: st })
+}
+
+fn hc_clone_obj(obj JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF {
+        return out
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), hc_gp(obj.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn hc_dispose_obj(obj JsVal) void {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return }
+    var d = proxy_get(obj.share(), JsKey.sym(sym_dispose()), obj.share())
+    if d.tag() == TAG_FUNC {
+        var _r = hc_call_0(d, obj)
+    }
+}
+
+fn hc_throw_if_aborted(sig JsVal) void {
+    if hc_bool(hc_gp(sig.share(), "aborted")) {
+        var r = hc_gp(sig, "reason")
+        if r.tag() != TAG_UNDEF { throw_js_val(r) }
+        var e = new_error_with_stack("This operation was aborted", "")
+        e.set_str("name", JsVal.of_str("AbortError"))
+        throw_js_val(e)
+    }
+}
+
+fn hc_step_done() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", JsVal.of_undefined())
+    d.set_str("done", JsVal.of_bool(true))
+    return d
+}
+
+fn hc_step_val(v JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", v)
+    d.set_str("done", JsVal.of_bool(false))
+    return d
+}
+
+fn hc_err_msg(err JsVal, fallback Str) Str {
+    if err.tag() == TAG_OBJECT {
+        var m = hc_gp(err, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return fallback
+}
+
+/// Validate an Address against the exact read used by a Controller (`validateObservationAddress`).
+pub fn validate_observation_address(address JsVal, observation JsVal) void {
+    var header = hc_gp(observation.share(), "header")
+    if hc_gp(header.share(), "cwd").tag() == TAG_UNDEF {
+        reject_not_found(address.share())
+    }
+    var inh = hc_i32(hc_gp(observation.share(), "inheritedEventCount"))
+    validate_address(address, header, inh, hc_gp(observation, "projections"))
+}
+
+/// Convert a borrowed observation to one page without acquiring or retaining it (`history`).
+pub fn history_page(observation JsVal, request JsVal) JsVal {
+    var obs_cursor = hc_gp(observation.share(), "cursor")
+    var req_through = hc_gp(request.share(), "throughSeq")
+    var cursor = obs_cursor.share()
+    if req_through.tag() != TAG_UNDEF {
+        if hc_i32(req_through.share()) == -1 {
+            cursor = JsVal.of_int(-1)
+        } else {
+            cursor = session_seq(req_through)
+        }
+    }
+    if hc_num_f64(cursor.share()) > hc_num_f64(obs_cursor) {
+        throw_js_val(remote_error_create("gateway/bad-request", "session history cut " + hc_num_str(cursor) + " exceeds " + hc_num_str(obs_cursor), JsVal.of_object(), JsVal.of_undefined()))
+    }
+    var before_in = hc_gp(request.share(), "beforeSeq")
+    var before_v = JsVal.of_undefined()
+    if before_in.tag() != TAG_UNDEF {
+        before_v = session_log_offset(before_in)
+    }
+    var page = paginate(
+        hc_gp(observation, "events"),
+        before_v,
+        hc_i32(hc_gp(request.share(), "maxMessages")),
+        hc_i32(cursor.share()),
+        hc_gp(request, "turnWindow"),
+    )
+    var out = JsVal.of_object()
+    out.set_str("cursor", cursor)
+    out.set_str("records", page_records(hc_gp(page.share(), "events")))
+    out.set_str("hasMore", hc_gp(page, "hasMore"))
+    return out
+}
+
+/// Convert the projection baseline without acquiring or retaining its observation (`projections`).
+pub fn projections_baseline(observation JsVal) JsVal {
+    var snap = hc_gp(observation, "projections")
+    if snap.tag() == TAG_UNDEF || is_nullable(snap.share()) {
+        throw_js_val(remote_error_create("session/projections-unavailable", "Session projections are unavailable", JsVal.of_object(), JsVal.of_undefined()))
+    }
+    var out = JsVal.of_object()
+    out.set_str("asOfSeq", hc_gp(snap.share(), "asOfSeq"))
+    out.set_str("values", hc_gp(snap, "values"))
+    return out
+}
+
+/// Validate and resolve the history page window (`resolveHistoryRequest`).
+pub fn resolve_history_request(request JsVal) JsVal {
+    var through_v = hc_gp(request.share(), "throughSeq")
+    if through_v.tag() != TAG_UNDEF {
+        if !hc_is_safe_int(through_v.share()) || hc_num_f64(through_v.share()) < -1.0d || through_v.tag() == TAG_NEG_ZERO {
+            throw_js_val(remote_error_create("gateway/bad-request", "throughSeq must be an integer greater than or equal to -1", JsVal.of_object(), JsVal.of_undefined()))
+        }
+    }
+    var before_v = hc_gp(request.share(), "beforeSeq")
+    if before_v.tag() != TAG_UNDEF {
+        if !hc_is_safe_int(before_v.share()) || hc_num_f64(before_v.share()) < 0.0d || before_v.tag() == TAG_NEG_ZERO {
+            throw_js_val(remote_error_create("gateway/bad-request", "beforeSeq must be a non-negative safe integer", JsVal.of_object(), JsVal.of_undefined()))
+        }
+    }
+    validate_history_window(request.share())
+    var out = hc_clone_obj(request.share())
+    var mm = hc_gp(request, "maxMessages")
+    if mm.tag() == TAG_UNDEF {
+        out.set_str("maxMessages", JsVal.of_int(DEFAULT_MAX_MESSAGES))
+    } else {
+        out.set_str("maxMessages", mm)
+    }
+    return out
+}
+
+fn hc_map_obs_err(session_id Str, err JsVal) JsVal {
+    var code = ""
+    if !is_nullable(err.share()) && err.tag() == TAG_OBJECT {
+        code = hc_str(hc_gp(err.share(), "code"))
+    }
+    if code == "SESSION_QUERY_SESSION_NOT_FOUND" {
+        var det = JsVal.of_object()
+        det.set_str("sessionId", JsVal.of_str(session_id.clone()))
+        return remote_error_create("session/not-found", "session \"" + session_id + "\" not found", det, JsVal.of_undefined())
+    }
+    if code == "SESSION_QUERY_ABORTED" {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        return remote_error_create("gateway/cancelled", hc_err_msg(err, "Session read was cancelled"), JsVal.of_object(), opts)
+    }
+    return err
+}
+
+fn hc_map_proj_err(signal JsVal, err JsVal) JsVal {
+    var code = ""
+    if !is_nullable(err.share()) && err.tag() == TAG_OBJECT {
+        code = hc_str(hc_gp(err.share(), "code"))
+    }
+    if code == "SESSION_QUERY_SESSION_NOT_FOUND" || code == "session/not-found" {
+        return JsVal.of_null()
+    }
+    if hc_bool(hc_gp(signal, "aborted")) || code == "SESSION_QUERY_ABORTED" {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        return promise_reject(remote_error_create("gateway/cancelled", "Session projection read was cancelled", JsVal.of_object(), opts))
+    }
+    var re = remote_error_of(err.share())
+    if re.tag() != TAG_UNDEF && !is_nullable(re) {
+        return promise_reject(err)
+    }
+    var opts2 = JsVal.of_object()
+    opts2.set_str("cause", err)
+    return promise_reject(remote_error_create("gateway/internal", "Session projection read failed", JsVal.of_object(), opts2))
+}
+
+fn hc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" { return this_arg }
+    if op == "using_obs_ok" {
+        var obs = hc_arg(args, 0)
+        var sig = hc_gp(st.share(), "signal")
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            hc_throw_if_aborted(sig)
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            hc_dispose_obj(obs)
+            return promise_reject(err)
+        }
+        var cb = hc_gp(st, "callback")
+        if cb.tag() == TAG_UNDEF || is_nullable(cb.share()) {
+            return obs
+        }
+        var cthrew = false
+        var cerr = JsVal.of_undefined()
+        var cres = JsVal.of_undefined()
+        try {
+            cres = hc_call_1(cb, JsVal.of_undefined(), obs.share())
+        } catch m {
+            cerr = take_thrown_val(m)
+            cthrew = true
+        }
+        if cthrew {
+            hc_dispose_obj(obs)
+            return promise_reject(cerr)
+        }
+        var dst = JsVal.of_object()
+        dst.set_str("obs", obs)
+        return promise_then(
+            promise_then(promise_resolve(cres), hc_mk_cb("obs_disp_ok", dst.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hc_mk_cb("obs_disp_err", dst),
+        )
+    }
+    if op == "obs_disp_ok" {
+        hc_dispose_obj(hc_gp(st, "obs"))
+        return hc_arg(args, 0)
+    }
+    if op == "obs_disp_err" {
+        hc_dispose_obj(hc_gp(st, "obs"))
+        return promise_reject(hc_arg(args, 0))
+    }
+    if op == "using_obs_err" {
+        var err = hc_arg(args, 0)
+        return promise_reject(hc_map_obs_err(hc_str(hc_gp(st, "sessionId")), err))
+    }
+    if op == "events_cb" {
+        var obs = hc_arg(args, 0)
+        validate_observation_address(hc_gp(st.share(), "address"), obs.share())
+        return history_page(obs, hc_gp(st, "spec"))
+    }
+    if op == "events_err" {
+        var err = hc_arg(args, 0)
+        var re = remote_error_of(err.share())
+        if re.tag() != TAG_UNDEF && hc_str(hc_gp(re, "code")) == "session/not-found" {
+            reject_not_found(hc_gp(st, "address"))
+        }
+        return promise_reject(err)
+    }
+    if op == "proj_after_stat" {
+        var stored = hc_arg(args, 0)
+        var sig = hc_gp(st.share(), "signal")
+        var ctx_js = hc_gp(st.share(), "ctx")
+        var sid = hc_str(hc_gp(st.share(), "sessionId"))
+        hc_throw_if_aborted(sig.share())
+        if !is_nullable(stored.share()) && hc_str(hc_gp(stored.share(), "formatStatus")) == "migration-required" {
+            var get_fn = hc_gp(ctx_js.share(), "get")
+            var cache = hc_call_1(get_fn, ctx_js, JsVal.of_str("sessionProjectionCache"))
+            var vals = JsVal.of_object()
+            if !is_nullable(cache.share()) {
+                var csnap = hc_call_1(hc_gp(cache.share(), "cachedSnapshot"), cache, hc_gp(stored, "header"))
+                if !is_nullable(csnap.share()) {
+                    vals = hc_clone_obj(hc_gp(csnap, "values"))
+                }
+            }
+            var out = JsVal.of_object()
+            out.set_str("kind", JsVal.of_str("migration-required"))
+            out.set_str("values", vals)
+            return out
+        }
+        var ctrl = HistoryController { raw: hc_gp(st, "ctrl") }
+        return ctrl.using_observation(sid, true, sig, hc_mk_cb("proj_from_obs", JsVal.of_undefined()))
+    }
+    if op == "proj_from_obs" {
+        var b = projections_baseline(hc_arg(args, 0))
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("sequenced"))
+        out.set_str("asOfSeq", hc_gp(b.share(), "asOfSeq"))
+        out.set_str("values", hc_gp(b, "values"))
+        return out
+    }
+    if op == "proj_err" {
+        return hc_map_proj_err(hc_gp(st, "signal"), hc_arg(args, 0))
+    }
+    if op == "asst_out_cb" {
+        var obs = hc_arg(args, 0)
+        var through_seq = hc_i32(hc_gp(st.share(), "throughSeq"))
+        var after_seq = hc_i32(hc_gp(st.share(), "afterSeq"))
+        var max_m = hc_i32(hc_gp(st.share(), "maxMessages"))
+        var obs_cursor = hc_i32(hc_gp(obs.share(), "cursor"))
+        if through_seq > obs_cursor {
+            throw_js_val(remote_error_create("gateway/internal", "Session history no longer covers the wait cursor", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        var events = hc_gp(obs, "events")
+        var records = JsVal.of_array()
+        var idx = through_seq
+        while idx > after_seq {
+            var ev = events.arr_get(idx)
+            if hc_str(hc_gp(ev.share(), "type")) == "assistant/message" && is_append_surface_event(ev.share()) {
+                if records.arr_len() == max_m {
+                    var trunc_out = JsVal.of_object()
+                    trunc_out.set_str("records", records)
+                    trunc_out.set_str("truncated", JsVal.of_bool(true))
+                    return trunc_out
+                }
+                records.arr_push(entry_for(ev))
+            }
+            idx = idx - 1
+        }
+        var ok_out = JsVal.of_object()
+        ok_out.set_str("records", records)
+        ok_out.set_str("truncated", JsVal.of_bool(false))
+        return ok_out
+    }
+    if op == "obs_ev_next" {
+        if hc_bool(hc_gp(st.share(), "done")) { return promise_resolve(hl_step_done_hc()) }
+        if !hc_bool(hc_gp(st.share(), "readySent")) {
+            st.set_str("readySent", JsVal.of_bool(true))
+            var r = JsVal.of_object()
+            r.set_str("type", JsVal.of_str("ready"))
+            return promise_resolve(hc_step_val(r))
+        }
+        var inner = hc_gp(st.share(), "inner")
+        var p = promise_resolve(hc_call_0(hc_gp(inner.share(), "next"), inner))
+        return promise_then(
+            promise_then(p, hc_mk_cb("obs_sub_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hc_mk_cb("obs_sub_err", st),
+        )
+    }
+    if op == "obs_sub_ok" {
+        var res = hc_arg(args, 0)
+        if hc_bool(hl_gp_hc(res.share(), "done")) {
+            st.set_str("done", JsVal.of_bool(true))
+            hc_dispose_obj(hc_gp(st, "listener"))
+        }
+        return res
+    }
+    if op == "obs_sub_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        hc_dispose_obj(hc_gp(st, "listener"))
+        return promise_reject(hc_arg(args, 0))
+    }
+    if op == "obs_sub_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        var inner = hc_gp(st.share(), "inner")
+        var rp = JsVal.of_undefined()
+        if !is_nullable(inner.share()) && inner.tag() != TAG_UNDEF {
+            rp = promise_resolve(hc_call_0(hc_gp(inner.share(), "return"), inner))
+        } else {
+            rp = promise_resolve(hc_step_done())
+        }
+        return promise_then(
+            promise_then(rp, hc_mk_cb("obs_ret_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hc_mk_cb("obs_sub_err", st),
+        )
+    }
+    if op == "obs_ret_ok" {
+        hc_dispose_obj(hc_gp(st, "listener"))
+        return hc_step_done()
+    }
+    return JsVal.of_undefined()
+}
+
+fn hl_step_done_hc() JsVal { return hc_step_done() }
+fn hl_gp_hc(o JsVal, k Str) JsVal { return hc_gp(o, k) }
+
+type HcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return hc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Session snapshots do not share lifetime with passive subscriptions (`HistoryController`).
+pub type HistoryController {
+    pub raw JsVal
+
+    static fn create(ctx Context) HistoryController {
+        var sl = SessionAssistantStreamsListener.create(Context { js_val: ctx.js_val.share(), root_id: 0 })
+        var raw = JsVal.of_object()
+        raw.set_str("ctx", ctx.js_val)
+        raw.set_str("streamsListener", sl.raw)
+        return HistoryController { raw: raw }
+    }
+
+    fn streams_listener() JsVal {
+        return hc_gp(.raw.share(), "streamsListener")
+    }
+
+    fn using_observation(session_id Str, projection bool, signal JsVal, callback JsVal) JsVal {
+        var ctx_js = hc_gp(.raw.share(), "ctx")
+        var sq = hc_gp(ctx_js, "sessionQuery")
+        var mode = "none"
+        if projection { mode = "all" }
+        var opts = JsVal.of_object()
+        opts.set_str("signal", signal.share())
+        opts.set_str("projectionMode", JsVal.of_str(mode))
+
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = promise_resolve(hc_call_2(hc_gp(sq.share(), "observeSession"), sq, JsVal.of_str(session_id.clone()), opts))
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            return promise_reject(hc_map_obs_err(session_id, err))
+        }
+        var st = JsVal.of_object()
+        st.set_str("sessionId", JsVal.of_str(session_id))
+        st.set_str("signal", signal)
+        st.set_str("callback", callback)
+        return promise_then(
+            promise_then(p, hc_mk_cb("using_obs_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hc_mk_cb("using_obs_err", st),
+        )
+    }
+
+    fn events(request JsVal, signal JsVal) JsVal {
+        var spec_v = JsVal.of_undefined()
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            spec_v = resolve_history_request(request.share())
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw { return promise_reject(err) }
+        var addr = hc_gp(request, "address")
+        var sid = address_id(addr.share())
+        var is_sub = hc_str(hc_gp(addr.share(), "kind")) == "subagent"
+        var st = JsVal.of_object()
+        st.set_str("address", addr)
+        st.set_str("spec", spec_v)
+        var p = self.using_observation(sid, is_sub, signal, hc_mk_cb("events_cb", st.share()))
+        return promise_then(p, JsVal.of_undefined(), hc_mk_cb("events_err", st))
+    }
+
+    fn observe_event(request JsVal, signal JsVal) JsVal {
+        var addr = hc_gp(request, "address")
+        var sid = address_id(addr)
+        var ctx_js = hc_gp(.raw.share(), "ctx")
+        var el = EventListener.create(Context { js_val: ctx_js, root_id: 0 }, sid, signal, JsVal.of_undefined())
+        var inner_src = el.events()
+        var inner = hc_call_0(proxy_get(inner_src.share(), JsKey.sym(sym_async_iterator()), inner_src.share()), inner_src)
+        var st = JsVal.of_object()
+        st.set_str("listener", el.raw)
+        st.set_str("inner", inner)
+        st.set_str("readySent", JsVal.of_bool(false))
+        st.set_str("done", JsVal.of_bool(false))
+        var iter = JsVal.of_object()
+        iter.set_str("next", hc_mk_cb("obs_ev_next", st.share()))
+        iter.set_str("return", hc_mk_cb("obs_sub_return", st.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), hc_mk_cb("self_iter", st))
+        return iter
+    }
+
+    fn projections(request JsVal, signal JsVal) JsVal {
+        var sid = hc_str(hc_gp(request, "sessionId"))
+        if sid.len() == 0 {
+            return promise_reject(remote_error_create("gateway/bad-request", "sessionId must not be empty", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        var ctx_js = hc_gp(.raw.share(), "ctx")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            hc_throw_if_aborted(signal.share())
+            var sessions = hc_gp(ctx_js.share(), "sessions")
+            var live = hc_call_1(hc_gp(sessions.share(), "get"), sessions, JsVal.of_str(sid.clone()))
+            if live.tag() != TAG_UNDEF && !is_nullable(live.share()) {
+                var sp = hc_gp(ctx_js.share(), "sessionProjections")
+                var snap = hc_call_1(hc_gp(sp.share(), "snapshot"), sp, live)
+                var out = JsVal.of_object()
+                out.set_str("kind", JsVal.of_str("sequenced"))
+                out.set_str("asOfSeq", hc_gp(snap.share(), "asOfSeq"))
+                out.set_str("values", hc_gp(snap, "values"))
+                return promise_resolve(out)
+            }
+            var pers = hc_call_1(hc_gp(ctx_js.share(), "get"), ctx_js.share(), JsVal.of_str("sessionPersistence"))
+            var stat_p = JsVal.of_undefined()
+            if !is_nullable(pers.share()) && pers.tag() != TAG_UNDEF {
+                var sopts = JsVal.of_object()
+                sopts.set_str("signal", signal.share())
+                stat_p = promise_resolve(hc_call_2(hc_gp(pers.share(), "stat"), pers, JsVal.of_str(sid.clone()), sopts))
+            } else {
+                stat_p = promise_resolve(JsVal.of_undefined())
+            }
+            var st = JsVal.of_object()
+            st.set_str("ctx", ctx_js)
+            st.set_str("ctrl", .raw.share())
+            st.set_str("sessionId", JsVal.of_str(sid))
+            st.set_str("signal", signal.share())
+            p = promise_then(stat_p, hc_mk_cb("proj_after_stat", st), JsVal.of_undefined())
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            var res = hc_map_proj_err(signal, err)
+            if res.tag() == 1 { return promise_resolve(res) }
+            return res
+        }
+        var est = JsVal.of_object()
+        est.set_str("signal", signal)
+        return promise_then(p, JsVal.of_undefined(), hc_mk_cb("proj_err", est))
+    }
+
+    fn observe_projections(request JsVal, signal JsVal) JsVal {
+        var sid = hc_str(hc_gp(request, "sessionId"))
+        var ctx_js = hc_gp(.raw.share(), "ctx")
+        var pl = ProjectionListener.create(Context { js_val: ctx_js, root_id: 0 }, sid, signal)
+        var inner_src = pl.changes()
+        var inner = hc_call_0(proxy_get(inner_src.share(), JsKey.sym(sym_async_iterator()), inner_src.share()), inner_src)
+        var st = JsVal.of_object()
+        st.set_str("listener", pl.raw)
+        st.set_str("inner", inner)
+        st.set_str("readySent", JsVal.of_bool(false))
+        st.set_str("done", JsVal.of_bool(false))
+        var iter = JsVal.of_object()
+        iter.set_str("next", hc_mk_cb("obs_ev_next", st.share()))
+        iter.set_str("return", hc_mk_cb("obs_sub_return", st.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), hc_mk_cb("self_iter", st))
+        return iter
+    }
+
+    fn assistant_output(session_id Str, after_seq int, through_seq int, max_messages int, signal JsVal) JsVal {
+        var st = JsVal.of_object()
+        st.set_str("afterSeq", JsVal.of_int(after_seq))
+        st.set_str("throughSeq", JsVal.of_int(through_seq))
+        st.set_str("maxMessages", JsVal.of_int(max_messages))
+        return self.using_observation(session_id, false, signal, hc_mk_cb("asst_out_cb", st))
+    }
+}

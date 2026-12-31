@@ -1,0 +1,979 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/history/listener` mirrored from
+// `packages/api/session-controller/src/history/listener.ts`
+// (blob cb41847dbfa462416e5e962ac0482e4f98c70051) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.sym_dispose
+use dsh_session.index.session_log_offset
+use dsh_typert_protocol.index.remote_error_create
+use history.entry_for
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Raw history notification type alias (`EventItem`).
+pub type EventItem {
+    pub raw JsVal
+}
+
+fn hl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn hl_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn hl_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn hl_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.is_finite_number() { return v.as_f64() }
+    return 0.0d
+}
+
+fn hl_i32(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.is_finite_number() {
+        var r i32 = v.as_f64().to(i32)
+        return r
+    }
+    return 0
+}
+
+fn hl_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn hl_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hl_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hl_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), HlCb { op: op, st: st })
+}
+
+fn hl_one_arg(a0 JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return a
+}
+
+fn hl_throw_if_aborted(sig JsVal) void {
+    if hl_bool(hl_gp(sig.share(), "aborted")) {
+        var r = hl_gp(sig, "reason")
+        if r.tag() != TAG_UNDEF {
+            throw_js_val(r)
+        }
+        var e = new_error_with_stack("This operation was aborted", "")
+        e.set_str("name", JsVal.of_str("AbortError"))
+        throw_js_val(e)
+    }
+}
+
+fn hl_step_done() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", JsVal.of_undefined())
+    d.set_str("done", JsVal.of_bool(true))
+    return d
+}
+
+fn hl_step_val(v JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", v)
+    d.set_str("done", JsVal.of_bool(false))
+    return d
+}
+
+// O(1) JS-backed circular deque supporting pushBack, pushFront, popFront, clear, size.
+fn hl_dq_new() JsVal {
+    var buf = JsVal.of_array()
+    var i = 0
+    while i < 16 {
+        buf.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    var dq = JsVal.of_object()
+    dq.set_str("buf", buf)
+    dq.set_str("head", JsVal.of_int(0))
+    dq.set_str("count", JsVal.of_int(0))
+    return dq
+}
+
+fn hl_dq_size(dq JsVal) int {
+    return hl_i32(hl_gp(dq, "count"))
+}
+
+fn hl_dq_resize(dq JsVal, new_cap int) void {
+    var old_buf = hl_gp(dq.share(), "buf")
+    var old_len = old_buf.arr_len()
+    var head = hl_i32(hl_gp(dq.share(), "head"))
+    var count = hl_i32(hl_gp(dq.share(), "count"))
+    var next = JsVal.of_array()
+    var i = 0
+    while i < new_cap {
+        next.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        var idx = head + i
+        if idx >= old_len { idx = idx - old_len }
+        next.arr_set(i, old_buf.arr_get(idx))
+        i = i + 1
+    }
+    dq.set_str("buf", next)
+    dq.set_str("head", JsVal.of_int(0))
+}
+
+fn hl_dq_push_back(dq JsVal, val JsVal) void {
+    var buf = hl_gp(dq.share(), "buf")
+    var count = hl_i32(hl_gp(dq.share(), "count"))
+    if count == buf.arr_len() {
+        hl_dq_resize(dq.share(), buf.arr_len() * 2)
+        buf = hl_gp(dq.share(), "buf")
+    }
+    var len = buf.arr_len()
+    var head = hl_i32(hl_gp(dq.share(), "head"))
+    var tail = head + count
+    if tail >= len { tail = tail - len }
+    buf.arr_set(tail, val)
+    dq.set_str("count", JsVal.of_int(count + 1))
+}
+
+fn hl_dq_push_front(dq JsVal, val JsVal) void {
+    var buf = hl_gp(dq.share(), "buf")
+    var count = hl_i32(hl_gp(dq.share(), "count"))
+    if count == buf.arr_len() {
+        hl_dq_resize(dq.share(), buf.arr_len() * 2)
+        buf = hl_gp(dq.share(), "buf")
+    }
+    var len = buf.arr_len()
+    var head = hl_i32(hl_gp(dq.share(), "head"))
+    if head == 0 {
+        head = len - 1
+    } else {
+        head = head - 1
+    }
+    buf.arr_set(head, val)
+    dq.set_str("head", JsVal.of_int(head))
+    dq.set_str("count", JsVal.of_int(count + 1))
+}
+
+fn hl_dq_pop_front(dq JsVal) JsVal {
+    var count = hl_i32(hl_gp(dq.share(), "count"))
+    if count == 0 {
+        return JsVal.of_undefined()
+    }
+    var buf = hl_gp(dq.share(), "buf")
+    var head = hl_i32(hl_gp(dq.share(), "head"))
+    var val = buf.arr_get(head)
+    buf.arr_set(head, JsVal.of_undefined())
+    head = head + 1
+    if head == buf.arr_len() { head = 0 }
+    count = count - 1
+    dq.set_str("head", JsVal.of_int(head))
+    dq.set_str("count", JsVal.of_int(count))
+    if count == 0 {
+        dq.set_str("head", JsVal.of_int(0))
+    } else if buf.arr_len() > 16 && count <= buf.arr_len() / 4 {
+        var nc = buf.arr_len() / 2
+        if nc < 16 { nc = 16 }
+        hl_dq_resize(dq, nc)
+    }
+    return val
+}
+
+fn hl_dq_clear(dq JsVal) void {
+    var fresh = JsVal.of_array()
+    var i = 0
+    while i < 16 {
+        fresh.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    dq.set_str("buf", fresh)
+    dq.set_str("head", JsVal.of_int(0))
+    dq.set_str("count", JsVal.of_int(0))
+}
+
+fn hl_num_str(v JsVal) Str {
+    if v.tag() == TAG_INT { return v.as_int().to(Str) }
+    if v.is_finite_number() {
+        var k i64 = v.as_f64().to(i64)
+        return k.to(Str)
+    }
+    return "undefined"
+}
+
+/// Select the uncovered events represented by one notification (`eventItem`).
+pub fn event_item(item JsVal, next JsVal) JsVal {
+    var itype = hl_str(hl_gp(item.share(), "type"))
+    if itype == "event" {
+        var ev = hl_gp(item, "event")
+        var ev_seq = hl_gp(ev.share(), "seq")
+        if next.tag() != TAG_UNDEF {
+            var ev_f = hl_num_f64(ev_seq.share())
+            var nx_f = hl_num_f64(next.share())
+            if ev_f < nx_f {
+                var empty = JsVal.of_object()
+                empty.set_str("events", JsVal.of_array())
+                empty.set_str("next", next)
+                return empty
+            }
+            if ev_f != nx_f {
+                throw_js_val(remote_error_create("gateway/internal", "session event stream skipped seq " + hl_num_str(next), JsVal.of_object(), JsVal.of_undefined()))
+            }
+        }
+        var evs = JsVal.of_array()
+        evs.arr_push(ev)
+        var out = JsVal.of_object()
+        out.set_str("events", evs)
+        out.set_str("next", JsVal.of_int(hl_i32(ev_seq) + 1))
+        return out
+    }
+    var sess = hl_gp(item.share(), "session")
+    var start = next.share()
+    if start.tag() == TAG_UNDEF {
+        start = hl_gp(sess.share(), "firstLiveSeq")
+    }
+    var end_v = hl_gp(item, "end")
+    if hl_num_f64(start.share()) >= hl_num_f64(end_v.share()) {
+        var empty = JsVal.of_object()
+        empty.set_str("events", JsVal.of_array())
+        empty.set_str("next", next)
+        return empty
+    }
+    var snap_fn = hl_gp(sess.share(), "snapshotEvents")
+    var events = hl_call_2(snap_fn, sess, session_log_offset(start), session_log_offset(end_v))
+    var cur_next = next.share()
+    var i = 0
+    while i < events.arr_len() {
+        var ev = events.arr_get(i)
+        var eseq = hl_gp(ev, "seq")
+        if cur_next.tag() != TAG_UNDEF && hl_num_f64(eseq.share()) != hl_num_f64(cur_next.share()) {
+            throw_js_val(remote_error_create("gateway/internal", "session event stream skipped seq " + hl_num_str(cur_next), JsVal.of_object(), JsVal.of_undefined()))
+        }
+        cur_next = JsVal.of_int(hl_i32(eseq) + 1)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("events", events)
+    out.set_str("next", cur_next)
+    return out
+}
+
+fn lb_notify(raw JsVal) void {
+    var wake = hl_gp(raw.share(), "wake")
+    raw.set_str("wake", JsVal.of_undefined())
+    if wake.tag() == TAG_FUNC {
+        var _r = hl_call_0(wake, JsVal.of_undefined())
+    }
+}
+
+fn lb_dispose_impl(raw JsVal) void {
+    if hl_bool(hl_gp(raw.share(), "closed")) {
+        return
+    }
+    raw.set_str("closed", JsVal.of_bool(true))
+    hl_dq_clear(hl_gp(raw.share(), "values"))
+    hl_dq_clear(hl_gp(raw.share(), "transformIds"))
+    raw.set_str("transforms", JsVal.of_array())
+    lb_notify(raw.share())
+    var cleanup = hl_gp(raw.share(), "cleanup")
+    raw.set_str("cleanup", JsVal.of_array())
+    var i = cleanup.arr_len() - 1
+    while i >= 0 {
+        var d = cleanup.arr_get(i)
+        if d.tag() == TAG_FUNC {
+            var _r = hl_call_0(d, JsVal.of_undefined())
+        }
+        i = i - 1
+    }
+}
+
+fn lb_own_impl(raw JsVal, dispose_fn JsVal) void {
+    if hl_bool(hl_gp(raw.share(), "closed")) {
+        if dispose_fn.tag() == TAG_FUNC {
+            var _r = hl_call_0(dispose_fn, JsVal.of_undefined())
+        }
+    } else {
+        hl_gp(raw, "cleanup").arr_push(dispose_fn)
+    }
+}
+
+fn lb_capture_impl(raw JsVal, action JsVal) void {
+    if hl_bool(hl_gp(raw.share(), "closed")) {
+        return
+    }
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        var _r = hl_call_0(action, JsVal.of_undefined())
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        var f = JsVal.of_object()
+        f.set_str("error", err)
+        raw.set_str("failure", f)
+        lb_dispose_impl(raw)
+    }
+}
+
+fn lb_create_input_impl(raw JsVal, transform JsVal) JsVal {
+    if hl_bool(hl_gp(raw.share(), "closed")) {
+        throw_js_val(new_error_with_stack("Cannot register a transform on a closed listener buffer", ""))
+    }
+    var tfs = hl_gp(raw.share(), "transforms")
+    var tid = tfs.arr_len()
+    tfs.arr_push(transform)
+    var ist = JsVal.of_object()
+    ist.set_str("buf", raw)
+    ist.set_str("tid", JsVal.of_int(tid))
+    var inp = JsVal.of_object()
+    inp.set_str("append", hl_mk_cb("lb_append", ist.share()))
+    inp.set_str("prepend", hl_mk_cb("lb_prepend", ist))
+    return inp
+}
+
+fn lb_collect_iterable(iterable JsVal) JsVal {
+    var out = JsVal.of_array()
+    if is_nullable(iterable.share()) {
+        return out
+    }
+    if iterable.tag() == 5 || iterable.tag() == 9 {
+        return iterable
+    }
+    var sym_fn = proxy_get(iterable.share(), JsKey.sym(sym_iterator()), iterable.share())
+    if sym_fn.tag() == TAG_FUNC {
+        var it = hl_call_0(sym_fn, iterable)
+        var next_fn = hl_gp(it.share(), "next")
+        var done = false
+        while !done {
+            var res = hl_call_0(next_fn.share(), it.share())
+            if hl_bool(hl_gp(res.share(), "done")) {
+                done = true
+            } else {
+                out.arr_push(hl_gp(res, "value"))
+            }
+        }
+        return out
+    }
+    return out
+}
+
+fn lb_iter_next_impl(ist JsVal) JsVal {
+    var buf = hl_gp(ist.share(), "buf")
+    if hl_bool(hl_gp(ist.share(), "done")) {
+        return promise_resolve(hl_step_done())
+    }
+    if !hl_bool(hl_gp(ist.share(), "checkedConsumed")) {
+        ist.set_str("checkedConsumed", JsVal.of_bool(true))
+        if hl_bool(hl_gp(buf.share(), "consumed")) {
+            ist.set_str("done", JsVal.of_bool(true))
+            return promise_reject(remote_error_create("gateway/internal", "Session listener already has a consumer", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        buf.set_str("consumed", JsVal.of_bool(true))
+    }
+    var failure = hl_gp(buf.share(), "failure")
+    if failure.tag() != TAG_UNDEF {
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_reject(hl_gp(failure, "error"))
+    }
+    var pend = hl_gp(ist.share(), "pending")
+    var p_idx = hl_i32(hl_gp(ist.share(), "pendingIdx"))
+    if pend.tag() != TAG_UNDEF && p_idx < pend.arr_len() {
+        var item = pend.arr_get(p_idx)
+        ist.set_str("pendingIdx", JsVal.of_int(p_idx + 1))
+        if p_idx + 1 >= pend.arr_len() {
+            ist.set_str("pending", JsVal.of_undefined())
+            ist.set_str("pendingIdx", JsVal.of_int(0))
+        }
+        if hl_bool(hl_gp(buf.share(), "closed")) {
+            ist.set_str("done", JsVal.of_bool(true))
+            lb_dispose_impl(buf)
+            return promise_resolve(hl_step_done())
+        }
+        return promise_resolve(hl_step_val(item))
+    }
+    if hl_bool(hl_gp(buf.share(), "closed")) {
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_resolve(hl_step_done())
+    }
+    var tids = hl_gp(buf.share(), "transformIds")
+    if hl_dq_size(tids.share()) == 0 {
+        var wr = promise_with_resolvers()
+        buf.set_str("wake", hl_gp(wr.share(), "resolve"))
+        var p = hl_gp(wr, "promise")
+        return promise_then(p, hl_mk_cb("lb_wake", ist), JsVal.of_undefined())
+    }
+    var tid = hl_i32(hl_dq_pop_front(tids))
+    var val = hl_dq_pop_front(hl_gp(buf.share(), "values"))
+    var tf = hl_gp(buf.share(), "transforms").arr_get(tid)
+    var threw = false
+    var err = JsVal.of_undefined()
+    var produced = JsVal.of_undefined()
+    try {
+        produced = lb_collect_iterable(hl_call_1(tf, JsVal.of_undefined(), val))
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_reject(err)
+    }
+    var f2 = hl_gp(buf.share(), "failure")
+    if f2.tag() != TAG_UNDEF {
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_reject(hl_gp(f2, "error"))
+    }
+    if hl_bool(hl_gp(buf.share(), "closed")) {
+        ist.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(buf)
+        return promise_resolve(hl_step_done())
+    }
+    if produced.arr_len() == 0 {
+        return lb_iter_next_impl(ist)
+    }
+    var first = produced.arr_get(0)
+    if produced.arr_len() > 1 {
+        ist.set_str("pending", produced)
+        ist.set_str("pendingIdx", JsVal.of_int(1))
+    }
+    return promise_resolve(hl_step_val(first))
+}
+
+fn lb_items_impl(raw JsVal) JsVal {
+    var ist = JsVal.of_object()
+    ist.set_str("buf", raw)
+    ist.set_str("checkedConsumed", JsVal.of_bool(false))
+    ist.set_str("done", JsVal.of_bool(false))
+    ist.set_str("pending", JsVal.of_undefined())
+    ist.set_str("pendingIdx", JsVal.of_int(0))
+    var iter = JsVal.of_object()
+    iter.set_str("next", hl_mk_cb("lb_iter_next", ist.share()))
+    iter.set_str("return", hl_mk_cb("lb_iter_return", ist.share()))
+    iter.set_prop(JsKey.sym(sym_async_iterator()), hl_mk_cb("self_iter", ist))
+    return iter
+}
+
+fn el_dispose_impl(raw JsVal) void {
+    var disps = hl_gp(raw.share(), "disposes")
+    raw.set_str("disposes", JsVal.of_array())
+    var i = disps.arr_len() - 1
+    while i >= 0 {
+        var d = disps.arr_get(i)
+        if d.tag() == TAG_FUNC {
+            var _r = hl_call_0(d, JsVal.of_undefined())
+        }
+        i = i - 1
+    }
+    var buf = hl_gp(raw, "buffer")
+    if buf.tag() != TAG_UNDEF {
+        lb_dispose_impl(buf)
+    }
+}
+
+fn el_record_first(raw JsVal, seq_v JsVal) void {
+    var cur = hl_gp(raw.share(), "firstReceivedSeq")
+    if cur.tag() == TAG_UNDEF || hl_num_f64(seq_v.share()) < hl_num_f64(cur) {
+        raw.set_str("firstReceivedSeq", seq_v)
+    }
+}
+
+fn hl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" { return this_arg }
+    if op == "lb_close" { lb_dispose_impl(st); return JsVal.of_undefined() }
+    if op == "lb_rm_abort" {
+        var sig = hl_gp(st.share(), "signal")
+        var rm = hl_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = hl_call_2(rm, sig, JsVal.of_str("abort"), hl_gp(st, "onAbort"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "lb_effect_setup" { return hl_mk_cb("lb_close", st) }
+    if op == "lb_call_dispose" {
+        if st.tag() == TAG_FUNC {
+            var _r = hl_call_0(st, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "lb_own" { lb_own_impl(st, hl_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "lb_capture" { lb_capture_impl(st, hl_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "lb_create_input" { return lb_create_input_impl(st, hl_arg(args, 0)) }
+    if op == "lb_items" { return lb_items_impl(st) }
+    if op == "lb_dispose" { lb_dispose_impl(st); return JsVal.of_undefined() }
+    if op == "lb_append" {
+        var buf = hl_gp(st.share(), "buf")
+        if hl_bool(hl_gp(buf.share(), "closed")) { return JsVal.of_undefined() }
+        hl_dq_push_back(hl_gp(buf.share(), "values"), hl_arg(args, 0))
+        hl_dq_push_back(hl_gp(buf.share(), "transformIds"), hl_gp(st, "tid"))
+        lb_notify(buf)
+        return JsVal.of_undefined()
+    }
+    if op == "lb_prepend" {
+        var buf = hl_gp(st.share(), "buf")
+        if hl_bool(hl_gp(buf.share(), "closed")) { return JsVal.of_undefined() }
+        hl_dq_push_front(hl_gp(buf.share(), "values"), hl_arg(args, 0))
+        hl_dq_push_front(hl_gp(buf.share(), "transformIds"), hl_gp(st, "tid"))
+        lb_notify(buf)
+        return JsVal.of_undefined()
+    }
+    if op == "lb_iter_next" { return lb_iter_next_impl(st) }
+    if op == "lb_wake" { return lb_iter_next_impl(st) }
+    if op == "lb_iter_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        lb_dispose_impl(hl_gp(st, "buf"))
+        return promise_resolve(hl_step_done())
+    }
+    if op == "el_transform" {
+        var item = hl_arg(args, 0)
+        var out = JsVal.of_array()
+        if hl_gp(st.share(), "disposes").arr_len() == 0 {
+            return out
+        }
+        var nx = hl_gp(st.share(), "nextExpectedSeq")
+        if nx.tag() == TAG_UNDEF {
+            nx = hl_gp(st.share(), "firstReceivedSeq")
+            st.set_str("nextExpectedSeq", nx.share())
+        }
+        var res = event_item(item, nx)
+        st.set_str("nextExpectedSeq", hl_gp(res.share(), "next"))
+        var evs = hl_gp(res, "events")
+        var i = 0
+        while i < evs.arr_len() {
+            if hl_gp(st.share(), "disposes").arr_len() == 0 {
+                return out
+            }
+            out.arr_push(entry_for(evs.arr_get(i)))
+            i = i + 1
+        }
+        return out
+    }
+    if op == "el_on_event" {
+        var sess = hl_arg(args, 0)
+        var ev = hl_arg(args, 1)
+        var el = hl_gp(st.share(), "el")
+        if hl_str(hl_gp(sess.share(), "id")) != hl_str(hl_gp(el.share(), "target")) {
+            return JsVal.of_undefined()
+        }
+        var cap = hl_gp(st.share(), "cap")
+        var ast = JsVal.of_object()
+        ast.set_str("el", el)
+        ast.set_str("input", hl_gp(st.share(), "input"))
+        ast.set_str("session", sess)
+        ast.set_str("event", ev)
+        var _c = hl_call_1(cap, hl_gp(st, "queue"), hl_mk_cb("el_cap_event", ast))
+        return JsVal.of_undefined()
+    }
+    if op == "el_cap_event" {
+        var ev = hl_gp(st.share(), "event")
+        el_record_first(hl_gp(st.share(), "el"), hl_gp(ev.share(), "seq"))
+        var item = JsVal.of_object()
+        item.set_str("type", JsVal.of_str("event"))
+        item.set_str("session", hl_gp(st.share(), "session"))
+        item.set_str("event", ev)
+        var inp = hl_gp(st, "input")
+        var _a = hl_call_1(hl_gp(inp.share(), "append"), inp, item)
+        return JsVal.of_undefined()
+    }
+    if op == "el_on_created" {
+        var sess = hl_arg(args, 0)
+        var el = hl_gp(st.share(), "el")
+        if hl_str(hl_gp(sess.share(), "id")) != hl_str(hl_gp(el.share(), "target")) {
+            return JsVal.of_undefined()
+        }
+        var cap = hl_gp(st.share(), "cap")
+        var ast = JsVal.of_object()
+        ast.set_str("el", el)
+        ast.set_str("input", hl_gp(st.share(), "input"))
+        ast.set_str("session", sess)
+        var _c = hl_call_1(cap, hl_gp(st, "queue"), hl_mk_cb("el_cap_created", ast))
+        return JsVal.of_undefined()
+    }
+    if op == "el_cap_created" {
+        var sess = hl_gp(st.share(), "session")
+        var first = hl_gp(sess.share(), "firstLiveSeq")
+        var end_v = hl_gp(sess.share(), "seq")
+        if hl_num_f64(first.share()) < hl_num_f64(end_v.share()) {
+            el_record_first(hl_gp(st.share(), "el"), first)
+        }
+        var item = JsVal.of_object()
+        item.set_str("type", JsVal.of_str("created"))
+        item.set_str("session", sess)
+        item.set_str("end", end_v)
+        var inp = hl_gp(st, "input")
+        var _a = hl_call_1(hl_gp(inp.share(), "prepend"), inp, item)
+        return JsVal.of_undefined()
+    }
+    if op == "el_dispose" { el_dispose_impl(st); return JsVal.of_undefined() }
+    if op == "el_events" {
+        var buf = hl_gp(st.share(), "buffer")
+        if buf.tag() == TAG_UNDEF {
+            throw_js_val(new_error_with_stack("Consume the externally owned history buffer directly", ""))
+        }
+        var inner = lb_items_impl(buf)
+        var ist = JsVal.of_object()
+        ist.set_str("el", st)
+        ist.set_str("inner", inner)
+        var iter = JsVal.of_object()
+        iter.set_str("next", hl_mk_cb("el_iter_next", ist.share()))
+        iter.set_str("return", hl_mk_cb("el_iter_return", ist.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), hl_mk_cb("self_iter", ist))
+        return iter
+    }
+    if op == "el_iter_next" {
+        var inner = hl_gp(st.share(), "inner")
+        var p = promise_resolve(hl_call_0(hl_gp(inner.share(), "next"), inner))
+        return promise_then(
+            promise_then(p, hl_mk_cb("el_iter_step_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hl_mk_cb("el_iter_step_err", st),
+        )
+    }
+    if op == "el_iter_step_ok" {
+        var res = hl_arg(args, 0)
+        if hl_bool(hl_gp(res.share(), "done")) {
+            el_dispose_impl(hl_gp(st, "el"))
+        }
+        return res
+    }
+    if op == "el_iter_step_err" {
+        el_dispose_impl(hl_gp(st, "el"))
+        return promise_reject(hl_arg(args, 0))
+    }
+    if op == "el_iter_return" {
+        var inner = hl_gp(st.share(), "inner")
+        var rp = promise_resolve(hl_call_0(hl_gp(inner.share(), "return"), inner))
+        return promise_then(
+            promise_then(rp, hl_mk_cb("el_iter_ret_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hl_mk_cb("el_iter_step_err", st),
+        )
+    }
+    if op == "el_iter_ret_ok" {
+        el_dispose_impl(hl_gp(st, "el"))
+        return hl_step_done()
+    }
+    if op == "el_set_cursor" {
+        st.set_str("nextExpectedSeq", JsVal.of_int(hl_i32(hl_arg(args, 0)) + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "pl_identity" {
+        var out = JsVal.of_array()
+        out.arr_push(hl_arg(args, 0))
+        return out
+    }
+    if op == "pl_on_changed" {
+        var sess = hl_arg(args, 0)
+        var changes = hl_arg(args, 1)
+        var seq_v = hl_arg(args, 2)
+        if hl_str(hl_gp(sess, "id")) != hl_str(hl_gp(st.share(), "target")) {
+            return JsVal.of_undefined()
+        }
+        var ast = JsVal.of_object()
+        ast.set_str("input", hl_gp(st.share(), "input"))
+        ast.set_str("seq", seq_v)
+        ast.set_str("changes", changes)
+        lb_capture_impl(hl_gp(st, "buffer"), hl_mk_cb("pl_cap_changed", ast))
+        return JsVal.of_undefined()
+    }
+    if op == "pl_cap_changed" {
+        var chg = JsVal.of_object()
+        chg.set_str("type", JsVal.of_str("projection"))
+        chg.set_str("seq", hl_gp(st.share(), "seq"))
+        chg.set_str("changes", hl_gp(st.share(), "changes"))
+        var inp = hl_gp(st, "input")
+        var _a = hl_call_1(hl_gp(inp.share(), "append"), inp, chg)
+        return JsVal.of_undefined()
+    }
+    if op == "pl_changes" {
+        var inner = lb_items_impl(hl_gp(st.share(), "buffer"))
+        var ist = JsVal.of_object()
+        ist.set_str("pl", st)
+        ist.set_str("inner", inner)
+        var iter = JsVal.of_object()
+        iter.set_str("next", hl_mk_cb("pl_iter_next", ist.share()))
+        iter.set_str("return", hl_mk_cb("pl_iter_return", ist.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), hl_mk_cb("self_iter", ist))
+        return iter
+    }
+    if op == "pl_iter_next" {
+        var inner = hl_gp(st.share(), "inner")
+        var p = promise_resolve(hl_call_0(hl_gp(inner.share(), "next"), inner))
+        return promise_then(
+            promise_then(p, hl_mk_cb("pl_iter_step_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hl_mk_cb("pl_iter_step_err", st),
+        )
+    }
+    if op == "pl_iter_step_ok" {
+        var res = hl_arg(args, 0)
+        if hl_bool(hl_gp(res.share(), "done")) {
+            lb_dispose_impl(hl_gp(hl_gp(st, "pl"), "buffer"))
+        }
+        return res
+    }
+    if op == "pl_iter_step_err" {
+        lb_dispose_impl(hl_gp(hl_gp(st, "pl"), "buffer"))
+        return promise_reject(hl_arg(args, 0))
+    }
+    if op == "pl_iter_return" {
+        var inner = hl_gp(st.share(), "inner")
+        var rp = promise_resolve(hl_call_0(hl_gp(inner.share(), "return"), inner))
+        return promise_then(
+            promise_then(rp, hl_mk_cb("pl_iter_ret_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            hl_mk_cb("pl_iter_step_err", st),
+        )
+    }
+    if op == "pl_iter_ret_ok" {
+        lb_dispose_impl(hl_gp(hl_gp(st, "pl"), "buffer"))
+        return hl_step_done()
+    }
+    if op == "pl_dispose" {
+        lb_dispose_impl(hl_gp(st, "buffer"))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type HlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return hl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Owns buffering, callback failure and registration cleanup for one consumer (`ListenerBuffer`).
+pub type ListenerBuffer {
+    pub raw JsVal
+
+    static fn create(ctx Context, signal JsVal) ListenerBuffer {
+        hl_throw_if_aborted(signal.share())
+        var raw = JsVal.of_object()
+        raw.set_str("values", hl_dq_new())
+        raw.set_str("transformIds", hl_dq_new())
+        raw.set_str("transforms", JsVal.of_array())
+        raw.set_str("cleanup", JsVal.of_array())
+        raw.set_str("wake", JsVal.of_undefined())
+        raw.set_str("closed", JsVal.of_bool(false))
+        raw.set_str("failure", JsVal.of_undefined())
+        raw.set_str("consumed", JsVal.of_bool(false))
+
+        var close_cb = hl_mk_cb("lb_close", raw.share())
+        var add_fn = hl_gp(signal.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var once = JsVal.of_object()
+            once.set_str("once", JsVal.of_bool(true))
+            var _a = hl_call_3(add_fn, signal.share(), JsVal.of_str("abort"), close_cb.share(), once)
+        }
+        var rm_st = JsVal.of_object()
+        rm_st.set_str("signal", signal)
+        rm_st.set_str("onAbort", close_cb)
+        lb_own_impl(raw.share(), hl_mk_cb("lb_rm_abort", rm_st))
+
+        var ctx_js = ctx.js_val
+        var ef = hl_gp(ctx_js.share(), "effect")
+        if ef.tag() == TAG_FUNC {
+            var threw = false
+            var err = JsVal.of_undefined()
+            var disp = JsVal.of_undefined()
+            try {
+                disp = hl_call_2(ef, ctx_js, hl_mk_cb("lb_effect_setup", raw.share()), JsVal.of_str("session-controller.listener-buffer"))
+            } catch m {
+                err = take_thrown_val(m)
+                threw = true
+            }
+            if threw {
+                lb_dispose_impl(raw)
+                throw_js_val(err)
+            }
+            lb_own_impl(raw.share(), hl_mk_cb("lb_call_dispose", disp))
+        }
+
+        raw.set_str("own", hl_mk_cb("lb_own", raw.share()))
+        raw.set_str("capture", hl_mk_cb("lb_capture", raw.share()))
+        raw.set_str("createInput", hl_mk_cb("lb_create_input", raw.share()))
+        raw.set_str("items", hl_mk_cb("lb_items", raw.share()))
+        raw.set_prop(JsKey.sym(sym_dispose()), hl_mk_cb("lb_dispose", raw.share()))
+        return ListenerBuffer { raw: raw }
+    }
+
+    fn own(dispose_fn JsVal) void { lb_own_impl(.raw.share(), dispose_fn) }
+    fn capture(action JsVal) void { lb_capture_impl(.raw.share(), action) }
+    fn create_input(transform JsVal) JsVal { return lb_create_input_impl(.raw.share(), transform) }
+    fn items() JsVal { return lb_items_impl(.raw.share()) }
+    fn dispose() void { lb_dispose_impl(.raw.share()) }
+}
+
+/// A single subscription buffers before either consumption mode starts (`EventListener`).
+pub type EventListener {
+    pub raw JsVal
+
+    static fn create(ctx Context, session_id Str, signal JsVal, queue JsVal) EventListener {
+        hl_throw_if_aborted(signal.share())
+        var raw = JsVal.of_object()
+        raw.set_str("target", JsVal.of_str(session_id))
+        raw.set_str("disposes", JsVal.of_array())
+        raw.set_str("firstReceivedSeq", JsVal.of_undefined())
+        raw.set_str("nextExpectedSeq", JsVal.of_undefined())
+
+        var external = !is_nullable(queue.share()) && queue.tag() != TAG_UNDEF
+        var q = queue
+        if !external {
+            var lb = ListenerBuffer.create(Context { js_val: ctx.js_val.share(), root_id: 0 }, signal)
+            q = lb.raw.share()
+            raw.set_str("buffer", lb.raw)
+        } else {
+            raw.set_str("buffer", JsVal.of_undefined())
+        }
+
+        var inp = hl_call_1(hl_gp(q.share(), "createInput"), q.share(), hl_mk_cb("el_transform", raw.share()))
+        var cap = hl_gp(q.share(), "capture")
+        var ctx_js = ctx.js_val
+        var on_fn = hl_gp(ctx_js.share(), "on")
+        var opts = JsVal.of_object()
+        opts.set_str("global", JsVal.of_bool(true))
+
+        var ev_st = JsVal.of_object()
+        ev_st.set_str("el", raw.share())
+        ev_st.set_str("queue", q.share())
+        ev_st.set_str("cap", cap.share())
+        ev_st.set_str("input", inp.share())
+
+        var cr_st = JsVal.of_object()
+        cr_st.set_str("el", raw.share())
+        cr_st.set_str("queue", q.share())
+        cr_st.set_str("cap", cap)
+        cr_st.set_str("input", inp)
+
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            var d1 = hl_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("session/event"), hl_mk_cb("el_on_event", ev_st), opts.share())
+            hl_gp(raw.share(), "disposes").arr_push(d1)
+            var d2 = hl_call_3(on_fn, ctx_js, JsVal.of_str("session/created"), hl_mk_cb("el_on_created", cr_st), opts)
+            hl_gp(raw.share(), "disposes").arr_push(d2)
+            if !external {
+                lb_own_impl(q, hl_mk_cb("el_dispose", raw.share()))
+            }
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            el_dispose_impl(raw)
+            throw_js_val(err)
+        }
+
+        raw.set_str("events", hl_mk_cb("el_events", raw.share()))
+        raw.set_str("setCursor", hl_mk_cb("el_set_cursor", raw.share()))
+        raw.set_prop(JsKey.sym(sym_dispose()), hl_mk_cb("el_dispose", raw.share()))
+        return EventListener { raw: raw }
+    }
+
+    fn events() JsVal { return hl_dispatch("el_events", .raw.share(), JsVal.of_undefined(), List<JsVal>.new()) }
+    fn set_cursor(cursor int) void { .raw.set_str("nextExpectedSeq", JsVal.of_int(cursor + 1)) }
+    fn dispose() void { el_dispose_impl(.raw.share()) }
+}
+
+/// Projection changes of one Session (`ProjectionListener`).
+pub type ProjectionListener {
+    pub raw JsVal
+
+    static fn create(ctx Context, session_id Str, signal JsVal) ProjectionListener {
+        var lb = ListenerBuffer.create(Context { js_val: ctx.js_val.share(), root_id: 0 }, signal)
+        var inp = lb.create_input(hl_mk_cb("pl_identity", JsVal.of_undefined()))
+        var raw = JsVal.of_object()
+        raw.set_str("buffer", lb.raw.share())
+        raw.set_str("target", JsVal.of_str(session_id))
+        raw.set_str("input", inp)
+
+        var projs = hl_gp(ctx.js_val, "sessionProjections")
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            var d = hl_call_1(hl_gp(projs.share(), "onEventChanged"), projs, hl_mk_cb("pl_on_changed", raw.share()))
+            lb.own(d)
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            lb.dispose()
+            throw_js_val(err)
+        }
+
+        raw.set_str("changes", hl_mk_cb("pl_changes", raw.share()))
+        raw.set_prop(JsKey.sym(sym_dispose()), hl_mk_cb("pl_dispose", raw.share()))
+        return ProjectionListener { raw: raw }
+    }
+
+    fn changes() JsVal { return hl_dispatch("pl_changes", .raw.share(), JsVal.of_undefined(), List<JsVal>.new()) }
+    fn dispose() void { lb_dispose_impl(hl_gp(.raw.share(), "buffer")) }
+}

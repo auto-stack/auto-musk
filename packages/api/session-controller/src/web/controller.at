@@ -1,0 +1,330 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/web/controller` mirrored from
+// `packages/api/session-controller/src/web/controller.ts`
+// (blob 7e849e4cca5e503f9169bb3c0cef136fcba13b27) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.sym_dispose
+use dsh_typert_protocol.index.remote_error_of
+use history.address_id
+use history.reject_not_found
+use history.listener.EventListener
+use history.listener.ListenerBuffer
+use history.assistant_stream.SessionAssistantStreamsListener
+use history.controller.HistoryController
+use history.controller.history_page
+use history.controller.projections_baseline
+use history.controller.resolve_history_request
+use history.controller.validate_observation_address
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn wc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn wc_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn wc_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn wc_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn wc_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wc_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WcCb { op: op, st: st })
+}
+
+fn wc_clone_obj(obj JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return out }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), wc_gp(obj.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn wc_dispose_obj(obj JsVal) void {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return }
+    var d = proxy_get(obj.share(), JsKey.sym(sym_dispose()), obj.share())
+    if d.tag() == TAG_FUNC {
+        var _r = wc_call_0(d, obj)
+    }
+}
+
+fn wc_cleanup_all(st JsVal) void {
+    if wc_bool(wc_gp(st.share(), "cleaned")) { return }
+    st.set_str("cleaned", JsVal.of_bool(true))
+    wc_dispose_obj(wc_gp(st.share(), "assistantListener"))
+    wc_dispose_obj(wc_gp(st.share(), "listener"))
+    wc_dispose_obj(wc_gp(st, "queue"))
+}
+
+fn wc_step_done() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", JsVal.of_undefined())
+    d.set_str("done", JsVal.of_bool(true))
+    return d
+}
+
+fn wc_step_val(v JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", v)
+    d.set_str("done", JsVal.of_bool(false))
+    return d
+}
+
+fn wc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" { return this_arg }
+    if op == "follow_next" {
+        if wc_bool(wc_gp(st.share(), "done")) {
+            return promise_resolve(wc_step_done())
+        }
+        if wc_bool(wc_gp(st.share(), "opened")) {
+            var inner = wc_gp(st.share(), "inner")
+            var p = promise_resolve(wc_call_0(wc_gp(inner.share(), "next"), inner))
+            return promise_then(
+                promise_then(p, wc_mk_cb("follow_item_ok", st.share()), JsVal.of_undefined()),
+                JsVal.of_undefined(),
+                wc_mk_cb("follow_err", st),
+            )
+        }
+        var req = wc_gp(st.share(), "request")
+        var sig = wc_gp(st.share(), "signal")
+        var ctrl = wc_gp(st.share(), "ctrl")
+        var ctx_js = wc_gp(ctrl.share(), "ctx")
+        var hc = HistoryController { raw: wc_gp(ctrl.share(), "historyController") }
+        var addr = wc_gp(req.share(), "address")
+        var sid = ""
+        var spec_v = JsVal.of_undefined()
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            sid = address_id(addr.share())
+            spec_v = resolve_history_request(req.share())
+            var q = ListenerBuffer.create(Context { js_val: ctx_js.share(), root_id: 0 }, sig.share())
+            st.set_str("queue", q.raw.share())
+            var el = EventListener.create(Context { js_val: ctx_js, root_id: 0 }, sid.clone(), sig.share(), q.raw.share())
+            st.set_str("listener", el.raw)
+            if wc_bool(wc_gp(req, "assistantStream")) {
+                var sl = SessionAssistantStreamsListener { raw: hc.streams_listener() }
+                var al = sl.bind(sid.clone(), sig.share(), q.raw)
+                st.set_str("assistantListener", al)
+            }
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            st.set_str("done", JsVal.of_bool(true))
+            wc_cleanup_all(st)
+            return promise_reject(err)
+        }
+        var op_obs = hc.using_observation(sid, true, sig, JsVal.of_undefined())
+        var p_mapped = promise_then(op_obs, JsVal.of_undefined(), wc_mk_cb("follow_obs_err", st.share()))
+        return promise_then(
+            promise_then(p_mapped, wc_mk_cb("follow_obs_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            wc_mk_cb("follow_err", st),
+        )
+    }
+    if op == "follow_obs_err" {
+        var err = wc_arg(args, 0)
+        var re = remote_error_of(err.share())
+        if re.tag() != TAG_UNDEF && wc_str(wc_gp(re, "code")) == "session/not-found" {
+            reject_not_found(wc_gp(wc_gp(st, "request"), "address"))
+        }
+        return promise_reject(err)
+    }
+    if op == "follow_obs_ok" {
+        var obs = wc_arg(args, 0)
+        var req = wc_gp(st.share(), "request")
+        var sig = wc_gp(st.share(), "signal")
+        var addr = wc_gp(req.share(), "address")
+        var spec_v = resolve_history_request(req.share())
+        var opening = JsVal.of_undefined()
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            validate_observation_address(addr, obs.share())
+            var pg = history_page(obs.share(), spec_v)
+            opening = JsVal.of_object()
+            opening.set_str("type", JsVal.of_str("snapshot"))
+            opening.set_str("header", wc_clone_obj(wc_gp(obs.share(), "header")))
+            opening.set_str("projections", projections_baseline(obs.share()))
+            opening.set_str("cursor", wc_gp(pg.share(), "cursor"))
+            opening.set_str("records", wc_gp(pg.share(), "records"))
+            opening.set_str("hasMore", wc_gp(pg, "hasMore"))
+
+            var el_raw = wc_gp(st.share(), "listener")
+            var _sc = wc_call_1(wc_gp(el_raw.share(), "setCursor"), el_raw, wc_gp(opening.share(), "cursor"))
+
+            var al = wc_gp(st.share(), "assistantListener")
+            if !is_nullable(al.share()) && al.tag() != TAG_UNDEF {
+                var snap = wc_call_0(wc_gp(al.share(), "snapshot"), al.share())
+                opening.set_str("assistantStream", wc_gp(snap.share(), "baseline"))
+                var _so = wc_call_1(wc_gp(al.share(), "setOrdinalCut"), al, wc_gp(snap, "ordinal"))
+            }
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            wc_dispose_obj(obs)
+            throw_js_val(err)
+        }
+
+        var origin = wc_str(wc_gp(wc_gp(obs.share(), "header"), "origin"))
+        var src = wc_str(wc_gp(obs.share(), "source"))
+        if wc_bool(wc_gp(req, "activate")) && !wc_bool(wc_gp(sig, "aborted")) && origin != "subagent" && src == "prepared" {
+            var promo = wc_call_0(wc_gp(obs.share(), "retain"), obs.share())
+            wc_dispose_obj(obs)
+            var pthrew = false
+            var perr = JsVal.of_undefined()
+            try {
+                var promote_fn = wc_gp(wc_gp(st.share(), "ctrl"), "promote")
+                var _p = wc_call_1(promote_fn, JsVal.of_undefined(), promo.share())
+            } catch m {
+                perr = take_thrown_val(m)
+                pthrew = true
+            }
+            if pthrew {
+                wc_dispose_obj(promo)
+                throw_js_val(perr)
+            }
+        } else {
+            wc_dispose_obj(obs)
+        }
+
+        var q = wc_gp(st.share(), "queue")
+        var inner_src = wc_call_0(wc_gp(q.share(), "items"), q)
+        var inner = wc_call_0(proxy_get(inner_src.share(), JsKey.sym(sym_async_iterator()), inner_src.share()), inner_src)
+        st.set_str("inner", inner)
+        st.set_str("opened", JsVal.of_bool(true))
+        return wc_step_val(opening)
+    }
+    if op == "follow_item_ok" {
+        var res = wc_arg(args, 0)
+        if wc_bool(wc_gp(res.share(), "done")) {
+            st.set_str("done", JsVal.of_bool(true))
+            wc_cleanup_all(st)
+        }
+        return res
+    }
+    if op == "follow_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        wc_cleanup_all(st)
+        return promise_reject(wc_arg(args, 0))
+    }
+    if op == "follow_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        var inner = wc_gp(st.share(), "inner")
+        if !is_nullable(inner.share()) && inner.tag() != TAG_UNDEF {
+            var rp = promise_resolve(wc_call_0(wc_gp(inner.share(), "return"), inner))
+            return promise_then(
+                promise_then(rp, wc_mk_cb("follow_ret_ok", st.share()), JsVal.of_undefined()),
+                JsVal.of_undefined(),
+                wc_mk_cb("follow_err", st),
+            )
+        }
+        wc_cleanup_all(st)
+        return promise_resolve(wc_step_done())
+    }
+    if op == "follow_ret_ok" {
+        wc_cleanup_all(st)
+        return wc_step_done()
+    }
+    return JsVal.of_undefined()
+}
+
+type WcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Combines opening data and consumes transformed listener output from one queue (`WebController`).
+pub type WebController {
+    pub raw JsVal
+
+    static fn create(ctx Context, history_controller HistoryController, promote JsVal) WebController {
+        var raw = JsVal.of_object()
+        raw.set_str("ctx", ctx.js_val)
+        raw.set_str("historyController", history_controller.raw)
+        raw.set_str("promote", promote)
+        return WebController { raw: raw }
+    }
+
+    fn follow(request JsVal, signal JsVal) JsVal {
+        var st = JsVal.of_object()
+        st.set_str("ctrl", .raw.share())
+        st.set_str("request", request)
+        st.set_str("signal", signal)
+        st.set_str("queue", JsVal.of_undefined())
+        st.set_str("listener", JsVal.of_undefined())
+        st.set_str("assistantListener", JsVal.of_undefined())
+        st.set_str("inner", JsVal.of_undefined())
+        st.set_str("opened", JsVal.of_bool(false))
+        st.set_str("done", JsVal.of_bool(false))
+        st.set_str("cleaned", JsVal.of_bool(false))
+
+        var iter = JsVal.of_object()
+        iter.set_str("next", wc_mk_cb("follow_next", st.share()))
+        iter.set_str("return", wc_mk_cb("follow_return", st.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), wc_mk_cb("self_iter", st))
+        return iter
+    }
+}

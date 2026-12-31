@@ -1,0 +1,625 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/state/controller` mirrored from
+// `packages/api/session-controller/src/state/controller.ts`
+// (blob 60b97776d979d3a528e72da02764512666555277) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.deadline
+use dsh_timeout.index.timeout_of
+use dsh_typert_protocol.index.remote_error_create
+use history.DEFAULT_MAX_MESSAGES
+use history.reject_not_found
+use history.controller.HistoryController
+use state.listener.StateListener
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const FN_REGULAR int = 0
+const DEFAULT_WAIT_TIMEOUT_MS int = 30000
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn sc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sc_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn sc_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn sc_i32(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.is_finite_number() {
+        var r i32 = v.as_f64().to(i32)
+        return r
+    }
+    return 0
+}
+
+fn sc_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.is_finite_number() { return v.as_f64() }
+    return 0.0d
+}
+
+fn sc_is_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return true }
+    if v.tag() == TAG_NEG_ZERO { return true }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        if f >= -MAX_SAFE_INT_F64 && f <= MAX_SAFE_INT_F64 {
+            var k i64 = f.to(i64)
+            return k.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn sc_has_own(obj JsVal, key Str) bool {
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn sc_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn sc_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn sc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ScCb { op: op, st: st })
+}
+
+fn sc_throw_if_aborted(sig JsVal) void {
+    if sc_bool(sc_gp(sig.share(), "aborted")) {
+        var r = sc_gp(sig, "reason")
+        if r.tag() != TAG_UNDEF { throw_js_val(r) }
+        var e = new_error_with_stack("This operation was aborted", "")
+        e.set_str("name", JsVal.of_str("AbortError"))
+        throw_js_val(e)
+    }
+}
+
+fn sc_dispose_timer(timer JsVal) void {
+    if is_nullable(timer.share()) || timer.tag() == TAG_UNDEF { return }
+    var d = sc_gp(timer.share(), "dispose")
+    if d.tag() == TAG_FUNC {
+        var _r = sc_call_0(d, timer)
+    }
+}
+
+fn sc_expired(sig JsVal, err JsVal) bool {
+    var reason = timeout_of(sig, JsVal.of_str("session/wait-timeout"))
+    if reason.tag() == TAG_UNDEF { return false }
+    var cur = err
+    var depth = 0
+    while depth < 4 && !is_nullable(cur.share()) && cur.tag() == TAG_OBJECT {
+        if cur.same_ref(reason.share()) { return true }
+        var c = sc_gp(cur, "cause")
+        if c.same_ref(reason.share()) { return true }
+        cur = c
+        depth = depth + 1
+    }
+    return cur.same_ref(reason)
+}
+
+fn sc_compute_wait_action(state JsVal) Str {
+    if sc_gp(state.share(), "pendingInput").arr_len() > 0 { return "input-required" }
+    if sc_bool(sc_gp(state.share(), "running")) { return "continue" }
+    if !sc_bool(sc_gp(state, "active")) { return "idle" }
+    return "check-idle"
+}
+
+fn sc_queue_items(agent JsVal) JsVal {
+    var out = JsVal.of_array()
+    var inbox = sc_gp(agent, "inbox")
+    var nt = sc_gp(inbox.share(), "nextTurn")
+    var i = 0
+    while i < nt.arr_len() {
+        var m = nt.arr_get(i)
+        var it = JsVal.of_object()
+        it.set_str("id", sc_gp(m.share(), "id"))
+        it.set_str("placement", JsVal.of_str("queued"))
+        var src = sc_gp(m.share(), "source")
+        if sc_str(sc_gp(src.share(), "kind")) == "user" && sc_has_own(src.share(), "rpcId") {
+            it.set_str("rpcId", sc_gp(src, "rpcId"))
+        }
+        it.set_str("content", sc_gp(m, "content"))
+        out.arr_push(it)
+        i = i + 1
+    }
+    var ns = sc_gp(inbox, "nextStep")
+    var j = 0
+    while j < ns.arr_len() {
+        var m = ns.arr_get(j)
+        var src = sc_gp(m.share(), "source")
+        var skind = sc_str(sc_gp(src.share(), "kind"))
+        var placement = "context"
+        if skind == "user" { placement = "steering" }
+        var it = JsVal.of_object()
+        it.set_str("id", sc_gp(m.share(), "id"))
+        it.set_str("placement", JsVal.of_str(placement))
+        if skind == "user" && sc_has_own(src.share(), "rpcId") {
+            it.set_str("rpcId", sc_gp(src, "rpcId"))
+        }
+        it.set_str("content", sc_gp(m, "content"))
+        out.arr_push(it)
+        j = j + 1
+    }
+    return out
+}
+
+fn sc_pending_input(ctx_js JsVal, session_id Str) JsVal {
+    var gw = sc_gp(ctx_js, "typertGateway")
+    var list = sc_call_0(sc_gp(gw.share(), "getPendingRemoteEvents"), gw)
+    var seen = JsVal.of_object_null_proto()
+    var out = JsVal.of_array()
+    var i = 0
+    while i < list.arr_len() {
+        var item = list.arr_get(i)
+        var aid = sc_str(sc_gp(item.share(), "agentId"))
+        if aid == session_id {
+            var ev = sc_str(sc_gp(item, "event"))
+            var kind = "other"
+            if ev == "approval/request" { kind = "approval" }
+            else if ev == "user-questions/request" { kind = "question" }
+            if seen.find_own_entry_slot(JsKey.str(kind.clone())) < 0 {
+                seen.set_str(kind.clone(), JsVal.of_bool(true))
+                out.arr_push(JsVal.of_str(kind))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sc_race_2(p1 JsVal, p2 JsVal) JsVal {
+    var wr = promise_with_resolvers()
+    var rst = JsVal.of_object()
+    rst.set_str("settled", JsVal.of_bool(false))
+    rst.set_str("resolve", sc_gp(wr.share(), "resolve"))
+    rst.set_str("reject", sc_gp(wr.share(), "reject"))
+    var _a = promise_then(promise_resolve(p1), sc_mk_cb("race_ok", rst.share()), sc_mk_cb("race_err", rst.share()))
+    var _b = promise_then(promise_resolve(p2), sc_mk_cb("race_ok", rst.share()), sc_mk_cb("race_err", rst))
+    return sc_gp(wr, "promise")
+}
+
+fn sc_read_state_impl(ctrl JsVal, session_id Str, signal JsVal, retried bool) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        sc_throw_if_aborted(signal.share())
+        var ctx_js = sc_gp(ctrl.share(), "ctx")
+        var agents = sc_gp(ctx_js.share(), "agents")
+        var agent = sc_call_1(sc_gp(agents.share(), "get"), agents, JsVal.of_str(session_id.clone()))
+        if agent.tag() != TAG_UNDEF && !is_nullable(agent.share()) {
+            var sess = sc_gp(agent.share(), "session")
+            var header = sc_gp(sess.share(), "header")
+            if sc_gp(header, "cwd").tag() == TAG_UNDEF {
+                var a = JsVal.of_object()
+                a.set_str("kind", JsVal.of_str("session"))
+                a.set_str("sessionId", JsVal.of_str(session_id.clone()))
+                reject_not_found(a)
+            }
+            var out = JsVal.of_object()
+            out.set_str("cursor", JsVal.of_int(sc_i32(sc_gp(sess.share(), "seq")) - 1))
+            out.set_str("active", JsVal.of_bool(true))
+            out.set_str("running", JsVal.of_bool(sc_str(sc_gp(agent.share(), "status")) == "running"))
+            out.set_str("queue", sc_queue_items(agent))
+            out.set_str("pendingInput", sc_pending_input(ctx_js, sc_str(sc_gp(sess, "id"))))
+            return promise_resolve(out)
+        }
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw { return promise_reject(err) }
+
+    var hc = HistoryController { raw: sc_gp(ctrl.share(), "historyController") }
+    var cb_st = JsVal.of_object()
+    cb_st.set_str("ctrl", ctrl.share())
+    cb_st.set_str("sessionId", JsVal.of_str(session_id.clone()))
+    cb_st.set_str("retried", JsVal.of_bool(retried))
+    var op = hc.using_observation(session_id.clone(), false, signal.share(), sc_mk_cb("read_obs_cb", cb_st))
+    var rst = JsVal.of_object()
+    rst.set_str("ctrl", ctrl)
+    rst.set_str("sessionId", JsVal.of_str(session_id))
+    rst.set_str("signal", signal)
+    return promise_then(op, sc_mk_cb("read_obs_after", rst), JsVal.of_undefined())
+}
+
+fn sc_wait_cleanup(wst JsVal, err JsVal, has_err bool) JsVal {
+    var listener = StateListener { raw: sc_gp(wst.share(), "listener") }
+    listener.dispose()
+    var np = sc_gp(wst.share(), "nextPromise")
+    if !is_nullable(np.share()) && np.tag() != TAG_UNDEF {
+        var _sw = promise_then(promise_resolve(np), sc_mk_cb("noop", JsVal.of_undefined()), sc_mk_cb("noop", JsVal.of_undefined()))
+    }
+    var gen = sc_gp(wst.share(), "gen")
+    var rp = promise_resolve(sc_call_0(sc_gp(gen.share(), "return"), gen))
+    var cst = JsVal.of_object()
+    cst.set_str("wst", wst)
+    cst.set_str("err", err)
+    cst.set_str("hasErr", JsVal.of_bool(has_err))
+    return promise_then(
+        promise_then(rp, sc_mk_cb("wait_after_ret", cst.share()), JsVal.of_undefined()),
+        JsVal.of_undefined(),
+        sc_mk_cb("wait_after_ret_err", cst),
+    )
+}
+
+fn sc_wait_step(wst JsVal) JsVal {
+    var np = sc_gp(wst.share(), "nextPromise")
+    var _sw = promise_then(promise_resolve(np.share()), sc_mk_cb("noop", JsVal.of_undefined()), sc_mk_cb("noop", JsVal.of_undefined()))
+    return promise_then(
+        promise_then(promise_resolve(np), sc_mk_cb("wait_got_state", wst.share()), JsVal.of_undefined()),
+        JsVal.of_undefined(),
+        sc_mk_cb("wait_catch", wst),
+    )
+}
+
+fn sc_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" { return JsVal.of_undefined() }
+    if op == "race_ok" {
+        if !sl_bool_sc(sc_gp(st.share(), "settled")) {
+            st.set_str("settled", JsVal.of_bool(true))
+            var _r = sc_call_1(sc_gp(st, "resolve"), JsVal.of_undefined(), sc_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "race_err" {
+        if !sl_bool_sc(sc_gp(st.share(), "settled")) {
+            st.set_str("settled", JsVal.of_bool(true))
+            var _r = sc_call_1(sc_gp(st, "reject"), JsVal.of_undefined(), sc_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "read_obs_cb" {
+        var obs = sc_arg(args, 0)
+        if !sc_bool(sc_gp(st.share(), "retried")) && sc_str(sc_gp(obs.share(), "source")) == "live" {
+            return JsVal.of_undefined()
+        }
+        var header = sc_gp(obs.share(), "header")
+        if sc_gp(header.share(), "cwd").tag() == TAG_UNDEF {
+            var a = JsVal.of_object()
+            a.set_str("kind", JsVal.of_str("session"))
+            a.set_str("sessionId", sc_gp(st.share(), "sessionId"))
+            reject_not_found(a)
+        }
+        var out = JsVal.of_object()
+        out.set_str("cursor", sc_gp(obs, "cursor"))
+        out.set_str("active", JsVal.of_bool(false))
+        out.set_str("running", JsVal.of_bool(false))
+        out.set_str("queue", JsVal.of_null())
+        out.set_str("pendingInput", sc_pending_input(sc_gp(sc_gp(st, "ctrl"), "ctx"), sc_str(sc_gp(header, "id"))))
+        return out
+    }
+    if op == "read_obs_after" {
+        var val = sc_arg(args, 0)
+        sc_throw_if_aborted(sc_gp(st.share(), "signal"))
+        if val.tag() != TAG_UNDEF {
+            return val
+        }
+        return sc_read_state_impl(sc_gp(st.share(), "ctrl"), sc_str(sc_gp(st.share(), "sessionId")), sc_gp(st, "signal"), true)
+    }
+    if op == "listen_read" {
+        return sc_read_state_impl(sc_gp(st.share(), "ctrl"), sc_str(sc_gp(st, "sessionId")), sc_arg(args, 0), false)
+    }
+    if op == "obs_next" {
+        var inner = sc_gp(st, "inner")
+        var p = promise_resolve(sc_call_0(sc_gp(inner.share(), "next"), inner))
+        return promise_then(
+            promise_then(p, sc_mk_cb("obs_unwrap", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            sc_mk_cb("obs_err", st),
+        )
+    }
+    if op == "obs_unwrap" {
+        var r = sc_arg(args, 0)
+        if sc_bool(sc_gp(r.share(), "done")) {
+            var listener = StateListener { raw: sc_gp(st, "listener") }
+            listener.dispose()
+            var d = JsVal.of_object()
+            d.set_str("value", JsVal.of_undefined())
+            d.set_str("done", JsVal.of_bool(true))
+            return d
+        }
+        var o = JsVal.of_object()
+        o.set_str("value", sc_gp(sc_gp(r, "value"), "state"))
+        o.set_str("done", JsVal.of_bool(false))
+        return o
+    }
+    if op == "obs_err" {
+        var listener = StateListener { raw: sc_gp(st, "listener") }
+        listener.dispose()
+        return promise_reject(sc_arg(args, 0))
+    }
+    if op == "obs_ret" {
+        var inner = sc_gp(st.share(), "inner")
+        var rp = promise_resolve(sc_call_0(sc_gp(inner.share(), "return"), inner))
+        return promise_then(
+            promise_then(rp, sc_mk_cb("obs_ret_ok", st.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            sc_mk_cb("obs_err", st),
+        )
+    }
+    if op == "obs_ret_ok" {
+        var listener = StateListener { raw: sc_gp(st, "listener") }
+        listener.dispose()
+        var d = JsVal.of_object()
+        d.set_str("value", JsVal.of_undefined())
+        d.set_str("done", JsVal.of_bool(true))
+        return d
+    }
+    if op == "self_iter" { return _this_arg }
+    if op == "wait_got_state" {
+        var obs_res = sc_arg(args, 0)
+        if sc_bool(sc_gp(obs_res.share(), "done")) {
+            sc_throw_if_aborted(sc_gp(sc_gp(st, "timer"), "signal"))
+            throw_js_val(remote_error_create("session/observation-ended", "Session observation ended before a stopping state", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        var gen = sc_gp(st.share(), "gen")
+        var np = promise_resolve(sc_call_0(sc_gp(gen.share(), "next"), gen))
+        var _sw = promise_then(np.share(), sc_mk_cb("noop", JsVal.of_undefined()), sc_mk_cb("noop", JsVal.of_undefined()))
+        st.set_str("nextPromise", np.share())
+
+        var obs_val = sc_gp(obs_res, "value")
+        var obs_rev = sc_i32(sc_gp(obs_val.share(), "revision"))
+        var listener = StateListener { raw: sc_gp(st.share(), "listener") }
+        if !listener.is_current(obs_rev) {
+            return sc_wait_step(st)
+        }
+        var cur_state = sc_gp(obs_val, "state")
+        st.set_str("currentState", cur_state.share())
+        var action = sc_compute_wait_action(cur_state)
+        if action == "continue" {
+            return sc_wait_step(st)
+        }
+        if action == "input-required" || action == "idle" {
+            st.set_str("reason", JsVal.of_str(action))
+            return sc_wait_cleanup(st, JsVal.of_undefined(), false)
+        }
+        var ctx_js = sc_gp(sc_gp(st.share(), "ctrl"), "ctx")
+        var sid = sc_str(sc_gp(st.share(), "sessionId"))
+        var agents = sc_gp(ctx_js.share(), "agents")
+        var agent = sc_call_1(sc_gp(agents.share(), "get"), agents, JsVal.of_str(sid.clone()))
+        var sessions = sc_gp(ctx_js, "sessions")
+        var sess = sc_call_1(sc_gp(sessions.share(), "get"), sessions, JsVal.of_str(sid))
+        if is_nullable(agent.share()) || agent.tag() == TAG_UNDEF || !sess.same_ref(sc_gp(agent.share(), "session")) {
+            return sc_wait_step(st)
+        }
+        var idle_p = promise_then(promise_resolve(sc_call_0(sc_gp(agent.share(), "whenIdle"), agent.share())), sc_mk_cb("ret_idle", JsVal.of_undefined()), JsVal.of_undefined())
+        var chg_p = promise_then(np, sc_mk_cb("ret_changed", JsVal.of_undefined()), JsVal.of_undefined())
+        var rst = JsVal.of_object()
+        rst.set_str("wst", st)
+        rst.set_str("agent", agent)
+        rst.set_str("rev", JsVal.of_int(obs_rev))
+        return promise_then(
+            promise_then(sc_race_2(idle_p, chg_p), sc_mk_cb("wait_after_race", rst.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            sc_mk_cb("wait_catch_race", rst),
+        )
+    }
+    if op == "ret_idle" { return JsVal.of_str("idle") }
+    if op == "ret_changed" { return JsVal.of_str("state-changed") }
+    if op == "wait_after_race" {
+        var outcome = sc_str(sc_arg(args, 0))
+        var wst = sc_gp(st.share(), "wst")
+        if outcome == "state-changed" {
+            return sc_wait_step(wst)
+        }
+        var rev = sc_i32(sc_gp(st.share(), "rev"))
+        var agent = sc_gp(st, "agent")
+        var listener = StateListener { raw: sc_gp(wst.share(), "listener") }
+        var ctx_js = sc_gp(sc_gp(wst.share(), "ctrl"), "ctx")
+        var sid = sc_str(sc_gp(wst.share(), "sessionId"))
+        var agents = sc_gp(ctx_js.share(), "agents")
+        var cur_ag = sc_call_1(sc_gp(agents.share(), "get"), agents, JsVal.of_str(sid.clone()))
+        var sessions = sc_gp(ctx_js, "sessions")
+        var cur_ss = sc_call_1(sc_gp(sessions.share(), "get"), sessions, JsVal.of_str(sid))
+        if !listener.is_current(rev) || !cur_ag.same_ref(agent.share()) || !cur_ss.same_ref(sc_gp(agent, "session")) {
+            return sc_wait_step(wst)
+        }
+        wst.set_str("reason", JsVal.of_str("idle"))
+        return sc_wait_cleanup(wst, JsVal.of_undefined(), false)
+    }
+    if op == "wait_catch_race" {
+        return sc_dispatch("wait_catch", sc_gp(st, "wst"), JsVal.of_undefined(), args)
+    }
+    if op == "wait_catch" {
+        var err = sc_arg(args, 0)
+        var sig = sc_gp(st.share(), "signal")
+        if sc_bool(sc_gp(sig.share(), "aborted")) {
+            var r = sc_gp(sig, "reason")
+            return sc_wait_cleanup(st, r, true)
+        }
+        if !sc_expired(sc_gp(sc_gp(st.share(), "timer"), "signal"), err.share()) {
+            return sc_wait_cleanup(st, err, true)
+        }
+        return sc_wait_cleanup(st, JsVal.of_undefined(), false)
+    }
+    if op == "wait_after_ret_err" {
+        var wst = sc_gp(st.share(), "wst")
+        sc_dispose_timer(sc_gp(wst, "timer"))
+        return promise_reject(sc_arg(args, 0))
+    }
+    if op == "wait_after_ret" {
+        var wst = sc_gp(st.share(), "wst")
+        sc_dispose_timer(sc_gp(wst.share(), "timer"))
+        if sc_bool(sc_gp(st.share(), "hasErr")) {
+            return promise_reject(sc_gp(st, "err"))
+        }
+        var sig = sc_gp(wst.share(), "signal")
+        sc_throw_if_aborted(sig.share())
+        var cur_state = sc_gp(wst.share(), "currentState")
+        if cur_state.tag() == TAG_UNDEF {
+            throw_js_val(remote_error_create("session/wait-timeout", "No Session state arrived before the wait deadline", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        var hc = HistoryController { raw: sc_gp(sc_gp(wst.share(), "ctrl"), "historyController") }
+        var op_out = hc.assistant_output(
+            sc_str(sc_gp(wst.share(), "sessionId")),
+            sc_i32(sc_gp(wst.share(), "afterSeq")),
+            sc_i32(sc_gp(cur_state.share(), "cursor")),
+            sc_i32(sc_gp(wst.share(), "maxMessages")),
+            sig,
+        )
+        var fst = JsVal.of_object()
+        fst.set_str("reason", sc_gp(wst, "reason"))
+        fst.set_str("state", cur_state)
+        return promise_then(op_out, sc_mk_cb("wait_done", fst), JsVal.of_undefined())
+    }
+    if op == "wait_done" {
+        var out = JsVal.of_object()
+        out.set_str("reason", sc_gp(st.share(), "reason"))
+        out.set_str("state", sc_gp(st, "state"))
+        out.set_str("output", sc_arg(args, 0))
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+fn sl_bool_sc(v JsVal) bool { return sc_bool(v) }
+
+type ScCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ScCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Reads and waits without activating or cancelling Session execution (`StateController`).
+pub type StateController {
+    pub raw JsVal
+
+    static fn create(ctx Context, history_controller HistoryController) StateController {
+        var raw = JsVal.of_object()
+        raw.set_str("ctx", ctx.js_val)
+        raw.set_str("historyController", history_controller.raw)
+        return StateController { raw: raw }
+    }
+
+    fn state(request JsVal, signal JsVal) JsVal {
+        return sc_read_state_impl(.raw.share(), sc_str(sc_gp(request, "sessionId")), signal, false)
+    }
+
+    fn observe_state(request JsVal, signal JsVal) JsVal {
+        var sid = sc_str(sc_gp(request, "sessionId"))
+        var rst = JsVal.of_object()
+        rst.set_str("ctrl", .raw.share())
+        rst.set_str("sessionId", JsVal.of_str(sid.clone()))
+        var ctx_js = sc_gp(.raw.share(), "ctx")
+        var listener = StateListener.create(Context { js_val: ctx_js, root_id: 0 }, sid, signal, sc_mk_cb("listen_read", rst))
+        var inner_src = listener.observe_states(JsVal.of_undefined())
+        var inner = sc_call_0(proxy_get(inner_src.share(), JsKey.sym(sym_async_iterator()), inner_src.share()), inner_src)
+        var ost = JsVal.of_object()
+        ost.set_str("listener", listener.raw)
+        ost.set_str("inner", inner)
+        var iter = JsVal.of_object()
+        iter.set_str("next", sc_mk_cb("obs_next", ost.share()))
+        iter.set_str("return", sc_mk_cb("obs_ret", ost.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), sc_mk_cb("self_iter", ost))
+        return iter
+    }
+
+    fn wait(request JsVal, signal JsVal) JsVal {
+        var timeout_v = sc_gp(request.share(), "timeoutMs")
+        if timeout_v.tag() == TAG_UNDEF { timeout_v = JsVal.of_int(DEFAULT_WAIT_TIMEOUT_MS) }
+        var after_v = sc_gp(request.share(), "afterSeq")
+        if after_v.tag() == TAG_UNDEF { after_v = JsVal.of_int(-1) }
+        var max_v = sc_gp(request.share(), "maxMessages")
+        if max_v.tag() == TAG_UNDEF { max_v = JsVal.of_int(DEFAULT_MAX_MESSAGES) }
+
+        if !sc_is_safe_int(after_v.share()) || sc_num_f64(after_v.share()) < -1.0d || after_v.tag() == TAG_NEG_ZERO {
+            return promise_reject(remote_error_create("gateway/bad-request", "afterSeq must be an integer greater than or equal to -1", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        if !sc_is_safe_int(max_v.share()) || sc_num_f64(max_v.share()) <= 0.0d {
+            return promise_reject(remote_error_create("gateway/bad-request", "maxMessages must be a positive safe integer", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        if !sc_is_safe_int(timeout_v.share()) || sc_num_f64(timeout_v.share()) <= 0.0d || sc_num_f64(timeout_v.share()) > MAX_TIMER_DELAY_MS.to(f64) {
+            return promise_reject(remote_error_create("gateway/bad-request", "timeoutMs must be a positive supported timer delay", JsVal.of_object(), JsVal.of_undefined()))
+        }
+
+        var sid = sc_str(sc_gp(request, "sessionId"))
+        var timer = JsVal.of_undefined()
+        var listener = JsVal.of_undefined()
+        var threw = false
+        var err = JsVal.of_undefined()
+        var wst = JsVal.of_undefined()
+        try {
+            timer = deadline(signal.share(), timeout_v, "session/wait-timeout")
+            var rst = JsVal.of_object()
+            rst.set_str("ctrl", .raw.share())
+            rst.set_str("sessionId", JsVal.of_str(sid.clone()))
+            var ctx_js = sc_gp(.raw.share(), "ctx")
+            var lobj = StateListener.create(Context { js_val: ctx_js, root_id: 0 }, sid.clone(), sc_gp(timer.share(), "signal"), sc_mk_cb("listen_read", rst))
+            listener = lobj.raw.share()
+            var gen_src = lobj.observe_states(JsVal.of_int(1000))
+            var gen = sc_call_0(proxy_get(gen_src.share(), JsKey.sym(sym_async_iterator()), gen_src.share()), gen_src)
+            var np = promise_resolve(sc_call_0(sc_gp(gen.share(), "next"), gen.share()))
+            wst = JsVal.of_object()
+            wst.set_str("ctrl", .raw.share())
+            wst.set_str("sessionId", JsVal.of_str(sid))
+            wst.set_str("signal", signal)
+            wst.set_str("timer", timer.share())
+            wst.set_str("listener", listener.share())
+            wst.set_str("gen", gen)
+            wst.set_str("nextPromise", np)
+            wst.set_str("afterSeq", after_v)
+            wst.set_str("maxMessages", max_v)
+            wst.set_str("currentState", JsVal.of_undefined())
+            wst.set_str("reason", JsVal.of_str("timeout"))
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            if !is_nullable(listener.share()) && listener.tag() != TAG_UNDEF {
+                var lo = StateListener { raw: listener }
+                lo.dispose()
+            }
+            sc_dispose_timer(timer)
+            return promise_reject(err)
+        }
+        return sc_wait_step(wst)
+    }
+}

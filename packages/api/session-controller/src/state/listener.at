@@ -1,0 +1,463 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/state/listener` mirrored from
+// `packages/api/session-controller/src/state/listener.ts`
+// (blob 15633a7cd8604263b7c238af8df07cb717a571a0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Periodic `refreshMs` recheck uses `dsh_timeout.deadline` so virtual time drives refresh
+// deterministically in pure Auto (documented in `state/listener.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use dsh_timeout.index.sym_dispose
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// One complete state with its listener-local revision (`VersionedSessionState`).
+pub type VersionedSessionState {
+    pub raw JsVal
+}
+
+fn sl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sl_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn sl_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn sl_i32(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.is_finite_number() {
+        var r i32 = v.as_f64().to(i32)
+        return r
+    }
+    return 0
+}
+
+fn sl_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn sl_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn sl_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn sl_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn sl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SlCb { op: op, st: st })
+}
+
+fn sl_throw_if_aborted(sig JsVal) void {
+    if sl_bool(sl_gp(sig.share(), "aborted")) {
+        var r = sl_gp(sig, "reason")
+        if r.tag() != TAG_UNDEF { throw_js_val(r) }
+        var e = new_error_with_stack("This operation was aborted", "")
+        e.set_str("name", JsVal.of_str("AbortError"))
+        throw_js_val(e)
+    }
+}
+
+fn sl_step_done() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", JsVal.of_undefined())
+    d.set_str("done", JsVal.of_bool(true))
+    return d
+}
+
+fn sl_step_val(v JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("value", v)
+    d.set_str("done", JsVal.of_bool(false))
+    return d
+}
+
+fn sl_deferred() JsVal {
+    return promise_with_resolvers()
+}
+
+fn sl_dispose_impl(raw JsVal) void {
+    if sl_bool(sl_gp(raw.share(), "closed")) { return }
+    raw.set_str("closed", JsVal.of_bool(true))
+    var cancel = sl_gp(raw.share(), "cancellation")
+    var ab_fn = sl_gp(cancel.share(), "abort")
+    if ab_fn.tag() == TAG_FUNC {
+        var _a = sl_call_0(ab_fn, cancel)
+    }
+    var res = sl_gp(raw.share(), "resolver")
+    var rfn = sl_gp(res.share(), "resolve")
+    if rfn.tag() == TAG_FUNC {
+        var _r = sl_call_0(rfn, JsVal.of_undefined())
+    }
+    var disps = sl_gp(raw.share(), "disposes")
+    raw.set_str("disposes", JsVal.of_array())
+    var i = disps.arr_len() - 1
+    while i >= 0 {
+        var d = disps.arr_get(i)
+        if d.tag() == TAG_FUNC {
+            var _d = sl_call_0(d, JsVal.of_undefined())
+        }
+        i = i - 1
+    }
+}
+
+fn sl_is_current_impl(raw JsVal, rev int) bool {
+    return !sl_bool(sl_gp(raw.share(), "closed")) && rev == sl_i32(sl_gp(raw, "revision"))
+}
+
+fn sl_notify_id(raw JsVal, id JsVal) void {
+    if sl_bool(sl_gp(raw.share(), "closed")) { return }
+    if sl_str(id) != sl_str(sl_gp(raw.share(), "target")) { return }
+    var rev = sl_i32(sl_gp(raw.share(), "revision")) + 1
+    raw.set_str("revision", JsVal.of_int(rev))
+    var old = sl_gp(raw.share(), "resolver")
+    raw.set_str("resolver", sl_deferred())
+    var rfn = sl_gp(old, "resolve")
+    if rfn.tag() == TAG_FUNC {
+        var _r = sl_call_0(rfn, JsVal.of_undefined())
+    }
+}
+
+fn sl_race_2(p1 JsVal, p2 JsVal) JsVal {
+    var wr = promise_with_resolvers()
+    var rst = JsVal.of_object()
+    rst.set_str("settled", JsVal.of_bool(false))
+    rst.set_str("resolve", sl_gp(wr.share(), "resolve"))
+    rst.set_str("reject", sl_gp(wr.share(), "reject"))
+    var _a = promise_then(promise_resolve(p1), sl_mk_cb("race_ok", rst.share()), sl_mk_cb("race_err", rst.share()))
+    var _b = promise_then(promise_resolve(p2), sl_mk_cb("race_ok", rst.share()), sl_mk_cb("race_err", rst))
+    return sl_gp(wr, "promise")
+}
+
+fn sl_dispose_timer(timer JsVal) void {
+    if is_nullable(timer.share()) || timer.tag() == TAG_UNDEF { return }
+    var d = sl_gp(timer.share(), "dispose")
+    if d.tag() == TAG_FUNC {
+        var _r = sl_call_0(d, timer)
+    }
+}
+
+fn sl_begin_read(ist JsVal) JsVal {
+    var raw = sl_gp(ist.share(), "listener")
+    var cur_rev = sl_i32(sl_gp(raw.share(), "revision"))
+    if !sl_is_current_impl(raw.share(), cur_rev) {
+        ist.set_str("done", JsVal.of_bool(true))
+        sl_dispose_impl(raw)
+        return promise_resolve(sl_step_done())
+    }
+    ist.set_str("lastRevision", JsVal.of_int(cur_rev))
+    var read_fn = sl_gp(raw.share(), "readState")
+    var sig = sl_gp(raw.share(), "signal")
+    var threw = false
+    var err = JsVal.of_undefined()
+    var rp = JsVal.of_undefined()
+    try {
+        rp = promise_resolve(sl_call_1(read_fn, JsVal.of_undefined(), sig))
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        ist.set_str("done", JsVal.of_bool(true))
+        sl_dispose_impl(raw)
+        return promise_reject(err)
+    }
+    return promise_then(
+        promise_then(rp, sl_mk_cb("obs_read_ok", ist.share()), JsVal.of_undefined()),
+        JsVal.of_undefined(),
+        sl_mk_cb("obs_read_err", ist),
+    )
+}
+
+fn sl_obs_next(ist JsVal) JsVal {
+    if sl_bool(sl_gp(ist.share(), "done")) {
+        return promise_resolve(sl_step_done())
+    }
+    var raw = sl_gp(ist.share(), "listener")
+    if sl_bool(sl_gp(raw.share(), "closed")) {
+        ist.set_str("done", JsVal.of_bool(true))
+        sl_dispose_impl(raw)
+        return promise_resolve(sl_step_done())
+    }
+    var last_rev = sl_i32(sl_gp(ist.share(), "lastRevision"))
+    var cur_rev = sl_i32(sl_gp(raw.share(), "revision"))
+    if last_rev == cur_rev {
+        var wait_p = sl_gp(sl_gp(raw.share(), "resolver"), "promise")
+        var refresh = sl_gp(ist.share(), "refreshMs")
+        if refresh.tag() == TAG_UNDEF {
+            return promise_then(promise_resolve(wait_p), sl_mk_cb("obs_after_wait", ist), JsVal.of_undefined())
+        }
+        var timer = deadline(sl_gp(raw, "signal"), refresh, "state-refresh")
+        var t_sig = sl_gp(timer.share(), "signal")
+        var t_wr = promise_with_resolvers()
+        var add_fn = sl_gp(t_sig.share(), "addEventListener")
+        if sl_bool(sl_gp(t_sig.share(), "aborted")) {
+            var _r = sl_call_0(sl_gp(t_wr.share(), "resolve"), JsVal.of_undefined())
+        } else if add_fn.tag() == TAG_FUNC {
+            var once = JsVal.of_object()
+            once.set_str("once", JsVal.of_bool(true))
+            var _a = sl_call_3(add_fn, t_sig, JsVal.of_str("abort"), sl_gp(t_wr.share(), "resolve"), once)
+        }
+        var tst = JsVal.of_object()
+        tst.set_str("ist", ist)
+        tst.set_str("timer", timer)
+        var raced = sl_race_2(wait_p, sl_gp(t_wr, "promise"))
+        return promise_then(
+            promise_then(raced, sl_mk_cb("obs_after_timer_ok", tst.share()), JsVal.of_undefined()),
+            JsVal.of_undefined(),
+            sl_mk_cb("obs_after_timer_err", tst),
+        )
+    }
+    return sl_begin_read(ist)
+}
+
+fn sl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" { return this_arg }
+    if op == "race_ok" {
+        if !sl_bool(sl_gp(st.share(), "settled")) {
+            st.set_str("settled", JsVal.of_bool(true))
+            var _r = sl_call_1(sl_gp(st, "resolve"), JsVal.of_undefined(), sl_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "race_err" {
+        if !sl_bool(sl_gp(st.share(), "settled")) {
+            st.set_str("settled", JsVal.of_bool(true))
+            var _r = sl_call_1(sl_gp(st, "reject"), JsVal.of_undefined(), sl_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "close" { sl_dispose_impl(st); return JsVal.of_undefined() }
+    if op == "rm_abort" {
+        var sig = sl_gp(st.share(), "signal")
+        var rm = sl_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = sl_call_2(rm, sig, JsVal.of_str("abort"), sl_gp(st, "onAbort"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" { return sl_mk_cb("close", st) }
+    if op == "call_dispose" {
+        if st.tag() == TAG_FUNC {
+            var _r = sl_call_0(st, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_session" {
+        sl_notify_id(st, sl_gp(sl_arg(args, 0), "id"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent" {
+        sl_notify_id(st, sl_gp(sl_gp(sl_arg(args, 0), "agent"), "id"))
+        return JsVal.of_undefined()
+    }
+    if op == "is_current" {
+        return JsVal.of_bool(sl_is_current_impl(st, sl_i32(sl_arg(args, 0))))
+    }
+    if op == "dispose" { sl_dispose_impl(st); return JsVal.of_undefined() }
+    if op == "observe_states" {
+        var ist = JsVal.of_object()
+        ist.set_str("listener", st)
+        ist.set_str("refreshMs", sl_arg(args, 0))
+        ist.set_str("lastRevision", JsVal.of_int(-1))
+        ist.set_str("done", JsVal.of_bool(false))
+        var iter = JsVal.of_object()
+        iter.set_str("next", sl_mk_cb("obs_next", ist.share()))
+        iter.set_str("return", sl_mk_cb("obs_return", ist.share()))
+        iter.set_prop(JsKey.sym(sym_async_iterator()), sl_mk_cb("self_iter", ist))
+        return iter
+    }
+    if op == "obs_next" { return sl_obs_next(st) }
+    if op == "obs_after_wait" { return sl_begin_read(st) }
+    if op == "obs_after_timer_ok" {
+        sl_dispose_timer(sl_gp(st.share(), "timer"))
+        var ist = sl_gp(st, "ist")
+        var raw = sl_gp(ist.share(), "listener")
+        var last_rev = sl_i32(sl_gp(ist.share(), "lastRevision"))
+        if sl_is_current_impl(raw.share(), last_rev) {
+            var next_rev = sl_i32(sl_gp(raw.share(), "revision")) + 1
+            raw.set_str("revision", JsVal.of_int(next_rev))
+            var old = sl_gp(raw.share(), "resolver")
+            raw.set_str("resolver", sl_deferred())
+            var rfn = sl_gp(old, "resolve")
+            if rfn.tag() == TAG_FUNC {
+                var _r = sl_call_0(rfn, JsVal.of_undefined())
+            }
+        }
+        return sl_begin_read(ist)
+    }
+    if op == "obs_after_timer_err" {
+        sl_dispose_timer(sl_gp(st.share(), "timer"))
+        var ist = sl_gp(st, "ist")
+        ist.set_str("done", JsVal.of_bool(true))
+        sl_dispose_impl(sl_gp(ist, "listener"))
+        return promise_reject(sl_arg(args, 0))
+    }
+    if op == "obs_read_ok" {
+        var raw = sl_gp(st.share(), "listener")
+        var last_rev = sl_i32(sl_gp(st.share(), "lastRevision"))
+        if sl_is_current_impl(raw, last_rev) {
+            var v = JsVal.of_object()
+            v.set_str("state", sl_arg(args, 0))
+            v.set_str("revision", JsVal.of_int(last_rev))
+            return sl_step_val(v)
+        }
+        return sl_obs_next(st)
+    }
+    if op == "obs_read_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        sl_dispose_impl(sl_gp(st, "listener"))
+        return promise_reject(sl_arg(args, 0))
+    }
+    if op == "obs_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        sl_dispose_impl(sl_gp(st, "listener"))
+        return promise_resolve(sl_step_done())
+    }
+    return JsVal.of_undefined()
+}
+
+type SlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Coalesces Session/Agent invalidations with local revisions (`StateListener`).
+pub type StateListener {
+    pub raw JsVal
+
+    static fn create(ctx Context, target Str, signal JsVal, read_state JsVal) StateListener {
+        sl_throw_if_aborted(signal.share())
+        var cancellation = create_abort_controller()
+        var sigs = List<JsVal>.new()
+        sigs.push(signal.share())
+        sigs.push(sl_gp(cancellation.share(), "signal"))
+        var combined = abort_signal_any(sigs)
+
+        var raw = JsVal.of_object()
+        raw.set_str("target", JsVal.of_str(target))
+        raw.set_str("cancellation", cancellation)
+        raw.set_str("signal", combined)
+        raw.set_str("readState", read_state)
+        raw.set_str("revision", JsVal.of_int(0))
+        raw.set_str("resolver", sl_deferred())
+        raw.set_str("closed", JsVal.of_bool(false))
+        raw.set_str("disposes", JsVal.of_array())
+
+        var close_cb = sl_mk_cb("close", raw.share())
+        var add_fn = sl_gp(signal.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var once = JsVal.of_object()
+            once.set_str("once", JsVal.of_bool(true))
+            var _a = sl_call_3(add_fn, signal.share(), JsVal.of_str("abort"), close_cb.share(), once)
+        }
+        var rm_st = JsVal.of_object()
+        rm_st.set_str("signal", signal)
+        rm_st.set_str("onAbort", close_cb)
+        sl_gp(raw.share(), "disposes").arr_push(sl_mk_cb("rm_abort", rm_st))
+
+        var ctx_js = ctx.js_val
+        var on_fn = sl_gp(ctx_js.share(), "on")
+        var opts = JsVal.of_object()
+        opts.set_str("global", JsVal.of_bool(true))
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            var on_s = sl_mk_cb("on_session", raw.share())
+            var on_a = sl_mk_cb("on_agent", raw.share())
+            var d1 = sl_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("session/event"), on_s.share(), opts.share())
+            sl_gp(raw.share(), "disposes").arr_push(d1)
+            var d2 = sl_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("session/created"), on_s.share(), opts.share())
+            sl_gp(raw.share(), "disposes").arr_push(d2)
+            var d3 = sl_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("session/disposed"), on_s, opts.share())
+            sl_gp(raw.share(), "disposes").arr_push(d3)
+            var d4 = sl_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/status"), on_a.share(), opts.share())
+            sl_gp(raw.share(), "disposes").arr_push(d4)
+            var d5 = sl_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/created"), on_a.share(), opts.share())
+            sl_gp(raw.share(), "disposes").arr_push(d5)
+            var d6 = sl_call_3(on_fn, ctx_js.share(), JsVal.of_str("agent/disposed"), on_a, opts)
+            sl_gp(raw.share(), "disposes").arr_push(d6)
+            var ef = sl_gp(ctx_js.share(), "effect")
+            if ef.tag() == TAG_FUNC {
+                var ed = sl_call_2(ef, ctx_js, sl_mk_cb("effect_setup", raw.share()), JsVal.of_str("session-controller.state-listener"))
+                sl_gp(raw.share(), "disposes").arr_push(sl_mk_cb("call_dispose", ed))
+            }
+        } catch m {
+            err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            sl_dispose_impl(raw)
+            throw_js_val(err)
+        }
+
+        raw.set_str("isCurrent", sl_mk_cb("is_current", raw.share()))
+        raw.set_str("observeStates", sl_mk_cb("observe_states", raw.share()))
+        raw.set_prop(JsKey.sym(sym_dispose()), sl_mk_cb("dispose", raw.share()))
+        return StateListener { raw: raw }
+    }
+
+    fn is_current(rev int) bool { return sl_is_current_impl(.raw.share(), rev) }
+    fn observe_states(refresh_ms JsVal) JsVal {
+        var a = List<JsVal>.new()
+        a.push(refresh_ms.move)
+        return sl_dispatch("observe_states", .raw.share(), JsVal.of_undefined(), a)
+    }
+    fn dispose() void { sl_dispose_impl(.raw.share()) }
+}
