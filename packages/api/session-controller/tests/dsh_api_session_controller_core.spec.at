@@ -1,0 +1,1120 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
+use dsh_typert_protocol.index.remote_error_of
+use dsh_fs.types.fs_error_create
+use dsh_api_session_controller.archived_session_gate.archived_session_gate_plugin
+use dsh_api_session_controller.archived_session_gate.under_archived_session
+use dsh_api_session_controller.assistant_stream.SessionAssistantStreamAccumulator
+use dsh_api_session_controller.catalog.build_model_catalog
+use dsh_api_session_controller.catalog.has_provider_api_key
+use dsh_api_session_controller.catalog.model_available
+use dsh_api_session_controller.continuation.continuation_projection_definition
+use dsh_api_session_controller.control.SessionControlController
+use dsh_api_session_controller.file_references.SessionFileReferences
+use dsh_api_session_controller.file_references.js_session_file_references_ctor
+use dsh_api_session_controller.file_references.js_session_file_references_proto
+use dsh_api_session_controller.history.DEFAULT_MAX_MESSAGES
+use dsh_api_session_controller.history.address_id
+use dsh_api_session_controller.history.entry_for
+use dsh_api_session_controller.history.page_records
+use dsh_api_session_controller.history.paginate
+use dsh_api_session_controller.history.reject_not_found
+use dsh_api_session_controller.history.validate_address
+use dsh_api_session_controller.history.validate_history_window
+use dsh_api_session_controller.media_references.session_media_references_plugin
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn t_emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn t_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn t_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn t_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn t_err_code(err JsVal) Str {
+    var re = remote_error_of(err.share())
+    if re.tag() != TAG_UNDEF && !is_nullable(re.share()) {
+        return t_str(t_gp(re, "code"))
+    }
+    if err.tag() == TAG_OBJECT {
+        var c = t_gp(err.share(), "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        var m = t_gp(err.share(), "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if err.tag() == TAG_STR { return err.as_str() }
+    return ""
+}
+
+fn t_err_name(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var n = t_gp(err, "name")
+        if n.tag() == TAG_STR { return n.as_str() }
+    }
+    return ""
+}
+
+fn t_settle_box() JsVal {
+    var b = JsVal.of_object()
+    b.set_str("done", JsVal.of_bool(false))
+    b.set_str("ok", JsVal.of_bool(false))
+    b.set_str("val", JsVal.of_undefined())
+    return b
+}
+
+fn t_await(p JsVal) JsVal {
+    var box = t_settle_box()
+    var _p = promise_then(
+        promise_then(promise_resolve(p), t_mk_cb("box_ok", box.share()), JsVal.of_undefined()),
+        JsVal.of_undefined(),
+        t_mk_cb("box_err", box.share()),
+    )
+    drain_microtasks()
+    return box
+}
+
+fn t_unwrap(box JsVal) JsVal {
+    if !t_bool(t_gp(box.share(), "done")) {
+        print("FATAL: promise did not settle")
+        return JsVal.of_undefined()
+    }
+    if !t_bool(t_gp(box.share(), "ok")) {
+        print("FATAL: unexpected rejection " + t_err_code(t_gp(box.share(), "val")))
+        return JsVal.of_undefined()
+    }
+    return t_gp(box, "val")
+}
+
+fn t_catch_code_async(p JsVal) Str {
+    var b = t_await(p)
+    if t_bool(t_gp(b.share(), "ok")) {
+        return "NO_ERR"
+    }
+    return t_err_code(t_gp(b, "val"))
+}
+
+fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("val", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "sess_get" {
+        var id = t_str(t_arg(args, 0))
+        return t_gp(st, id)
+    }
+    if op == "ctx_on" {
+        var ev = t_str(t_arg(args, 0))
+        var fn_v = t_arg(args, 1)
+        var arr = t_gp(st.share(), ev.clone())
+        if arr.tag() == TAG_UNDEF {
+            arr = JsVal.of_array()
+            st.set_str(ev, arr.share())
+        }
+        arr.arr_push(fn_v)
+        return JsVal.of_undefined()
+    }
+    if op == "allow_next" {
+        var o = JsVal.of_object()
+        o.set_str("kind", JsVal.of_str("allow"))
+        return promise_resolve(o)
+    }
+    if op == "llm_list_providers" {
+        var arr = JsVal.of_array()
+        var p1 = JsVal.of_object()
+        p1.set_str("id", JsVal.of_str("ds"))
+        p1.set_str("name", JsVal.of_str("DeepSeek"))
+        arr.arr_push(p1)
+        var p2 = JsVal.of_object()
+        p2.set_str("id", JsVal.of_str("empty"))
+        p2.set_str("name", JsVal.of_str("Empty"))
+        arr.arr_push(p2)
+        var p3 = JsVal.of_object()
+        p3.set_str("id", JsVal.of_str("boom"))
+        p3.set_str("name", JsVal.of_str("Boom"))
+        arr.arr_push(p3)
+        return arr
+    }
+    if op == "llm_list_models" {
+        var pid = t_str(t_arg(args, 0))
+        if pid == "ds" {
+            var arr = JsVal.of_array()
+            var m = JsVal.of_object()
+            m.set_str("id", JsVal.of_str("m1"))
+            m.set_str("name", JsVal.of_str("Model 1"))
+            m.set_str("description", JsVal.of_str("fast"))
+            m.set_str("badge", JsVal.of_str("new"))
+            arr.arr_push(m)
+            return promise_resolve(arr)
+        }
+        if pid == "empty" {
+            return promise_resolve(JsVal.of_array())
+        }
+        return promise_reject(new_error_with_stack("provider down", ""))
+    }
+    if op == "llm_resolve_model" {
+        var e1 = JsVal.of_object()
+        e1.set_str("id", JsVal.of_str("low"))
+        e1.set_str("name", JsVal.of_str("Low"))
+        e1.set_str("description", JsVal.of_str("quick"))
+        var e2 = JsVal.of_object()
+        e2.set_str("id", JsVal.of_str("high"))
+        e2.set_str("name", JsVal.of_str("High"))
+        var effs = JsVal.of_array()
+        effs.arr_push(e1)
+        effs.arr_push(e2)
+        var r = JsVal.of_object()
+        r.set_str("efforts", effs)
+        r.set_str("defaultEffort", JsVal.of_str("low"))
+        var out = JsVal.of_object()
+        out.set_str("reasoning", r)
+        return promise_resolve(out)
+    }
+    if op == "llm_list_configurable" {
+        var arr = JsVal.of_array()
+        var c1 = JsVal.of_object()
+        c1.set_str("provider", JsVal.of_str("deepseek-account"))
+        c1.set_str("settingsNs", JsVal.of_str("acct"))
+        var sp1 = JsVal.of_array()
+        sp1.arr_push(JsVal.of_str("acct"))
+        c1.set_str("settingsPath", sp1)
+        arr.arr_push(c1)
+
+        var c2 = JsVal.of_object()
+        c2.set_str("provider", JsVal.of_str("openai"))
+        c2.set_str("settingsNs", JsVal.of_str("llm"))
+        var sp2 = JsVal.of_array()
+        sp2.arr_push(JsVal.of_str("providers"))
+        sp2.arr_push(JsVal.of_str("openai"))
+        c2.set_str("settingsPath", sp2)
+        arr.arr_push(c2)
+
+        var c3 = JsVal.of_object()
+        c3.set_str("provider", JsVal.of_str("anthropic"))
+        c3.set_str("settingsNs", JsVal.of_str("llm"))
+        var sp3 = JsVal.of_array()
+        sp3.arr_push(JsVal.of_str("providers"))
+        sp3.arr_push(JsVal.of_str("anthropic"))
+        c3.set_str("settingsPath", sp3)
+        arr.arr_push(c3)
+        return arr
+    }
+    if op == "def_sel" {
+        var o = JsVal.of_object()
+        o.set_str("provider", JsVal.of_str("ds"))
+        o.set_str("model", JsVal.of_str("m1"))
+        return o
+    }
+    if op == "settings_describe" {
+        var arr = JsVal.of_array()
+        var n1 = JsVal.of_object()
+        n1.set_str("ns", JsVal.of_str("acct"))
+        var a1 = JsVal.of_object()
+        var ai1 = JsVal.of_object()
+        ai1.set_str("apiKeyEnv", JsVal.of_str("ACCT_KEY"))
+        a1.set_str("acct", ai1)
+        n1.set_str("value", a1)
+        arr.arr_push(n1)
+
+        var n2 = JsVal.of_object()
+        n2.set_str("ns", JsVal.of_str("llm"))
+        var l2 = JsVal.of_object()
+        var provs = JsVal.of_object()
+        var oa = JsVal.of_object()
+        oa.set_str("apiKeyEnv", JsVal.of_str("OPENAI_KEY"))
+        var ant = JsVal.of_object()
+        ant.set_str("apiKeyEnv", JsVal.of_str("ANT_KEY"))
+        provs.set_str("openai", oa)
+        provs.set_str("anthropic", ant)
+        l2.set_str("providers", provs)
+        n2.set_str("value", l2)
+        arr.arr_push(n2)
+        return arr
+    }
+    if op == "cred_desc" {
+        var ref_s = t_str(t_arg(args, 0))
+        var o = JsVal.of_object()
+        o.set_str("configured", JsVal.of_bool(ref_s == "ANT_KEY"))
+        return promise_resolve(o)
+    }
+    if op == "cred_desc_false" {
+        var o = JsVal.of_object()
+        o.set_str("configured", JsVal.of_bool(false))
+        return promise_resolve(o)
+    }
+    if op == "cat_get" {
+        var k = t_str(t_arg(args, 0))
+        return t_gp(st, k)
+    }
+    if op == "cat_get_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "ctl_list" {
+        var s = JsVal.of_object()
+        s.set_str("id", JsVal.of_str("s1"))
+        var arr = JsVal.of_array()
+        arr.arr_push(s)
+        return arr
+    }
+    if op == "ctl_snap" {
+        var vals = JsVal.of_object()
+        vals.set_str("title", JsVal.of_str("demo"))
+        var o = JsVal.of_object()
+        o.set_str("asOfSeq", JsVal.of_int(4))
+        o.set_str("values", vals)
+        return o
+    }
+    if op == "ctl_on_changed" {
+        st.set_str("onChanged", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ctl_effect" {
+        var setup = t_arg(args, 0)
+        var d = t_call_0(setup, JsVal.of_undefined())
+        st.set_str("dispose", d)
+        return JsVal.of_undefined()
+    }
+    if op == "fr_list" {
+        var ag = t_arg(args, 0)
+        var q = t_arg(args, 1)
+        var sig = t_arg(args, 2)
+        var rec = JsVal.of_object()
+        rec.set_str("agentId", t_gp(ag, "id"))
+        rec.set_str("query", q.share())
+        rec.set_str("aborted", t_gp(sig, "aborted"))
+        st.arr_push(rec)
+        var cand = JsVal.of_object()
+        cand.set_str("path", JsVal.of_str("src/" + t_str(q) + ".ts"))
+        cand.set_str("kind", JsVal.of_str("file"))
+        var out = JsVal.of_array()
+        out.arr_push(cand)
+        return promise_resolve(out)
+    }
+    if op == "mr_register" {
+        st.set_str("routeSpec", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "mr_effect" {
+        var setup = t_arg(args, 0)
+        return t_call_0(setup, JsVal.of_undefined())
+    }
+    if op == "mr_resolve" {
+        var p = t_str(t_arg(args, 0))
+        if p == "/err/sandbox" {
+            return promise_reject(fs_error_create("denied", "FS_SANDBOX_DENIED", JsVal.of_undefined()))
+        }
+        if p == "/err/abort" {
+            return promise_reject(fs_error_create("aborted", "FS_ABORTED", JsVal.of_undefined()))
+        }
+        if p == "/err/raw" {
+            return promise_reject(new_error_with_stack("boom", ""))
+        }
+        var t = JsVal.of_object()
+        t.set_str("displayPath", JsVal.of_str(p.clone()))
+        t.set_str("key", JsVal.of_str(p))
+        return promise_resolve(t)
+    }
+    if op == "mr_stat" {
+        var key = t_str(t_gp(t_arg(args, 0), "key"))
+        if key == "/missing" { return promise_resolve(JsVal.of_undefined()) }
+        if key == "/dir" {
+            var o = JsVal.of_object()
+            o.set_str("type", JsVal.of_str("directory"))
+            o.set_str("size", JsVal.of_int(0))
+            o.set_str("version", JsVal.of_str("v1"))
+            return promise_resolve(o)
+        }
+        if key == "/big" {
+            var o = JsVal.of_object()
+            o.set_str("type", JsVal.of_str("file"))
+            o.set_str("size", JsVal.of_int(101))
+            o.set_str("version", JsVal.of_str("v1"))
+            return promise_resolve(o)
+        }
+        if key == "/img/a.png" {
+            var o = JsVal.of_object()
+            o.set_str("type", JsVal.of_str("file"))
+            o.set_str("size", JsVal.of_int(3))
+            o.set_str("version", JsVal.of_str("v42"))
+            return promise_resolve(o)
+        }
+        var o = JsVal.of_object()
+        o.set_str("type", JsVal.of_str("file"))
+        o.set_str("size", JsVal.of_int(2))
+        o.set_str("version", JsVal.of_str("v1"))
+        return promise_resolve(o)
+    }
+    if op == "mr_read_bytes" {
+        var b = JsVal.of_array()
+        b.arr_push(JsVal.of_int(1))
+        b.arr_push(JsVal.of_int(2))
+        b.arr_push(JsVal.of_int(3))
+        return promise_resolve(b)
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn t_mk_sess(id Str, origin Str, parent Str) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("id", JsVal.of_str(id))
+    h.set_str("origin", JsVal.of_str(origin))
+    if parent.len() > 0 {
+        h.set_str("parentSession", JsVal.of_str(parent))
+    }
+    var s = JsVal.of_object()
+    s.set_str("header", h)
+    return s
+}
+
+fn t_agent_of(sess JsVal) JsVal {
+    var a = JsVal.of_object()
+    a.set_str("session", sess)
+    return a
+}
+
+fn t_ev_user(seq int, surface_op Str, src_kind Str, content_len int) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str(src_kind))
+    var content = JsVal.of_array()
+    var i = 0
+    while i < content_len {
+        content.arr_push(JsVal.of_str("x"))
+        i = i + 1
+    }
+    var data = JsVal.of_object()
+    data.set_str("source", src)
+    data.set_str("content", content)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("surfaceOp", JsVal.of_str(surface_op))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn t_ev_turn_end(seq int, err_code Str) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("code", JsVal.of_str(err_code))
+    var reason = JsVal.of_object()
+    reason.set_str("kind", JsVal.of_str("error"))
+    reason.set_str("error", err)
+    var data = JsVal.of_object()
+    data.set_str("reason", reason)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("turn/end"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn t_mr_req(method Str, url Str) JsVal {
+    var ac = create_abort_controller()
+    var r = JsVal.of_object()
+    r.set_str("method", JsVal.of_str(method))
+    r.set_str("url", JsVal.of_str(url))
+    r.set_str("signal", t_gp(ac, "signal"))
+    return r
+}
+
+fn case_1() void {
+    var cid = "case_1_gate_and_assistant_stream"
+    var sess_map = JsVal.of_object()
+    var s_arch = t_mk_sess("s-arch", "user", "")
+    var s_live = t_mk_sess("s-live", "user", "")
+    var s_sub_arch = t_mk_sess("s-sub-arch", "subagent", "s-arch")
+    var s_sub_miss = t_mk_sess("s-sub-miss", "subagent", "s-gone")
+    var s_fork = t_mk_sess("s-fork", "fork", "s-arch")
+    var s_cyc_a = t_mk_sess("s-cyc-a", "subagent", "s-cyc-b")
+    var s_cyc_b = t_mk_sess("s-cyc-b", "subagent", "s-cyc-a")
+    sess_map.set_str("s-arch", s_arch.share())
+    sess_map.set_str("s-live", s_live.share())
+    sess_map.set_str("s-sub-arch", s_sub_arch.share())
+    sess_map.set_str("s-sub-miss", s_sub_miss.share())
+    sess_map.set_str("s-fork", s_fork.share())
+    sess_map.set_str("s-cyc-a", s_cyc_a.share())
+    sess_map.set_str("s-cyc-b", s_cyc_b.share())
+
+    var arch_ids = JsVal.of_array()
+    arch_ids.arr_push(JsVal.of_str("s-arch"))
+    arch_ids.arr_push(JsVal.of_str("s-gone"))
+    var wr = JsVal.of_object()
+    wr.set_str("archivedSessionIds", arch_ids)
+    var sessions = JsVal.of_object()
+    sessions.set_str("get", t_mk_cb("sess_get", sess_map))
+    var listeners = JsVal.of_object()
+    var ctx_js = JsVal.of_object()
+    ctx_js.set_str("workspaceRegistry", wr)
+    ctx_js.set_str("sessions", sessions)
+    ctx_js.set_str("on", t_mk_cb("ctx_on", listeners.share()))
+    var ctx = Context { js_val: ctx_js.share(), root_id: 0 }
+
+    var r_direct = under_archived_session(Context { js_val: ctx_js.share(), root_id: 0 }, t_agent_of(s_arch))
+    var r_live = under_archived_session(Context { js_val: ctx_js.share(), root_id: 0 }, t_agent_of(s_live.share()))
+    var r_sub_arch = under_archived_session(Context { js_val: ctx_js.share(), root_id: 0 }, t_agent_of(s_sub_arch.share()))
+    var r_sub_miss = under_archived_session(Context { js_val: ctx_js.share(), root_id: 0 }, t_agent_of(s_sub_miss))
+    var r_fork = under_archived_session(Context { js_val: ctx_js.share(), root_id: 0 }, t_agent_of(s_fork))
+    var r_cyc = under_archived_session(ctx, t_agent_of(s_cyc_a))
+
+    var gate = archived_session_gate_plugin()
+    var _ga = t_call_1(t_gp(gate.share(), "apply"), gate.share(), ctx_js)
+    var hook = t_gp(listeners, "agent/pre-step").arr_get(0)
+    var p_rej_in = JsVal.of_object()
+    p_rej_in.set_str("agent", t_agent_of(s_sub_arch))
+    var p_rej = t_unwrap(t_await(t_call_2(hook.share(), JsVal.of_undefined(), p_rej_in, t_mk_cb("allow_next", JsVal.of_undefined()))))
+    var p_allow_in = JsVal.of_object()
+    p_allow_in.set_str("agent", t_agent_of(s_live))
+    var p_allow = t_unwrap(t_await(t_call_2(hook, JsVal.of_undefined(), p_allow_in, t_mk_cb("allow_next", JsVal.of_undefined()))))
+
+    var d1 = JsVal.of_object()
+    d1.set_str("name", t_gp(gate.share(), "name"))
+    d1.set_str("inject", t_gp(gate, "inject"))
+    d1.set_str("direct", JsVal.of_bool(r_direct))
+    d1.set_str("live", JsVal.of_bool(r_live))
+    d1.set_str("subArch", JsVal.of_bool(r_sub_arch))
+    d1.set_str("subMiss", JsVal.of_bool(r_sub_miss))
+    d1.set_str("fork", JsVal.of_bool(r_fork))
+    d1.set_str("cyc", JsVal.of_bool(r_cyc))
+    d1.set_str("hookRej", t_gp(p_rej, "kind"))
+    d1.set_str("hookAllow", t_gp(p_allow, "kind"))
+    t_emit(cid, 1, "gate", d1)
+
+    // Step 2: assistant-stream
+    var acc = SessionAssistantStreamAccumulator.create()
+    var s0 = acc.snapshot()
+    var f_start1 = JsVal.of_object()
+    f_start1.set_str("type", JsVal.of_str("start"))
+    f_start1.set_str("revision", JsVal.of_int(1))
+    f_start1.set_str("attemptId", JsVal.of_str("att-1"))
+    f_start1.set_str("turn", JsVal.of_int(1))
+    f_start1.set_str("step", JsVal.of_int(2))
+    acc.accept(f_start1, JsVal.of_int(7))
+    var s1 = acc.snapshot()
+
+    var ch1 = JsVal.of_object()
+    ch1.set_str("type", JsVal.of_str("text-delta"))
+    ch1.set_str("index", JsVal.of_int(0))
+    ch1.set_str("text", JsVal.of_str("hi"))
+    var f_ch1 = JsVal.of_object()
+    f_ch1.set_str("type", JsVal.of_str("chunk"))
+    f_ch1.set_str("revision", JsVal.of_int(2))
+    f_ch1.set_str("attemptId", JsVal.of_str("att-1"))
+    f_ch1.set_str("index", JsVal.of_int(0))
+    f_ch1.set_str("time", JsVal.of_int(100))
+    f_ch1.set_str("chunk", ch1)
+    acc.accept(f_ch1, JsVal.of_int(7))
+    var s2a = acc.snapshot()
+    var s2b = acc.snapshot()
+
+    var ch_gap = JsVal.of_object()
+    ch_gap.set_str("type", JsVal.of_str("text-delta"))
+    ch_gap.set_str("index", JsVal.of_int(0))
+    ch_gap.set_str("text", JsVal.of_str("x"))
+    var f_gap = JsVal.of_object()
+    f_gap.set_str("type", JsVal.of_str("chunk"))
+    f_gap.set_str("revision", JsVal.of_int(5))
+    f_gap.set_str("attemptId", JsVal.of_str("att-1"))
+    f_gap.set_str("index", JsVal.of_int(1))
+    f_gap.set_str("time", JsVal.of_int(101))
+    f_gap.set_str("chunk", ch_gap)
+    acc.accept(f_gap, JsVal.of_int(7))
+    var s_gap = acc.snapshot()
+
+    var f_start2 = JsVal.of_object()
+    f_start2.set_str("type", JsVal.of_str("start"))
+    f_start2.set_str("revision", JsVal.of_int(1))
+    f_start2.set_str("attemptId", JsVal.of_str("att-2"))
+    f_start2.set_str("turn", JsVal.of_int(2))
+    f_start2.set_str("step", JsVal.of_int(1))
+    acc.accept(f_start2, JsVal.of_int(12))
+
+    var ch_bad = JsVal.of_object()
+    ch_bad.set_str("type", JsVal.of_str("text-delta"))
+    ch_bad.set_str("index", JsVal.of_int(0))
+    ch_bad.set_str("text", JsVal.of_str("bad"))
+    var f_bad = JsVal.of_object()
+    f_bad.set_str("type", JsVal.of_str("chunk"))
+    f_bad.set_str("revision", JsVal.of_int(2))
+    f_bad.set_str("attemptId", JsVal.of_str("att-2"))
+    f_bad.set_str("index", JsVal.of_int(5))
+    f_bad.set_str("time", JsVal.of_int(200))
+    f_bad.set_str("chunk", ch_bad)
+    acc.accept(f_bad, JsVal.of_int(12))
+    var s_bad = acc.snapshot()
+
+    var f_end = JsVal.of_object()
+    f_end.set_str("type", JsVal.of_str("end"))
+    f_end.set_str("revision", JsVal.of_int(3))
+    f_end.set_str("attemptId", JsVal.of_str("att-2"))
+    acc.accept(f_end, JsVal.of_int(12))
+    var s_end = acc.snapshot()
+
+    var a1 = t_gp(s1.share(), "activeAttempt")
+    var a2 = t_gp(s2a.share(), "activeAttempt")
+    var d2 = JsVal.of_object()
+    d2.set_str("rev0", t_gp(s0.share(), "revision"))
+    d2.set_str("has0", JsVal.of_bool(t_gp(s0, "activeAttempt").tag() != TAG_UNDEF))
+    d2.set_str("rev1", t_gp(s1, "revision"))
+    d2.set_str("att1Id", t_gp(a1.share(), "attemptId"))
+    d2.set_str("att1Seq", t_gp(a1.share(), "startedAfterSeq"))
+    d2.set_str("att1Next", t_gp(a1, "nextIndex"))
+    d2.set_str("rev2", t_gp(s2a.share(), "revision"))
+    d2.set_str("s2CachedSame", JsVal.of_bool(s2a.same_ref(s2b)))
+    d2.set_str("att2Next", t_gp(a2, "nextIndex"))
+    d2.set_str("gapRev", t_gp(s_gap.share(), "revision"))
+    d2.set_str("gapHas", JsVal.of_bool(t_gp(s_gap, "activeAttempt").tag() != TAG_UNDEF))
+    d2.set_str("badIdxRev", t_gp(s_bad.share(), "revision"))
+    d2.set_str("badIdxHas", JsVal.of_bool(t_gp(s_bad, "activeAttempt").tag() != TAG_UNDEF))
+    d2.set_str("endRev", t_gp(s_end.share(), "revision"))
+    d2.set_str("endHas", JsVal.of_bool(t_gp(s_end, "activeAttempt").tag() != TAG_UNDEF))
+    t_emit(cid, 2, "assistant_stream", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_catalog_and_continuation"
+    var llm = JsVal.of_object()
+    llm.set_str("listProviders", t_mk_cb("llm_list_providers", JsVal.of_undefined()))
+    llm.set_str("listModels", t_mk_cb("llm_list_models", JsVal.of_undefined()))
+    llm.set_str("resolveModelInfo", t_mk_cb("llm_resolve_model", JsVal.of_undefined()))
+    llm.set_str("listConfigurableProviders", t_mk_cb("llm_list_configurable", JsVal.of_undefined()))
+    var adm = JsVal.of_object()
+    adm.set_str("currentSelection", t_mk_cb("def_sel", JsVal.of_undefined()))
+    var settings = JsVal.of_object()
+    settings.set_str("describe", t_mk_cb("settings_describe", JsVal.of_undefined()))
+    var creds = JsVal.of_object()
+    creds.set_str("describe", t_mk_cb("cred_desc", JsVal.of_undefined()))
+    var svcs = JsVal.of_object()
+    svcs.set_str("settings", settings.share())
+    svcs.set_str("credentials", creds)
+    var cat_ctx_js = JsVal.of_object()
+    cat_ctx_js.set_str("llm", llm.share())
+    cat_ctx_js.set_str("agentDefaultModel", adm.share())
+    cat_ctx_js.set_str("get", t_mk_cb("cat_get", svcs))
+
+    var catalog = t_unwrap(t_await(build_model_catalog(Context { js_val: cat_ctx_js.share(), root_id: 0 }, JsVal.of_undefined())))
+    var sel_ok = JsVal.of_object()
+    sel_ok.set_str("provider", JsVal.of_str("ds"))
+    sel_ok.set_str("model", JsVal.of_str("m1"))
+    var av_ok = t_bool(t_unwrap(t_await(model_available(Context { js_val: cat_ctx_js.share(), root_id: 0 }, sel_ok))))
+    var sel_nm = JsVal.of_object()
+    sel_nm.set_str("provider", JsVal.of_str("ds"))
+    sel_nm.set_str("model", JsVal.of_str("missing"))
+    var av_no_model = t_bool(t_unwrap(t_await(model_available(Context { js_val: cat_ctx_js.share(), root_id: 0 }, sel_nm))))
+    var sel_np = JsVal.of_object()
+    sel_np.set_str("provider", JsVal.of_str("none"))
+    sel_np.set_str("model", JsVal.of_str("m1"))
+    var av_no_prov = t_bool(t_unwrap(t_await(model_available(Context { js_val: cat_ctx_js.share(), root_id: 0 }, sel_np))))
+    var sel_err = JsVal.of_object()
+    sel_err.set_str("provider", JsVal.of_str("boom"))
+    sel_err.set_str("model", JsVal.of_str("m1"))
+    var av_err = t_catch_code_async(model_available(Context { js_val: cat_ctx_js.share(), root_id: 0 }, sel_err))
+    var has_key_true = t_bool(t_unwrap(t_await(has_provider_api_key(Context { js_val: cat_ctx_js, root_id: 0 }))))
+
+    var miss_ctx_js = JsVal.of_object()
+    miss_ctx_js.set_str("llm", llm.share())
+    miss_ctx_js.set_str("agentDefaultModel", adm.share())
+    miss_ctx_js.set_str("get", t_mk_cb("cat_get_undef", JsVal.of_undefined()))
+    var has_key_miss = t_catch_code_async(has_provider_api_key(Context { js_val: miss_ctx_js, root_id: 0 }))
+
+    var creds_f = JsVal.of_object()
+    creds_f.set_str("describe", t_mk_cb("cred_desc_false", JsVal.of_undefined()))
+    var svcs_f = JsVal.of_object()
+    svcs_f.set_str("settings", settings)
+    svcs_f.set_str("credentials", creds_f)
+    var nk_ctx_js = JsVal.of_object()
+    nk_ctx_js.set_str("llm", llm)
+    nk_ctx_js.set_str("agentDefaultModel", adm)
+    nk_ctx_js.set_str("get", t_mk_cb("cat_get", svcs_f))
+    var has_key_false = t_bool(t_unwrap(t_await(has_provider_api_key(Context { js_val: nk_ctx_js, root_id: 0 }))))
+
+    var grps = t_gp(catalog.share(), "groups")
+    var m0 = t_gp(grps.arr_get(0), "models").arr_get(0)
+    var r0 = t_gp(m0.share(), "reasoning")
+    var f0 = t_gp(catalog.share(), "failures").arr_get(0)
+    var def0 = t_gp(catalog.share(), "default")
+    var d1 = JsVal.of_object()
+    d1.set_str("defProv", t_gp(def0.share(), "provider"))
+    d1.set_str("defModel", t_gp(def0, "model"))
+    d1.set_str("routable", t_gp(catalog, "routableProviders"))
+    d1.set_str("grpCount", JsVal.of_int(grps.arr_len()))
+    d1.set_str("m1Badge", t_gp(m0, "badge"))
+    d1.set_str("m1DefEffort", t_gp(r0.share(), "defaultEffort"))
+    d1.set_str("m1EffCount", JsVal.of_int(t_gp(r0, "efforts").arr_len()))
+    d1.set_str("failId", t_gp(f0.share(), "id"))
+    d1.set_str("failMsg", t_gp(f0, "message"))
+    d1.set_str("avOk", JsVal.of_bool(av_ok))
+    d1.set_str("avNoModel", JsVal.of_bool(av_no_model))
+    d1.set_str("avNoProv", JsVal.of_bool(av_no_prov))
+    d1.set_str("avErr", JsVal.of_str(av_err))
+    d1.set_str("hasKeyTrue", JsVal.of_bool(has_key_true))
+    d1.set_str("hasKeyMiss", JsVal.of_str(has_key_miss))
+    d1.set_str("hasKeyFalse", JsVal.of_bool(has_key_false))
+    t_emit(cid, 1, "catalog", d1)
+
+    // Step 2: continuation
+    var def = continuation_projection_definition()
+    var init_fn = t_gp(def.share(), "init")
+    var apply_fn = t_gp(def.share(), "apply")
+    var s_init = t_call_0(init_fn, JsVal.of_undefined())
+    var ev_unrel = JsVal.of_object()
+    ev_unrel.set_str("type", JsVal.of_str("tool/result"))
+    ev_unrel.set_str("seq", JsVal.of_int(1))
+    var s_unrel = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_init.share(), ev_unrel)
+    var s_ue = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_init.share(), t_ev_user(1, "append", "user", 0))
+    var s_rne = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_init.share(), t_ev_user(1, "append", "retry", 1))
+    var s_re = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_init.share(), t_ev_user(2, "append", "retry", 0))
+    var s_adm = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_init.share(), t_ev_user(3, "append", "user", 1))
+    var ev_att1 = JsVal.of_object()
+    ev_att1.set_str("type", JsVal.of_str("assistant/attempt"))
+    ev_att1.set_str("seq", JsVal.of_int(4))
+    var s_att = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_adm, ev_att1)
+    var ev_att2 = JsVal.of_object()
+    ev_att2.set_str("type", JsVal.of_str("assistant/attempt"))
+    ev_att2.set_str("seq", JsVal.of_int(5))
+    var s_att2 = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_att.share(), ev_att2)
+    var s_end_ok = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_att.share(), t_ev_turn_end(6, "RATE_LIMIT"))
+    var ev_ss = JsVal.of_object()
+    ev_ss.set_str("type", JsVal.of_str("step/start"))
+    ev_ss.set_str("seq", JsVal.of_int(5))
+    var s_sr = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_att.share(), ev_ss)
+    var s_end_sr = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_sr, t_ev_turn_end(6, "RATE_LIMIT"))
+    var s_end_nc = t_call_2(apply_fn.share(), JsVal.of_undefined(), s_att, t_ev_turn_end(6, "CANCELLED"))
+    var ev_ts = JsVal.of_object()
+    ev_ts.set_str("type", JsVal.of_str("turn/start"))
+    ev_ts.set_str("seq", JsVal.of_int(7))
+    var s_tr = t_call_2(apply_fn, JsVal.of_undefined(), s_end_ok.share(), ev_ts)
+    var view_fn = t_gp(t_gp(def.share(), "wire"), "view")
+    var parse_fn = t_gp(t_gp(def.share(), "stateSchema"), "parse")
+    var p_in = JsVal.of_object()
+    p_in.set_str("admitted", JsVal.of_bool(true))
+    p_in.set_str("failedAttempt", JsVal.of_bool(false))
+    p_in.set_str("ending", JsVal.of_int(9))
+    var parsed = t_call_1(parse_fn.share(), JsVal.of_undefined(), p_in)
+    var bad_threw = false
+    var b_in = JsVal.of_object()
+    b_in.set_str("admitted", JsVal.of_bool(true))
+    b_in.set_str("failedAttempt", JsVal.of_bool(false))
+    b_in.set_str("ending", JsVal.of_int(-1))
+    try {
+        var _p = t_call_1(parse_fn, JsVal.of_undefined(), b_in)
+    } catch m {
+        var _e = take_thrown_val(m)
+        bad_threw = true
+    }
+
+    var d2 = JsVal.of_object()
+    d2.set_str("key", t_gp(def.share(), "key"))
+    d2.set_str("stateVersion", t_gp(def, "stateVersion"))
+    d2.set_str("unrelSame", JsVal.of_bool(s_unrel.same_ref(s_init)))
+    d2.set_str("userEmptyAdm", t_gp(s_ue, "admitted"))
+    d2.set_str("retryNonEmptyAdm", t_gp(s_rne, "admitted"))
+    d2.set_str("retryEmptyAdm", t_gp(s_re, "admitted"))
+    d2.set_str("attSame", JsVal.of_bool(s_att2.same_ref(s_att)))
+    d2.set_str("endSeq", t_call_1(view_fn, JsVal.of_undefined(), s_end_ok))
+    d2.set_str("endAfterReset", t_gp(s_end_sr, "ending"))
+    d2.set_str("endNonCont", t_gp(s_end_nc, "ending"))
+    d2.set_str("turnResetEnding", t_gp(s_tr, "ending"))
+    d2.set_str("parsedEnding", t_gp(parsed, "ending"))
+    d2.set_str("parseBadThrew", JsVal.of_bool(bad_threw))
+    t_emit(cid, 2, "continuation", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_control_and_file_references"
+    var hooks = JsVal.of_object()
+    var sessions = JsVal.of_object()
+    sessions.set_str("list", t_mk_cb("ctl_list", JsVal.of_undefined()))
+    var projs = JsVal.of_object()
+    projs.set_str("snapshot", t_mk_cb("ctl_snap", JsVal.of_undefined()))
+    projs.set_str("onEventChanged", t_mk_cb("ctl_on_changed", hooks.share()))
+    var ctx_js = JsVal.of_object()
+    ctx_js.set_str("sessions", sessions)
+    ctx_js.set_str("sessionProjections", projs)
+    ctx_js.set_str("effect", t_mk_cb("ctl_effect", hooks.share()))
+
+    var ctrl = SessionControlController.create(Context { js_val: ctx_js, root_id: 0 })
+    var ac1 = create_abort_controller()
+    var it1_src = ctrl.control(t_gp(ac1, "signal"))
+    var it1 = t_call_0(proxy_get(it1_src.share(), JsKey.sym(sym_async_iterator()), it1_src.share()), it1_src)
+    var b1 = t_unwrap(t_await(t_call_0(t_gp(it1.share(), "next"), it1.share())))
+    var b1_val = t_gp(b1, "value")
+    var on_chg = t_gp(hooks.share(), "onChanged")
+    var s_ev = JsVal.of_object()
+    s_ev.set_str("id", JsVal.of_str("s1"))
+    var c1 = JsVal.of_object()
+    c1.set_str("title", JsVal.of_str("updated"))
+    var _u1 = t_call_3(on_chg.share(), JsVal.of_undefined(), s_ev.share(), c1, JsVal.of_int(5))
+    var p1 = t_unwrap(t_await(t_call_0(t_gp(it1.share(), "next"), it1.share())))
+    var p1_val = t_gp(p1, "value")
+    var _rt = t_unwrap(t_await(t_call_0(t_gp(it1.share(), "return"), it1.share())))
+    var c2 = JsVal.of_object()
+    c2.set_str("title", JsVal.of_str("after-return"))
+    var _u2 = t_call_3(on_chg.share(), JsVal.of_undefined(), s_ev.share(), c2, JsVal.of_int(6))
+    var after_ret = t_unwrap(t_await(t_call_0(t_gp(it1.share(), "next"), it1)))
+
+    var ac_ab = create_abort_controller()
+    var _ab = t_call_0(t_gp(ac_ab.share(), "abort"), ac_ab.share())
+    var it_ab_src = ctrl.control(t_gp(ac_ab, "signal"))
+    var it_ab = t_call_0(proxy_get(it_ab_src.share(), JsKey.sym(sym_async_iterator()), it_ab_src.share()), it_ab_src)
+    var ab_box = t_await(t_call_0(t_gp(it_ab.share(), "next"), it_ab))
+    var ab_err_name = "NO_ERR"
+    if !t_bool(t_gp(ab_box.share(), "ok")) {
+        ab_err_name = t_err_name(t_gp(ab_box, "val"))
+    }
+
+    var ac2 = create_abort_controller()
+    var it2_src = ctrl.control(t_gp(ac2, "signal"))
+    var it2 = t_call_0(proxy_get(it2_src.share(), JsKey.sym(sym_async_iterator()), it2_src.share()), it2_src)
+    var _b2 = t_unwrap(t_await(t_call_0(t_gp(it2.share(), "next"), it2.share())))
+    var c3 = JsVal.of_object()
+    c3.set_str("title", JsVal.of_str("pre-dispose"))
+    var _u3 = t_call_3(on_chg, JsVal.of_undefined(), s_ev, c3, JsVal.of_int(7))
+    var _dp = t_call_0(t_gp(hooks, "dispose"), JsVal.of_undefined())
+    var d_frame = t_unwrap(t_await(t_call_0(t_gp(it2.share(), "next"), it2.share())))
+    var d_end = t_unwrap(t_await(t_call_0(t_gp(it2.share(), "next"), it2)))
+
+    var b1_projs = t_gp(t_gp(b1_val.share(), "value"), "projections")
+    var b1_s1 = t_gp(b1_projs.share(), "s1")
+    var d1 = JsVal.of_object()
+    d1.set_str("bType", t_gp(b1_val, "type"))
+    d1.set_str("bSeq", t_gp(b1_s1.share(), "asOfSeq"))
+    d1.set_str("bTitle", t_gp(t_gp(b1_s1, "values"), "title"))
+    d1.set_str("bNullProto", JsVal.of_bool(b1_projs.get_proto().tag() == TAG_NULL))
+    d1.set_str("pType", t_gp(p1_val.share(), "type"))
+    d1.set_str("pSeq", t_gp(p1_val.share(), "seq"))
+    d1.set_str("pTitle", t_gp(t_gp(p1_val, "changes"), "title"))
+    d1.set_str("afterRetDone", t_gp(after_ret, "done"))
+    d1.set_str("abErrName", JsVal.of_str(ab_err_name))
+    d1.set_str("dSeq", t_gp(t_gp(d_frame, "value"), "seq"))
+    d1.set_str("dEndDone", t_gp(d_end, "done"))
+    t_emit(cid, 1, "control", d1)
+
+    // Step 2: file-references
+    var fr_ctx = Context.new()
+    var seen_calls = JsVal.of_array()
+    var fref_svc = JsVal.of_object()
+    fref_svc.set_str("list", t_mk_cb("fr_list", seen_calls.share()))
+    var _p1 = t_call_2(t_gp(fr_ctx.js_val.share(), "provide"), fr_ctx.js_val.share(), JsVal.of_str("fileReferences"), fref_svc)
+    var _p2 = t_call_2(t_gp(fr_ctx.js_val.share(), "provide"), fr_ctx.js_val.share(), JsVal.of_str("typert"), JsVal.of_object())
+    var fr = SessionFileReferences.create(fr_ctx)
+    var fr_ac = create_abort_controller()
+    var ag = JsVal.of_object()
+    ag.set_str("id", JsVal.of_str("ag-1"))
+    var cands = t_unwrap(t_await(fr.list(ag, "main", t_gp(fr_ac, "signal"))))
+    var proto = js_session_file_references_proto()
+    var desc = proxy_get(proto.share(), JsKey.str(REMOTE_METHOD_DESCRIPTOR), proto)
+    var m0 = t_gp(desc.share(), "methods").arr_get(0)
+    var s0 = seen_calls.arr_get(0)
+    var d2 = JsVal.of_object()
+    d2.set_str("inject", t_gp(js_session_file_references_ctor(), "inject"))
+    d2.set_str("candPath", t_gp(cands.arr_get(0), "path"))
+    d2.set_str("seenQuery", t_gp(s0.share(), "query"))
+    d2.set_str("seenAgent", t_gp(s0.share(), "agentId"))
+    d2.set_str("seenAborted", t_gp(s0, "aborted"))
+    d2.set_str("descVer", t_gp(desc, "version"))
+    d2.set_str("descMethod", t_gp(m0.share(), "method"))
+    d2.set_str("descKind", t_gp(t_gp(m0, "invocation"), "kind"))
+    t_emit(cid, 2, "file_references", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_media_references_and_history"
+    var holder = JsVal.of_object()
+    var lim = JsVal.of_object()
+    lim.set_str("maxImageBytes", JsVal.of_int(100))
+    var att = JsVal.of_object()
+    att.set_str("imageLimits", lim)
+    var fetch_obj = JsVal.of_object()
+    fetch_obj.set_str("register", t_mk_cb("mr_register", holder.share()))
+    var conn = JsVal.of_object()
+    conn.set_str("fetch", fetch_obj)
+    var fs = JsVal.of_object()
+    fs.set_str("resolve", t_mk_cb("mr_resolve", JsVal.of_undefined()))
+    fs.set_str("stat", t_mk_cb("mr_stat", JsVal.of_undefined()))
+    fs.set_str("readBytes", t_mk_cb("mr_read_bytes", JsVal.of_undefined()))
+    var mr_ctx = JsVal.of_object()
+    mr_ctx.set_str("attachments", att)
+    mr_ctx.set_str("connection", conn)
+    mr_ctx.set_str("fs", fs)
+    mr_ctx.set_str("effect", t_mk_cb("mr_effect", JsVal.of_undefined()))
+
+    var mr_plugin = session_media_references_plugin()
+    var _ma = t_call_1(t_gp(mr_plugin.share(), "apply"), mr_plugin, mr_ctx)
+    var route = t_gp(holder, "routeSpec")
+    var rf = t_gp(route.share(), "fetch")
+
+    var r_no_path = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file"))))
+    var r_rel = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=rel.png"))))
+    var r_miss = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/missing"))))
+    var r_dir = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/dir"))))
+    var r_big = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/big"))))
+    var r_redir = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/img/a.png"))))
+    var r_head = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("HEAD", "http://local/api/file?path=/img/a.png&v=v42"))))
+    var r_get = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/img/a.png&v=v42"))))
+    var r_sbx = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/sandbox"))))
+    var r_abt = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/abort"))))
+    var raw_err = t_catch_code_async(t_call_1(rf, JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/raw")))
+
+    var d1 = JsVal.of_object()
+    d1.set_str("routePath", t_gp(route, "path"))
+    d1.set_str("sNoPath", t_gp(r_no_path, "status"))
+    d1.set_str("sRel", t_gp(r_rel, "status"))
+    d1.set_str("sMiss", t_gp(r_miss, "status"))
+    d1.set_str("sDir", t_gp(r_dir, "status"))
+    d1.set_str("sBig", t_gp(r_big, "status"))
+    d1.set_str("sRedir", t_gp(r_redir.share(), "status"))
+    d1.set_str("loc", t_gp(t_gp(r_redir, "headers"), "Location"))
+    d1.set_str("sHead", t_gp(r_head.share(), "status"))
+    d1.set_str("headType", t_gp(t_gp(r_head.share(), "headers"), "Content-Type"))
+    d1.set_str("headLen", t_gp(t_gp(r_head, "headers"), "Content-Length"))
+    d1.set_str("sGet", t_gp(r_get.share(), "status"))
+    d1.set_str("getLen", t_gp(t_gp(r_get.share(), "headers"), "Content-Length"))
+    d1.set_str("getBodyLen", JsVal.of_int(t_gp(r_get, "body").arr_len()))
+    d1.set_str("sSbx", t_gp(r_sbx, "status"))
+    d1.set_str("sAbt", t_gp(r_abt, "status"))
+    d1.set_str("rawErr", JsVal.of_str(raw_err))
+    t_emit(cid, 1, "media_references", d1)
+
+    // Step 2: history
+    var w1 = JsVal.of_object()
+    w1.set_str("maxMessages", JsVal.of_int(0))
+    var w_bad_max = "NO_ERR"
+    try { validate_history_window(w1) } catch m { w_bad_max = t_err_code(take_thrown_val(m)) }
+
+    var tw2 = JsVal.of_object()
+    tw2.set_str("minMessages", JsVal.of_int(6))
+    tw2.set_str("minTurns", JsVal.of_int(1))
+    var w2 = JsVal.of_object()
+    w2.set_str("maxMessages", JsVal.of_int(5))
+    w2.set_str("turnWindow", tw2)
+    var w_bad_min = "NO_ERR"
+    try { validate_history_window(w2) } catch m { w_bad_min = t_err_code(take_thrown_val(m)) }
+
+    var addr_s = JsVal.of_object()
+    addr_s.set_str("kind", JsVal.of_str("session"))
+    addr_s.set_str("sessionId", JsVal.of_str("s1"))
+    var addr_sub = JsVal.of_object()
+    addr_sub.set_str("kind", JsVal.of_str("subagent"))
+    addr_sub.set_str("parentSessionId", JsVal.of_str("p1"))
+    addr_sub.set_str("childSessionId", JsVal.of_str("c1"))
+    addr_sub.set_str("mode", JsVal.of_str("sync"))
+    var id_sess = address_id(addr_s)
+    var id_sub = address_id(addr_sub)
+
+    var va1_a = JsVal.of_object()
+    va1_a.set_str("kind", JsVal.of_str("session"))
+    va1_a.set_str("sessionId", JsVal.of_str("c1"))
+    var va1_h = JsVal.of_object()
+    va1_h.set_str("origin", JsVal.of_str("subagent"))
+    var va_sub_in_sess = "NO_ERR"
+    try { validate_address(va1_a, va1_h, 0, JsVal.of_undefined()) } catch m { va_sub_in_sess = t_err_code(take_thrown_val(m)) }
+
+    var va2_a = JsVal.of_object()
+    va2_a.set_str("kind", JsVal.of_str("subagent"))
+    va2_a.set_str("parentSessionId", JsVal.of_str("p1"))
+    va2_a.set_str("childSessionId", JsVal.of_str("c1"))
+    va2_a.set_str("mode", JsVal.of_str("unknown"))
+    var va2_h = JsVal.of_object()
+    va2_h.set_str("origin", JsVal.of_str("subagent"))
+    va2_h.set_str("parentSession", JsVal.of_str("p2"))
+    var va_wrong_parent = "NO_ERR"
+    try { validate_address(va2_a.share(), va2_h, 0, JsVal.of_undefined()) } catch m { va_wrong_parent = t_err_code(take_thrown_val(m)) }
+
+    var va_h_ok = JsVal.of_object()
+    va_h_ok.set_str("origin", JsVal.of_str("subagent"))
+    va_h_ok.set_str("parentSession", JsVal.of_str("p1"))
+    var p_cor_v = JsVal.of_object()
+    p_cor_v.set_str("subagent", JsVal.of_null())
+    var p_cor = JsVal.of_object()
+    p_cor.set_str("values", p_cor_v)
+    var va_corrupt = "NO_ERR"
+    try { validate_address(va2_a.share(), va_h_ok.share(), 0, p_cor) } catch m { va_corrupt = t_err_code(take_thrown_val(m)) }
+
+    var sa_st = JsVal.of_object()
+    sa_st.set_str("seq", JsVal.of_int(4))
+    sa_st.set_str("mode", JsVal.of_str("sync"))
+    var p_st_v = JsVal.of_object()
+    p_st_v.set_str("subagent", sa_st)
+    var p_st = JsVal.of_object()
+    p_st.set_str("values", p_st_v)
+    var va_stale = "NO_ERR"
+    try { validate_address(va2_a, va_h_ok.share(), 5, p_st) } catch m { va_stale = t_err_code(take_thrown_val(m)) }
+
+    var va5_a = JsVal.of_object()
+    va5_a.set_str("kind", JsVal.of_str("subagent"))
+    va5_a.set_str("parentSessionId", JsVal.of_str("p1"))
+    va5_a.set_str("childSessionId", JsVal.of_str("c1"))
+    va5_a.set_str("mode", JsVal.of_str("async"))
+    var sa_md = JsVal.of_object()
+    sa_md.set_str("seq", JsVal.of_int(1))
+    sa_md.set_str("mode", JsVal.of_str("sync"))
+    var p_md_v = JsVal.of_object()
+    p_md_v.set_str("subagent", sa_md)
+    var p_md = JsVal.of_object()
+    p_md.set_str("values", p_md_v)
+    var va_mode = "NO_ERR"
+    try { validate_address(va5_a, va_h_ok, 0, p_md) } catch m { va_mode = t_err_code(take_thrown_val(m)) }
+
+    var nf1_a = JsVal.of_object()
+    nf1_a.set_str("kind", JsVal.of_str("session"))
+    nf1_a.set_str("sessionId", JsVal.of_str("s9"))
+    var nf_sess = "NO_ERR"
+    try { reject_not_found(nf1_a) } catch m { nf_sess = t_err_code(take_thrown_val(m)) }
+
+    var nf2_a = JsVal.of_object()
+    nf2_a.set_str("kind", JsVal.of_str("subagent"))
+    nf2_a.set_str("parentSessionId", JsVal.of_str("p1"))
+    nf2_a.set_str("childSessionId", JsVal.of_str("c9"))
+    nf2_a.set_str("mode", JsVal.of_str("sync"))
+    var nf_sub = "NO_ERR"
+    try { reject_not_found(nf2_a) } catch m { nf_sub = t_err_code(take_thrown_val(m)) }
+
+    var evs = JsVal.of_array()
+    var e0 = JsVal.of_object(); e0.set_str("type", JsVal.of_str("turn/start")); e0.set_str("seq", JsVal.of_int(0))
+    var e1 = JsVal.of_object(); e1.set_str("type", JsVal.of_str("user/message")); e1.set_str("seq", JsVal.of_int(1)); e1.set_str("surfaceOp", JsVal.of_str("append"))
+    var src2 = JsVal.of_array(); src2.arr_push(JsVal.of_int(1))
+    var e2 = JsVal.of_object(); e2.set_str("type", JsVal.of_str("assistant/message")); e2.set_str("seq", JsVal.of_int(2)); e2.set_str("surfaceOp", JsVal.of_str("append")); e2.set_str("sourceEventSeqs", src2)
+    var e3 = JsVal.of_object(); e3.set_str("type", JsVal.of_str("turn/start")); e3.set_str("seq", JsVal.of_int(3))
+    var e4 = JsVal.of_object(); e4.set_str("type", JsVal.of_str("user/message")); e4.set_str("seq", JsVal.of_int(4)); e4.set_str("surfaceOp", JsVal.of_str("append"))
+    var e5 = JsVal.of_object(); e5.set_str("type", JsVal.of_str("assistant/message")); e5.set_str("seq", JsVal.of_int(5)); e5.set_str("surfaceOp", JsVal.of_str("append"))
+    evs.arr_push(e0.share()); evs.arr_push(e1); evs.arr_push(e2); evs.arr_push(e3); evs.arr_push(e4); evs.arr_push(e5)
+    var pg1 = paginate(evs.share(), JsVal.of_undefined(), 1, 5, JsVal.of_undefined())
+    var pg_src = paginate(evs.share(), JsVal.of_int(3), 1, 5, JsVal.of_undefined())
+    var tw_pg = JsVal.of_object()
+    tw_pg.set_str("minMessages", JsVal.of_int(2))
+    tw_pg.set_str("minTurns", JsVal.of_int(1))
+    var pg_win = paginate(evs, JsVal.of_undefined(), 10, 5, tw_pg)
+    var single = JsVal.of_array()
+    single.arr_push(t_gp(entry_for(e0), "event"))
+    var recs = page_records(single)
+    var r0 = recs.arr_get(0)
+
+    var d2 = JsVal.of_object()
+    d2.set_str("defMax", JsVal.of_int(DEFAULT_MAX_MESSAGES))
+    d2.set_str("wBadMax", JsVal.of_str(w_bad_max))
+    d2.set_str("wBadMin", JsVal.of_str(w_bad_min))
+    d2.set_str("idSess", JsVal.of_str(id_sess))
+    d2.set_str("idSub", JsVal.of_str(id_sub))
+    d2.set_str("vaSubInSess", JsVal.of_str(va_sub_in_sess))
+    d2.set_str("vaWrongParent", JsVal.of_str(va_wrong_parent))
+    d2.set_str("vaCorrupt", JsVal.of_str(va_corrupt))
+    d2.set_str("vaStale", JsVal.of_str(va_stale))
+    d2.set_str("vaMode", JsVal.of_str(va_mode))
+    d2.set_str("nfSess", JsVal.of_str(nf_sess))
+    d2.set_str("nfSub", JsVal.of_str(nf_sub))
+    d2.set_str("pg1First", t_gp(t_gp(pg1.share(), "events").arr_get(0), "seq"))
+    d2.set_str("pg1Len", JsVal.of_int(t_gp(pg1.share(), "events").arr_len()))
+    d2.set_str("pg1More", t_gp(pg1, "hasMore"))
+    d2.set_str("pgSrcFirst", t_gp(t_gp(pg_src.share(), "events").arr_get(0), "seq"))
+    d2.set_str("pgSrcLen", JsVal.of_int(t_gp(pg_src.share(), "events").arr_len()))
+    d2.set_str("pgSrcMore", t_gp(pg_src, "hasMore"))
+    d2.set_str("pgWinFirst", t_gp(t_gp(pg_win.share(), "events").arr_get(0), "seq"))
+    d2.set_str("pgWinMore", t_gp(pg_win, "hasMore"))
+    d2.set_str("recType", t_gp(r0.share(), "type"))
+    d2.set_str("recSeq", t_gp(t_gp(r0, "event"), "seq"))
+    t_emit(cid, 2, "history", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}

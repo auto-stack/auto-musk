@@ -1,0 +1,207 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/continuation` mirrored from
+// `packages/api/session-controller/src/continuation.ts`
+// (blob 3be2a2be1d05090948912bc44a7b8fcd5a6579d7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_brand.index.brand_js
+
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Recoverable manual-continuation facts (`ContinuationState`).
+pub type ContinuationState {
+    pub raw JsVal
+}
+
+var _cont_empty_box List<JsVal> = List<JsVal>.new()
+var _cont_def_box List<JsVal> = List<JsVal>.new()
+
+fn ct_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ct_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ct_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ct_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn ct_is_continuable(code Str) bool {
+    return code == "RATE_LIMIT" || code == "SERVER" || code == "TIMEOUT" || code == "TRANSPORT" || code == "EMPTY_RESPONSE" || code == "STREAM_CLOSED"
+}
+
+fn ct_is_nonneg_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        if f >= 0.0d && f <= MAX_SAFE_INT_F64 {
+            var k i64 = f.to(i64)
+            return k.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn ct_empty() JsVal {
+    if _cont_empty_box.len() == 0 {
+        var o = JsVal.of_object()
+        o.set_str("admitted", JsVal.of_bool(false))
+        o.set_str("failedAttempt", JsVal.of_bool(false))
+        o.set_str("ending", JsVal.of_null())
+        _cont_empty_box.push(o)
+    }
+    return _cont_empty_box.get(0).share()
+}
+
+fn ct_clone_with(state JsVal, key Str, val JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("admitted", ct_gp(state.share(), "admitted"))
+    o.set_str("failedAttempt", ct_gp(state.share(), "failedAttempt"))
+    o.set_str("ending", ct_gp(state, "ending"))
+    o.set_str(key, val)
+    return o
+}
+
+fn ct_parse_ending(v JsVal) JsVal {
+    if v.tag() == TAG_NULL {
+        return JsVal.of_null()
+    }
+    if !ct_is_nonneg_int(v.share()) {
+        throw_js_val(new_error_with_stack("Invalid continuation ending", ""))
+    }
+    return brand_js(v)
+}
+
+fn ct_parse_state(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT || is_nullable(v.share()) {
+        throw_js_val(new_error_with_stack("Invalid continuation state", ""))
+    }
+    var adm = ct_gp(v.share(), "admitted")
+    var fa = ct_gp(v.share(), "failedAttempt")
+    var end_v = ct_gp(v, "ending")
+    if adm.tag() != TAG_BOOL || fa.tag() != TAG_BOOL {
+        throw_js_val(new_error_with_stack("Invalid continuation state", ""))
+    }
+    var o = JsVal.of_object()
+    o.set_str("admitted", adm)
+    o.set_str("failedAttempt", fa)
+    o.set_str("ending", ct_parse_ending(end_v))
+    return o
+}
+
+fn ct_apply_event(state JsVal, event JsVal) JsVal {
+    var et = ct_str(ct_gp(event.share(), "type"))
+    if et == "turn/start" {
+        return ct_empty()
+    }
+    if et == "step/start" || et == "assistant/message" {
+        if ct_bool(ct_gp(state.share(), "failedAttempt")) {
+            return ct_clone_with(state, "failedAttempt", JsVal.of_bool(false))
+        }
+        return state
+    }
+    if et == "user/message" {
+        if !ct_bool(ct_gp(state.share(), "admitted")) && ct_str(ct_gp(event.share(), "surfaceOp")) == "append" {
+            var data = ct_gp(event, "data")
+            var kind = ct_str(ct_gp(ct_gp(data.share(), "source"), "kind"))
+            var clen = ct_gp(data, "content").arr_len()
+            if (kind == "user" && clen > 0) || (kind == "retry" && clen == 0) {
+                return ct_clone_with(state, "admitted", JsVal.of_bool(true))
+            }
+        }
+        return state
+    }
+    if et == "assistant/attempt" {
+        if ct_bool(ct_gp(state.share(), "failedAttempt")) {
+            return state
+        }
+        return ct_clone_with(state, "failedAttempt", JsVal.of_bool(true))
+    }
+    if et == "turn/end" {
+        var reason = ct_gp(ct_gp(event.share(), "data"), "reason")
+        var rkind = ct_str(ct_gp(reason.share(), "kind"))
+        var code = ct_str(ct_gp(ct_gp(reason, "error"), "code"))
+        if rkind == "error" && ct_is_continuable(code) && ct_bool(ct_gp(state.share(), "admitted")) && ct_bool(ct_gp(state, "failedAttempt")) {
+            return ct_clone_with(ct_empty(), "ending", ct_gp(event, "seq"))
+        }
+        return ct_empty()
+    }
+    return state
+}
+
+fn ct_dispatch(op Str, _st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "init" { return ct_empty() }
+    if op == "apply" { return ct_apply_event(ct_arg(args, 0), ct_arg(args, 1)) }
+    if op == "wire_view" { return ct_gp(ct_arg(args, 0), "ending") }
+    if op == "parse_state" { return ct_parse_state(ct_arg(args, 0)) }
+    if op == "parse_ending" { return ct_parse_ending(ct_arg(args, 0)) }
+    return JsVal.of_undefined()
+}
+
+type ContCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ct_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ContCb { op: .op.clone() }
+        return c
+    }
+}
+
+fn ct_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ContCb { op: op })
+}
+
+/// Eligibility requires admitted human work and a failed settlement in the last request step (`continuationProjectionDefinition`).
+pub fn continuation_projection_definition() JsVal {
+    if _cont_def_box.len() == 0 {
+        var ss = JsVal.of_object()
+        ss.set_str("parse", ct_mk_cb("parse_state"))
+        var vs = JsVal.of_object()
+        vs.set_str("parse", ct_mk_cb("parse_ending"))
+        var wire = JsVal.of_object()
+        wire.set_str("viewSchema", vs)
+        wire.set_str("view", ct_mk_cb("wire_view"))
+        var def = JsVal.of_object()
+        def.set_str("key", JsVal.of_str("conversationContinuation"))
+        def.set_str("stateVersion", JsVal.of_int(4))
+        def.set_str("stateSchema", ss)
+        def.set_str("init", ct_mk_cb("init"))
+        def.set_str("apply", ct_mk_cb("apply"))
+        def.set_str("wire", wire)
+        _cont_def_box.push(def)
+    }
+    return _cont_def_box.get(0).share()
+}

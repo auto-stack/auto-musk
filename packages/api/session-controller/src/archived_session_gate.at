@@ -1,0 +1,151 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/archived-session-gate` mirrored from
+// `packages/api/session-controller/src/archived-session-gate.ts`
+// (blob b1f556b397b330871b804bb5383f8d0c484601d6) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn asg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn asg_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn asg_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn asg_arr_includes(arr JsVal, target Str) bool {
+    if is_nullable(arr.share()) {
+        return false
+    }
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var el = arr.arr_get(i)
+        if el.tag() == TAG_STR && el.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn asg_has_own(obj JsVal, key Str) bool {
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+/// Whether the Agent's Session, or a Session above it in its subagent lineage, is archived.
+pub fn under_archived_session(ctx Context, agent JsVal) bool {
+    var archived = asg_gp(asg_gp(ctx.js_val.share(), "workspaceRegistry"), "archivedSessionIds")
+    var header = asg_gp(asg_gp(agent, "session"), "header")
+    var visited = JsVal.of_object_null_proto()
+    var done = false
+    var result = false
+    while !done {
+        var hid = asg_str(asg_gp(header.share(), "id"))
+        if asg_has_own(visited.share(), hid.clone()) {
+            done = true
+        } else if asg_arr_includes(archived.share(), hid.clone()) {
+            result = true
+            done = true
+        } else {
+            visited.set_str(hid, JsVal.of_bool(true))
+            var origin = asg_str(asg_gp(header.share(), "origin"))
+            var parent_id_v = asg_gp(header, "parentSession")
+            if origin != "subagent" || parent_id_v.tag() == TAG_UNDEF {
+                done = true
+            } else {
+                var parent_id = asg_str(parent_id_v)
+                var sessions = asg_gp(ctx.js_val.share(), "sessions")
+                var get_fn = asg_gp(sessions.share(), "get")
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_str(parent_id.clone()))
+                var parent = proxy_apply(get_fn, sessions, a)
+                if parent.tag() == TAG_UNDEF || is_nullable(parent.share()) {
+                    result = asg_arr_includes(archived.share(), parent_id)
+                    done = true
+                } else {
+                    header = asg_gp(parent, "header")
+                }
+            }
+        }
+    }
+    return result
+}
+
+fn asg_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "apply" {
+        var ctx_js = asg_arg(args, 0)
+        var on_fn = asg_gp(ctx_js.share(), "on")
+        if on_fn.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str("agent/pre-step"))
+            a.push(register_js_function("asg_pre_step", FN_REGULAR, false, JsVal.of_undefined(), AsgCb { op: "pre_step", st: ctx_js.share() }))
+            var _r = proxy_apply(on_fn, ctx_js, a)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "pre_step" {
+        var payload = asg_arg(args, 0)
+        var next_fn = asg_arg(args, 1)
+        var ctx = Context { js_val: st, root_id: 0 }
+        if under_archived_session(ctx, asg_gp(payload, "agent")) {
+            var rej = JsVal.of_object()
+            rej.set_str("kind", JsVal.of_str("reject"))
+            return promise_resolve(rej)
+        }
+        return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    return JsVal.of_undefined()
+}
+
+type AsgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return asg_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AsgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// The archived-session admission gate as a Cordis plugin object (`ArchivedSessionGate`).
+pub fn archived_session_gate_plugin() JsVal {
+    var inject = JsVal.of_array()
+    inject.arr_push(JsVal.of_str("agents"))
+    inject.arr_push(JsVal.of_str("sessions"))
+    inject.arr_push(JsVal.of_str("workspaceRegistry"))
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str("archived-session-gate"))
+    p.set_str("inject", inject)
+    p.set_str("apply", register_js_function("apply", FN_REGULAR, false, JsVal.of_undefined(), AsgCb { op: "apply", st: JsVal.of_undefined() }))
+    return p
+}

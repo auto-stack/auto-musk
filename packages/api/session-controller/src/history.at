@@ -1,0 +1,235 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/history` mirrored from
+// `packages/api/session-controller/src/history.ts`
+// (blob 91cc3508da3890746d6d2b50ab00bf096eb9d542) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_session.index.is_append_surface_event
+use dsh_session.index.session_log_offset
+use dsh_typert_protocol.index.remote_error_create
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Message budget applied when a history request omits `maxMessages`.
+pub const DEFAULT_MAX_MESSAGES int = 50
+
+fn hs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hs_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn hs_i32(v JsVal) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    if v.is_finite_number() {
+        var r i32 = v.as_f64().to(i32)
+        return r
+    }
+    return 0
+}
+
+fn hs_is_pos_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() > 0
+    }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        if f > 0.0d && f <= MAX_SAFE_INT_F64 {
+            var k i64 = f.to(i64)
+            return k.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn hs_min_i32(a int, b int) int {
+    if a < b { return a }
+    return b
+}
+
+/// Reject an invalid message budget or turn window (`validateHistoryWindow`).
+pub fn validate_history_window(request JsVal) void {
+    var mm_v = hs_gp(request.share(), "maxMessages")
+    var limit = DEFAULT_MAX_MESSAGES
+    if mm_v.tag() != TAG_UNDEF {
+        if !hs_is_pos_safe_int(mm_v.share()) {
+            throw_js_val(remote_error_create("gateway/bad-request", "maxMessages must be a positive safe integer", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        limit = hs_i32(mm_v)
+    }
+    var win = hs_gp(request, "turnWindow")
+    if win.tag() != TAG_UNDEF {
+        var min_m = hs_gp(win.share(), "minMessages")
+        if !hs_is_pos_safe_int(min_m.share()) || hs_i32(min_m) > limit {
+            throw_js_val(remote_error_create("gateway/bad-request", "turnWindow.minMessages must be a positive safe integer no greater than maxMessages", JsVal.of_object(), JsVal.of_undefined()))
+        }
+        var min_t = hs_gp(win, "minTurns")
+        if !hs_is_pos_safe_int(min_t) {
+            throw_js_val(remote_error_create("gateway/bad-request", "turnWindow.minTurns must be a positive safe integer", JsVal.of_object(), JsVal.of_undefined()))
+        }
+    }
+}
+
+/// Select the Session whose log an address names (`addressId`).
+pub fn address_id(address JsVal) Str {
+    if hs_str(hs_gp(address.share(), "kind")) == "session" {
+        return hs_str(hs_gp(address, "sessionId"))
+    }
+    return hs_str(hs_gp(address, "childSessionId"))
+}
+
+/// Reject an address that does not match the observed Session (`validateAddress`).
+pub fn validate_address(address JsVal, header JsVal, inherited_event_count int, projections JsVal) void {
+    if hs_str(hs_gp(address.share(), "kind")) == "session" {
+        if hs_str(hs_gp(header, "origin")) == "subagent" {
+            var det = JsVal.of_object()
+            det.set_str("reason", JsVal.of_str("use subagent delivery for this child session"))
+            throw_js_val(remote_error_create("session/agent-busy", "subagent Sessions require their durable parent address", det, JsVal.of_undefined()))
+        }
+        return
+    }
+    var parent_id = hs_gp(address.share(), "parentSessionId")
+    var child_id = hs_gp(address.share(), "childSessionId")
+    if hs_str(hs_gp(header.share(), "origin")) != "subagent" || hs_str(hs_gp(header, "parentSession")) != hs_str(parent_id.share()) {
+        var det = JsVal.of_object()
+        det.set_str("childSessionId", child_id)
+        throw_js_val(remote_error_create("subagent/unauthorized", "subagent does not belong to the supplied parent", det, JsVal.of_undefined()))
+    }
+    var identity = JsVal.of_undefined()
+    if !is_nullable(projections.share()) {
+        identity = hs_gp(hs_gp(projections, "values"), "subagent")
+    }
+    if identity.tag() == TAG_NULL {
+        var det = JsVal.of_object()
+        det.set_str("parentSessionId", parent_id)
+        det.set_str("childSessionId", child_id)
+        det.set_str("reason", JsVal.of_str("corrupt"))
+        throw_js_val(remote_error_create("subagent/catalog-diagnostic", "subagent descriptor is corrupt", det, JsVal.of_undefined()))
+    }
+    if identity.tag() == TAG_UNDEF || hs_i32(hs_gp(identity.share(), "seq")) < inherited_event_count {
+        var det = JsVal.of_object()
+        det.set_str("parentSessionId", parent_id)
+        det.set_str("childSessionId", child_id)
+        det.set_str("reason", JsVal.of_str("unsupported"))
+        throw_js_val(remote_error_create("subagent/catalog-diagnostic", "subagent descriptor is unavailable", det, JsVal.of_undefined()))
+    }
+    var mode = hs_str(hs_gp(address, "mode"))
+    if mode != "unknown" && hs_str(hs_gp(identity, "mode")) != mode {
+        var det = JsVal.of_object()
+        det.set_str("childSessionId", child_id)
+        throw_js_val(remote_error_create("subagent/unauthorized", "subagent mode does not match the supplied address", det, JsVal.of_undefined()))
+    }
+}
+
+/// Reject a missing Session using its address-specific error (`rejectNotFound`).
+pub fn reject_not_found(address JsVal) void {
+    if hs_str(hs_gp(address.share(), "kind")) == "session" {
+        var sid = hs_gp(address, "sessionId")
+        var det = JsVal.of_object()
+        det.set_str("sessionId", sid.share())
+        throw_js_val(remote_error_create("session/not-found", "session \"" + hs_str(sid) + "\" not found", det, JsVal.of_undefined()))
+    }
+    var det = JsVal.of_object()
+    det.set_str("parentSessionId", hs_gp(address.share(), "parentSessionId"))
+    det.set_str("childSessionId", hs_gp(address, "childSessionId"))
+    throw_js_val(remote_error_create("subagent/not-found", "subagent is unavailable", det, JsVal.of_undefined()))
+}
+
+/// Cut one message-aligned backwards page from a contiguous event prefix (`paginate`).
+pub fn paginate(events JsVal, before_seq JsVal, max_messages int, through_seq int, turn_window JsVal) JsVal {
+    var upper = through_seq + 1
+    if before_seq.tag() != TAG_UNDEF {
+        upper = hs_min_i32(upper, hs_i32(before_seq))
+    }
+    var end_val = session_log_offset(JsVal.of_int(upper))
+    var end_i = hs_i32(end_val)
+    var count = 0
+    var turns = 0
+    var cut = 0
+    var has_win = turn_window.tag() != TAG_UNDEF
+    var min_msgs = 0
+    var min_turns = 0
+    if has_win {
+        min_msgs = hs_i32(hs_gp(turn_window.share(), "minMessages"))
+        min_turns = hs_i32(hs_gp(turn_window, "minTurns"))
+    }
+    var idx = end_i - 1
+    var stopped = false
+    while idx >= 0 && !stopped {
+        var ev = events.arr_get(idx)
+        var et = hs_str(hs_gp(ev.share(), "type"))
+        if has_win && et == "turn/start" {
+            turns = turns + 1
+            if count >= min_msgs && turns >= min_turns {
+                cut = idx
+                stopped = true
+            }
+        }
+        if !stopped && (et == "user/message" || et == "assistant/message") && is_append_surface_event(ev.share()) {
+            count = count + 1
+            var sources = hs_gp(ev.share(), "sourceEventSeqs")
+            var group_start = hs_i32(hs_gp(ev, "seq"))
+            if sources.tag() != TAG_UNDEF && !is_nullable(sources.share()) {
+                var j = 0
+                while j < sources.arr_len() {
+                    var s = hs_i32(sources.arr_get(j))
+                    if s < group_start {
+                        group_start = s
+                    }
+                    j = j + 1
+                }
+            }
+            if count >= max_messages {
+                cut = group_start
+                stopped = true
+            }
+        }
+        idx = idx - 1
+    }
+    var slice = JsVal.of_array()
+    var k = cut
+    while k < end_i {
+        slice.arr_push(events.arr_get(k))
+        k = k + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("events", slice)
+    out.set_str("hasMore", JsVal.of_bool(cut > 0))
+    return out
+}
+
+/// Convert a committed event to its wire entry (`entryFor`).
+pub fn entry_for(event JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("event"))
+    out.set_str("event", event)
+    return out
+}
+
+/// Encode one bounded logical page without changing its pagination cut (`pageRecords`).
+pub fn page_records(events JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < events.arr_len() {
+        out.arr_push(entry_for(events.arr_get(i)))
+        i = i + 1
+    }
+    return out
+}

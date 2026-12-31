@@ -1,0 +1,458 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/media-references` mirrored from
+// `packages/api/session-controller/src/media-references.ts`
+// (blob 7effd7a18e81836fdee4780e01c241a557872ac9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure-Auto Request/Response objects and embedded MIME lookup table replace Node `Request`/`Response`
+// and npm `mime-types` (documented in `media-references.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cosmokit.string.utf16_to_str
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_fs.index.is_fs_error
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn mr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn mr_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn mr_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn mr_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn mr_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn mr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), MrCb { op: op, st: st })
+}
+
+fn mr_base_headers(cache_ctl Str) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("X-Content-Type-Options", JsVal.of_str("nosniff"))
+    h.set_str("Content-Security-Policy", JsVal.of_str("sandbox; default-src 'none'"))
+    h.set_str("Cache-Control", JsVal.of_str(cache_ctl))
+    return h
+}
+
+fn mr_make_resp(status int, headers JsVal, body JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("status", JsVal.of_int(status))
+    r.set_str("headers", headers)
+    r.set_str("body", body)
+    return r
+}
+
+fn mr_fail_resp(method Str, status int, text Str) JsVal {
+    var body = JsVal.of_null()
+    if method != "HEAD" {
+        body = JsVal.of_str(text)
+    }
+    return mr_make_resp(status, mr_base_headers("private, no-store"), body)
+}
+
+fn mr_hex_val(c int) int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+fn mr_percent_decode(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 43 {
+            out.push(32)
+            i = i + 1
+        } else if c == 37 && i + 2 < u.len() {
+            var h1 = mr_hex_val(u.get(i + 1))
+            var h2 = mr_hex_val(u.get(i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                out.push(h1 * 16 + h2)
+                i = i + 3
+            } else {
+                out.push(c)
+                i = i + 1
+            }
+        } else {
+            out.push(c)
+            i = i + 1
+        }
+    }
+    return utf16_to_str(out)
+}
+
+fn mr_hex_digit(n int) int {
+    if n < 10 { return 48 + n }
+    return 55 + n
+}
+
+fn mr_is_unreserved_qs(c int) bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 42
+}
+
+fn mr_encode_qs(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 32 {
+            out.push(43)
+        } else if mr_is_unreserved_qs(c) {
+            out.push(c)
+        } else if c <= 127 {
+            out.push(37)
+            out.push(mr_hex_digit(c / 16))
+            out.push(mr_hex_digit(c % 16))
+        } else if c <= 2047 {
+            var b1 = 192 + (c / 64)
+            var b2 = 128 + (c % 64)
+            out.push(37)
+            out.push(mr_hex_digit(b1 / 16))
+            out.push(mr_hex_digit(b1 % 16))
+            out.push(37)
+            out.push(mr_hex_digit(b2 / 16))
+            out.push(mr_hex_digit(b2 % 16))
+        } else {
+            var b1 = 224 + (c / 4096)
+            var b2 = 128 + ((c / 64) % 64)
+            var b3 = 128 + (c % 64)
+            out.push(37)
+            out.push(mr_hex_digit(b1 / 16))
+            out.push(mr_hex_digit(b1 % 16))
+            out.push(37)
+            out.push(mr_hex_digit(b2 / 16))
+            out.push(mr_hex_digit(b2 % 16))
+            out.push(37)
+            out.push(mr_hex_digit(b3 / 16))
+            out.push(mr_hex_digit(b3 % 16))
+        }
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn mr_query_param(url Str, name Str) JsVal {
+    var u = str_to_utf16(url)
+    var qpos = -1
+    var hpos = u.len()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if qpos < 0 && c == 63 { qpos = i }
+        if c == 35 { hpos = i; i = u.len() } else { i = i + 1 }
+    }
+    if qpos < 0 { return JsVal.of_null() }
+    var pos = qpos + 1
+    while pos < hpos {
+        var amp = pos
+        while amp < hpos && u.get(amp) != 38 { amp = amp + 1 }
+        var eq = pos
+        while eq < amp && u.get(eq) != 61 { eq = eq + 1 }
+        var k_units = List<int>.new()
+        var j = pos
+        while j < eq { k_units.push(u.get(j)); j = j + 1 }
+        var key = mr_percent_decode(utf16_to_str(k_units))
+        if key == name {
+            var v_units = List<int>.new()
+            var m = eq + 1
+            while m < amp { v_units.push(u.get(m)); m = m + 1 }
+            return JsVal.of_str(mr_percent_decode(utf16_to_str(v_units)))
+        }
+        pos = amp + 1
+    }
+    return JsVal.of_null()
+}
+
+fn mr_has_nul(s Str) bool {
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == 0 { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn mr_is_absolute(p Str) bool {
+    var u = str_to_utf16(p)
+    if u.len() == 0 { return false }
+    var c0 = u.get(0)
+    if c0 == 47 || c0 == 92 { return true }
+    if u.len() >= 3 && ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && u.get(1) == 58 {
+        var c2 = u.get(2)
+        return c2 == 47 || c2 == 92
+    }
+    return false
+}
+
+fn mr_mime_lookup(path Str) Str {
+    var u = str_to_utf16(path)
+    var dot = -1
+    var i = u.len() - 1
+    while i >= 0 {
+        var c = u.get(i)
+        if c == 47 || c == 92 { i = -1 }
+        else if c == 46 { dot = i; i = -1 }
+        else { i = i - 1 }
+    }
+    if dot < 0 { return "application/octet-stream" }
+    var ext_u = List<int>.new()
+    var j = dot + 1
+    while j < u.len() {
+        var c = u.get(j)
+        if c >= 65 && c <= 90 { c = c + 32 }
+        ext_u.push(c)
+        j = j + 1
+    }
+    var fext = utf16_to_str(ext_u)
+    if fext == "png" { return "image/png" }
+    if fext == "jpg" || fext == "jpeg" { return "image/jpeg" }
+    if fext == "gif" { return "image/gif" }
+    if fext == "webp" { return "image/webp" }
+    if fext == "svg" { return "image/svg+xml" }
+    if fext == "ico" { return "image/x-icon" }
+    if fext == "txt" || fext == "log" || fext == "md" { return "text/plain" }
+    if fext == "html" || fext == "htm" { return "text/html" }
+    if fext == "css" { return "text/css" }
+    if fext == "js" || fext == "mjs" { return "text/javascript" }
+    if fext == "json" { return "application/json" }
+    if fext == "pdf" { return "application/pdf" }
+    if fext == "xml" { return "application/xml" }
+    if fext == "wasm" { return "application/wasm" }
+    return "application/octet-stream"
+}
+
+fn mr_fs_status(code Str) int {
+    if code == "FS_NOT_FOUND" { return 404 }
+    if code == "FS_NOT_REGULAR_FILE" || code == "FS_PERMISSION_DENIED" || code == "FS_SANDBOX_DENIED" { return 403 }
+    if code == "FS_TOO_LARGE" { return 413 }
+    if code == "FS_ABORTED" { return 499 }
+    return 500
+}
+
+fn mr_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "apply" {
+        var ctx_js = mr_arg(args, 0)
+        var max_bytes = mr_gp(mr_gp(mr_gp(ctx_js.share(), "attachments"), "imageLimits"), "maxImageBytes")
+        var est = JsVal.of_object()
+        est.set_str("ctx", ctx_js.share())
+        est.set_str("maxBytes", max_bytes)
+        var ef = mr_gp(ctx_js.share(), "effect")
+        if ef.tag() == TAG_FUNC {
+            var _e = mr_call_2(ef, ctx_js, mr_mk_cb("effect_setup", est), JsVal.of_str("session-controller: /api/file"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        var ctx_js = mr_gp(st.share(), "ctx")
+        var fetch_reg = mr_gp(mr_gp(ctx_js.share(), "connection"), "fetch")
+        var methods = JsVal.of_array()
+        methods.arr_push(JsVal.of_str("GET"))
+        methods.arr_push(JsVal.of_str("HEAD"))
+        var spec_obj = JsVal.of_object()
+        spec_obj.set_str("path", JsVal.of_str("/api/file"))
+        spec_obj.set_str("methods", methods)
+        spec_obj.set_str("requestBody", JsVal.of_str("buffered"))
+        spec_obj.set_str("fetch", mr_mk_cb("route_fetch", st))
+        return mr_call_1(mr_gp(fetch_reg.share(), "register"), fetch_reg, spec_obj)
+    }
+    if op == "route_fetch" {
+        var fs = mr_gp(mr_gp(st.share(), "ctx"), "fs")
+        var max_b = mr_gp(st, "maxBytes").as_int()
+        return serve_file(mr_arg(args, 0), fs, max_b)
+    }
+    if op == "after_resolve" {
+        var target = mr_arg(args, 0)
+        st.set_str("target", target.share())
+        var fs = mr_gp(st.share(), "fs")
+        var sig = mr_gp(st.share(), "signal")
+        return mr_call_2(mr_gp(fs.share(), "stat"), fs, target, sig)
+    }
+    if op == "after_stat" {
+        var info = mr_arg(args, 0)
+        var method = mr_str(mr_gp(st.share(), "method"))
+        if info.tag() == TAG_UNDEF || is_nullable(info.share()) {
+            return mr_fail_resp(method, 404, "not found")
+        }
+        if mr_str(mr_gp(info.share(), "type")) != "file" {
+            return mr_fail_resp(method, 403, "not a regular file")
+        }
+        var max_b = mr_gp(st.share(), "maxBytes").as_int()
+        var sz_v = mr_gp(info.share(), "size")
+        if sz_v.tag() != TAG_UNDEF && sz_v.is_finite_number() && sz_v.as_f64() > max_b.to(f64) {
+            return mr_fail_resp(method, 413, "file exceeds byte limit")
+        }
+        var ver = mr_str(mr_gp(info.share(), "version"))
+        var qv = mr_gp(st.share(), "qv")
+        if qv.tag() != TAG_STR || qv.as_str() != ver {
+            var loc = "?path=" + mr_encode_qs(mr_str(mr_gp(st, "path"))) + "&v=" + mr_encode_qs(ver)
+            var h = mr_base_headers("private, no-store")
+            h.set_str("Location", JsVal.of_str(loc))
+            return mr_make_resp(302, h, JsVal.of_null())
+        }
+        var headers = mr_base_headers("private, max-age=31536000, immutable")
+        var target = mr_gp(st.share(), "target")
+        headers.set_str("Content-Type", JsVal.of_str(mr_mime_lookup(mr_str(mr_gp(target.share(), "displayPath")))))
+        if method == "HEAD" {
+            if sz_v.tag() == TAG_INT {
+                headers.set_str("Content-Length", JsVal.of_str(sz_v.as_int().to(Str)))
+            } else if sz_v.is_finite_number() {
+                var si i64 = sz_v.as_f64().to(i64)
+                headers.set_str("Content-Length", JsVal.of_str(si.to(Str)))
+            }
+            return mr_make_resp(200, headers, JsVal.of_null())
+        }
+        st.set_str("headers", headers)
+        var fs = mr_gp(st.share(), "fs")
+        var sig = mr_gp(st.share(), "signal")
+        var rp = promise_resolve(mr_call_3(mr_gp(fs.share(), "readBytes"), fs, target, sig, JsVal.of_int(max_b)))
+        return promise_then(rp, mr_mk_cb("after_read", st), JsVal.of_undefined())
+    }
+    if op == "after_read" {
+        var bytes = mr_arg(args, 0)
+        var headers = mr_gp(st, "headers")
+        var blen = mr_gp(bytes.share(), "byteLength")
+        if blen.tag() == TAG_INT {
+            headers.set_str("Content-Length", JsVal.of_str(blen.as_int().to(Str)))
+        } else if blen.is_finite_number() {
+            var bi i64 = blen.as_f64().to(i64)
+            headers.set_str("Content-Length", JsVal.of_str(bi.to(Str)))
+        } else {
+            headers.set_str("Content-Length", JsVal.of_str(bytes.arr_len().to(Str)))
+        }
+        return mr_make_resp(200, headers, bytes)
+    }
+    if op == "on_err" {
+        var err = mr_arg(args, 0)
+        if !is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var code = mr_str(mr_gp(err, "code"))
+        return mr_fail_resp(mr_str(mr_gp(st, "method")), mr_fs_status(code), code)
+    }
+    return JsVal.of_undefined()
+}
+
+type MrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Serve one bounded GET/HEAD `/api/file` request through `fs`.
+pub fn serve_file(request JsVal, fs JsVal, max_bytes int) JsVal {
+    var method = mr_str(mr_gp(request.share(), "method"))
+    var url = mr_str(mr_gp(request.share(), "url"))
+    var path_v = mr_query_param(url.clone(), "path")
+    if path_v.tag() == TAG_NULL || mr_str(path_v.share()).len() == 0 {
+        return promise_resolve(mr_fail_resp(method, 400, "missing path"))
+    }
+    var path = mr_str(path_v)
+    if mr_has_nul(path.clone()) || !mr_is_absolute(path.clone()) {
+        return promise_resolve(mr_fail_resp(method, 400, "absolute path required"))
+    }
+    var qv = mr_query_param(url, "v")
+    var sig = mr_gp(request, "signal")
+    var st = JsVal.of_object()
+    st.set_str("method", JsVal.of_str(method))
+    st.set_str("path", JsVal.of_str(path.clone()))
+    st.set_str("qv", qv)
+    st.set_str("fs", fs.share())
+    st.set_str("signal", sig.share())
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+
+    var ropts = JsVal.of_object()
+    ropts.set_str("signal", sig)
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p0 = JsVal.of_undefined()
+    try {
+        p0 = promise_resolve(mr_call_2(mr_gp(fs.share(), "resolve"), fs, JsVal.of_str(path), ropts))
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        return mr_dispatch("on_err", st, JsVal.of_undefined(), _mr_one_arg(err))
+    }
+    var p1 = promise_then(p0, mr_mk_cb("after_resolve", st.share()), JsVal.of_undefined())
+    var p2 = promise_then(p1, mr_mk_cb("after_stat", st.share()), JsVal.of_undefined())
+    return promise_then(p2, JsVal.of_undefined(), mr_mk_cb("on_err", st))
+}
+
+fn _mr_one_arg(a0 JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return a
+}
+
+/// File-display contribution plugin (`SessionMediaReferences`).
+pub fn session_media_references_plugin() JsVal {
+    var inject = JsVal.of_array()
+    inject.arr_push(JsVal.of_str("connection"))
+    inject.arr_push(JsVal.of_str("fs"))
+    inject.arr_push(JsVal.of_str("attachments"))
+    var p = JsVal.of_object()
+    p.set_str("inject", inject)
+    p.set_str("apply", mr_mk_cb("apply", JsVal.of_undefined()))
+    return p
+}
