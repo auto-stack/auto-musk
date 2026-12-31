@@ -1,6 +1,6 @@
 # PLAN-215 · `@deepseek-ai/dsh-api-terminal-controller` Host 终端、Agent 句柄与控制器服务（第 2/3 片，闭合 Host 8/16 文件）
 
-> 状态：实施中（2026-12-31） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-31，Round 2 `VERDICT: PASS`，`blocking_findings: 0`） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-api-terminal-controller`（Host 剩余 `src/{agent,terminal,index}.ts`，闭合 Host 8/16；余下 8 份 `src/client/*.ts` 留作 `scc_deferred_sources` 交接 `PLAN-216`）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-163~199` 物理隔离）
 
