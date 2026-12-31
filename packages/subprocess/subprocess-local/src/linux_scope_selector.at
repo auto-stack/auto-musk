@@ -1,0 +1,181 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/linux-scope-selector` mirrored from
+// `packages/subprocess/subprocess-local/src/linux-scope-selector.ts`
+// (blob 552b5d004fff2ee89161f3d18668e03c62be1e0a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Marker type for `LinuxScopeObservations`.
+pub type LinuxScopeObservations {
+    pub raw JsVal
+}
+
+/// Marker type for `LinuxProbeTrigger`.
+pub type LinuxProbeTrigger {
+    pub raw JsVal
+}
+
+/// Marker type for `LinuxScopeDecision`.
+pub type LinuxScopeDecision {
+    pub raw JsVal
+}
+
+/// Marker type for `LinuxScopeSelector`.
+pub type LinuxScopeSelector {
+    pub js_val JsVal
+}
+
+fn lss_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lss_call0(obj JsVal, method Str) JsVal {
+    var fn_v = lss_gp(obj.share(), method)
+    if fn_v.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return proxy_apply(fn_v, obj, List<JsVal>.new())
+}
+
+fn lss_opt_str_eq(a JsVal, b JsVal) bool {
+    if a.tag() == TAG_UNDEF && b.tag() == TAG_UNDEF { return true }
+    if a.tag() == TAG_STR && b.tag() == TAG_STR { return a.as_str() == b.as_str() }
+    return false
+}
+
+fn lss_probe(st JsVal, trigger Str) JsVal {
+    var gen = lss_gp(st.share(), "generation").as_int() + 1
+    st.set_str("generation", JsVal.of_int(gen))
+    var obs = lss_gp(st.share(), "observe")
+    var listener = lss_call0(obs.share(), "managerListener")
+    var launcher = lss_call0(obs.share(), "launcherIdentity")
+    var literal_argv = lss_call0(obs, "probe")
+    if literal_argv.tag() == TAG_UNDEF {
+        var next_st = JsVal.of_object()
+        next_st.set_str("kind", JsVal.of_str("unavailable"))
+        next_st.set_str("listener", listener)
+        st.set_str("state", next_st)
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("fallback"))
+        d.set_str("reason", JsVal.of_str("probe-unavailable"))
+        d.set_str("probe", JsVal.of_str(trigger))
+        return d
+    }
+    var next_av = JsVal.of_object()
+    next_av.set_str("kind", JsVal.of_str("available"))
+    next_av.set_str("literalArgv", literal_argv.share())
+    next_av.set_str("launcher", launcher)
+    st.set_str("state", next_av)
+    var d_ok = JsVal.of_object()
+    d_ok.set_str("kind", JsVal.of_str("scope"))
+    d_ok.set_str("reason", JsVal.of_str("probe-available"))
+    d_ok.set_str("literalArgv", literal_argv)
+    d_ok.set_str("generation", JsVal.of_int(gen))
+    d_ok.set_str("probe", JsVal.of_str(trigger))
+    return d_ok
+}
+
+fn lss_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "select" {
+        var cur = lss_gp(st.share(), "state")
+        var kind = lss_gp(cur.share(), "kind").as_str()
+        if kind == "unprobed" {
+            return lss_probe(st, lss_gp(cur, "trigger").as_str())
+        }
+        var obs = lss_gp(st.share(), "observe")
+        if kind == "available" {
+            var cur_launcher = lss_call0(obs.share(), "launcherIdentity")
+            if !lss_opt_str_eq(cur_launcher, lss_gp(cur.share(), "launcher")) {
+                return lss_probe(st, "launcher-changed")
+            }
+            var conf = lss_call0(obs, "confirmManager")
+            if conf.tag() == TAG_BOOL && conf.as_bool() {
+                var d = JsVal.of_object()
+                d.set_str("kind", JsVal.of_str("scope"))
+                d.set_str("reason", JsVal.of_str("manager-confirmed"))
+                d.set_str("literalArgv", lss_gp(cur, "literalArgv"))
+                d.set_str("generation", lss_gp(st, "generation"))
+                d.set_str("probe", JsVal.of_undefined())
+                return d
+            }
+            var df = JsVal.of_object()
+            df.set_str("kind", JsVal.of_str("fallback"))
+            df.set_str("reason", JsVal.of_str("manager-unconfirmed"))
+            df.set_str("probe", JsVal.of_undefined())
+            return df
+        }
+        var listener = lss_call0(obs, "managerListener")
+        if listener.tag() == TAG_UNDEF {
+            var dn = JsVal.of_object()
+            dn.set_str("kind", JsVal.of_str("fallback"))
+            dn.set_str("reason", JsVal.of_str("no-listener"))
+            dn.set_str("probe", JsVal.of_undefined())
+            return dn
+        }
+        if lss_opt_str_eq(listener, lss_gp(cur, "listener")) {
+            var ds = JsVal.of_object()
+            ds.set_str("kind", JsVal.of_str("fallback"))
+            ds.set_str("reason", JsVal.of_str("same-listener"))
+            ds.set_str("probe", JsVal.of_undefined())
+            return ds
+        }
+        return lss_probe(st, "new-listener")
+    }
+    if op == "scopeNotStarted" {
+        if args.len() > 0 && args.get(0).tag() == TAG_INT {
+            var g = args.get(0).as_int()
+            if g == lss_gp(st.share(), "generation").as_int() {
+                var u = JsVal.of_object()
+                u.set_str("kind", JsVal.of_str("unprobed"))
+                u.set_str("trigger", JsVal.of_str("scope-not-started"))
+                st.set_str("state", u)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type LssCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return lss_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LssCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn lss_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), LssCb { op: op, st: st })
+}
+
+/// Create a `LinuxScopeSelector` over injected `observe` host checks.
+pub fn linux_scope_selector_create(observe JsVal) JsVal {
+    var init_st = JsVal.of_object()
+    init_st.set_str("kind", JsVal.of_str("unprobed"))
+    init_st.set_str("trigger", JsVal.of_str("first"))
+    var st = JsVal.of_object()
+    st.set_str("observe", observe)
+    st.set_str("state", init_st)
+    st.set_str("generation", JsVal.of_int(0))
+    var inst = JsVal.of_object()
+    inst.set_str("select", lss_mk_cb("select", st.share()))
+    inst.set_str("scopeNotStarted", lss_mk_cb("scopeNotStarted", st))
+    return inst
+}

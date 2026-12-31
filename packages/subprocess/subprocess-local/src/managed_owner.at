@@ -1,0 +1,122 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/managed-owner` mirrored from
+// `packages/subprocess/subprocess-local/src/managed-owner.ts`
+// (blob ee14cecc7505814d1808c8e12aeb329ce90bedb4) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_BOOL int = 2
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Marker type for `BoundProcessOwner`.
+pub type BoundProcessOwner {
+    pub raw JsVal
+}
+
+/// Marker type for `ManagedProcessLaunch`.
+pub type ManagedProcessLaunch {
+    pub raw JsVal
+}
+
+fn mo_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mo_dispatch(op Str, st JsVal, _args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_true" {
+        return JsVal.of_bool(true)
+    }
+    if op == "on_abort" {
+        var res = mo_gp(st, "resolve")
+        if res.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_bool(false))
+            var _r = proxy_apply(res, JsVal.of_undefined(), a)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "cleanup_listener" {
+        var sig = mo_gp(st.share(), "signal")
+        var rel = mo_gp(sig.share(), "removeEventListener")
+        if rel.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(JsVal.of_str("abort"))
+            ra.push(mo_gp(st.share(), "onAbort"))
+            var _x = proxy_apply(rel, sig, ra)
+        }
+        if _args.len() > 0 { return _args.get(0).share() }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type MoCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return mo_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MoCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mo_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), MoCb { op: op, st: st })
+}
+
+/// Apply an optional abort bound to one shared wait promise (`waitWithAbort`).
+pub fn wait_with_abort(pending JsVal, signal JsVal) JsVal {
+    if signal.tag() == TAG_OBJECT {
+        var ab = mo_gp(signal.share(), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            var _c = promise_then(pending, JsVal.of_undefined(), mo_mk_cb("noop", JsVal.of_object()))
+            return promise_resolve(JsVal.of_bool(false))
+        }
+    }
+    if is_nullable(signal.share()) {
+        return promise_then(pending, mo_mk_cb("resolve_true", JsVal.of_object()), JsVal.of_undefined())
+    }
+    var pwr = promise_with_resolvers()
+    var res_fn = mo_gp(pwr.share(), "resolve")
+    var out_p = mo_gp(pwr, "promise")
+    var ast = JsVal.of_object()
+    ast.set_str("resolve", res_fn.share())
+    var on_abort = mo_mk_cb("on_abort", ast)
+
+    var ael = mo_gp(signal.share(), "addEventListener")
+    if ael.tag() == TAG_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("once", JsVal.of_bool(true))
+        var la = List<JsVal>.new()
+        la.push(JsVal.of_str("abort"))
+        la.push(on_abort.share())
+        la.push(opts.move)
+        var _l = proxy_apply(ael, signal.share(), la)
+    }
+
+    var p_true = promise_then(pending, mo_mk_cb("resolve_true", JsVal.of_object()), JsVal.of_undefined())
+    var _r1 = promise_then(p_true, res_fn, mo_gp(pwr, "reject"))
+
+    var cst = JsVal.of_object()
+    cst.set_str("signal", signal)
+    cst.set_str("onAbort", on_abort)
+    return promise_then(out_p, mo_mk_cb("cleanup_listener", cst.share()), mo_mk_cb("cleanup_listener", cst))
+}

@@ -1,0 +1,334 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/runner-protocol` mirrored from
+// `packages/subprocess/subprocess-local/src/runner-protocol.ts`
+// (blob 0f98229ff9f2b75cfc7e5fe8a712d1c7d980d49a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs` file creation/consumption/cleanup functions are documented in `runner-protocol.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+/// Marker type for `LinuxLaunchRequest`.
+pub type LinuxLaunchRequest { pub raw JsVal }
+/// Marker type for `SerializedRunnerError`.
+pub type SerializedRunnerError { pub raw JsVal }
+/// Marker type for `LinuxStartupError`.
+pub type LinuxStartupError { pub raw JsVal }
+/// Marker type for `WindowsStartRequest`.
+pub type WindowsStartRequest { pub raw JsVal }
+/// Marker type for `WindowsTerminateRequest`.
+pub type WindowsTerminateRequest { pub raw JsVal }
+/// Marker type for `WindowsRunnerResult`.
+pub type WindowsRunnerResult { pub raw JsVal }
+/// Marker type for `LinuxLaunchFiles`.
+pub type LinuxLaunchFiles { pub raw JsVal }
+
+fn rp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rp_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn rp_in_list(list List<Str>, target Str) bool {
+    var i = 0
+    while i < list.len() {
+        if list.get(i) == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn rp_has_exact_keys(obj JsVal, required List<Str>, optional List<Str>) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var i = 0
+    while i < required.len() {
+        if !rp_has_own(obj.share(), required.get(i).clone()) { return false }
+        i = i + 1
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var j = 0
+    while j < keys.len() {
+        var k = keys.get(j).clone()
+        if !rp_in_list(required, k.clone()) && !rp_in_list(optional, k) {
+            return false
+        }
+        j = j + 1
+    }
+    return true
+}
+
+fn rp_is_string_record(val JsVal) bool {
+    if val.tag() != TAG_OBJECT { return false }
+    var keys = val.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var v = rp_gp(val.share(), keys.get(i).clone())
+        if v.tag() != TAG_STR { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn rp_is_serialized_error(val JsVal) bool {
+    var req = List<Str>.new()
+    req.push("name")
+    req.push("message")
+    var opt = List<Str>.new()
+    opt.push("code")
+    opt.push("syscall")
+    opt.push("path")
+    if !rp_has_exact_keys(val.share(), req, opt) { return false }
+    if rp_gp(val.share(), "name").tag() != TAG_STR { return false }
+    if rp_gp(val.share(), "message").tag() != TAG_STR { return false }
+    var c = rp_gp(val.share(), "code")
+    if c.tag() != TAG_UNDEF && c.tag() != TAG_STR { return false }
+    var s = rp_gp(val.share(), "syscall")
+    if s.tag() != TAG_UNDEF && s.tag() != TAG_STR { return false }
+    var p = rp_gp(val, "path")
+    if p.tag() != TAG_UNDEF && p.tag() != TAG_STR { return false }
+    return true
+}
+
+fn rp_parse_error_result(val JsVal) JsVal {
+    var req = List<Str>.new()
+    req.push("type")
+    req.push("error")
+    var opt = List<Str>.new()
+    var err = rp_gp(val.share(), "error")
+    if !rp_has_exact_keys(val.share(), req, opt) || !rp_is_serialized_error(err.share()) {
+        throw_plain_error("Error", "subprocess runner emitted an invalid error result")
+    }
+    var ty = rp_gp(val, "type")
+    if ty.tag() != TAG_STR || ty.as_str() != "error" {
+        throw_plain_error("Error", "subprocess runner emitted an unknown error result")
+    }
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("error"))
+    out.set_str("error", err)
+    return out
+}
+
+fn rp_is_absolute(p Str) bool {
+    if p.len() == 0 { return false }
+    var c0 = p.char_at(0).to_codepoint()
+    if c0 == 47 || c0 == 92 { return true }
+    if p.len() >= 2 && p.char_at(1).to_codepoint() == 58 {
+        return (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+    }
+    return false
+}
+
+fn rp_split_dir_base(p Str) JsVal {
+    var last = -1
+    var sep = "/"
+    var i = 0
+    while i < p.len() {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 {
+            last = i
+            if cp == 92 { sep = "\\" }
+        }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    if last < 0 {
+        out.set_str("dir", JsVal.of_str("."))
+        out.set_str("base", JsVal.of_str(p))
+        out.set_str("sep", JsVal.of_str(sep))
+        return out
+    }
+    var d = p.slice(0, last).to(Str)
+    if last == 0 { d = p.slice(0, 1).to(Str) }
+    out.set_str("dir", JsVal.of_str(d))
+    out.set_str("base", JsVal.of_str(p.slice(last + 1, p.len()).to(Str)))
+    out.set_str("sep", JsVal.of_str(sep))
+    return out
+}
+
+/// Validate sibling paths from an absolute Linux launch-request locator (`linuxLaunchFilesFromLocator`).
+pub fn linux_launch_files_from_locator(request_path Str) JsVal {
+    var parts = rp_split_dir_base(request_path.clone())
+    var base = rp_gp(parts.share(), "base").as_str()
+    if !rp_is_absolute(request_path.clone()) || base != "launch-request.json" {
+        throw_plain_error("Error", "subprocess runner received an invalid Linux launch-request locator")
+    }
+    var dir = rp_gp(parts.share(), "dir").as_str()
+    var sep = rp_gp(parts, "sep").as_str()
+    var out = JsVal.of_object()
+    out.set_str("directory", JsVal.of_str(dir.clone()))
+    out.set_str("requestPath", JsVal.of_str(request_path))
+    out.set_str("startupErrorPath", JsVal.of_str(dir + sep + "startup-error.json"))
+    return out
+}
+
+/// Strictly parse a Windows start request (`parseWindowsStartRequest`).
+pub fn parse_windows_start_request(val JsVal) JsVal {
+    var req = List<Str>.new()
+    req.push("type")
+    req.push("cwd")
+    req.push("env")
+    var opt = List<Str>.new()
+    opt.push("control")
+    if !rp_has_exact_keys(val.share(), req, opt) {
+        throw_plain_error("Error", "subprocess runner received an invalid Windows start request")
+    }
+    var ty = rp_gp(val.share(), "type")
+    var cwd = rp_gp(val.share(), "cwd")
+    var env = rp_gp(val.share(), "env")
+    var ctrl = rp_gp(val, "control")
+    if ty.tag() != TAG_STR || ty.as_str() != "start" || cwd.tag() != TAG_STR || !rp_is_string_record(env.share()) || (ctrl.tag() != TAG_UNDEF && (ctrl.tag() != TAG_STR || ctrl.as_str() != "pipe")) {
+        throw_plain_error("Error", "subprocess runner received an invalid Windows start request")
+    }
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("start"))
+    out.set_str("cwd", cwd)
+    out.set_str("env", env)
+    if ctrl.tag() == TAG_STR {
+        out.set_str("control", JsVal.of_str("pipe"))
+    }
+    return out
+}
+
+/// Return true only for the exact payload-free terminate message (`isWindowsTerminateRequest`).
+pub fn is_windows_terminate_request(val JsVal) bool {
+    var req = List<Str>.new()
+    req.push("type")
+    var opt = List<Str>.new()
+    if !rp_has_exact_keys(val.share(), req, opt) { return false }
+    var ty = rp_gp(val, "type")
+    return ty.tag() == TAG_STR && ty.as_str() == "terminate"
+}
+
+/// Strictly parse one of the two Windows direct-result branches (`parseWindowsRunnerResult`).
+pub fn parse_windows_runner_result(val JsVal) JsVal {
+    if val.tag() != TAG_OBJECT {
+        throw_plain_error("Error", "subprocess runner emitted an invalid Windows result")
+    }
+    var ty = rp_gp(val.share(), "type")
+    if ty.tag() != TAG_STR {
+        throw_plain_error("Error", "subprocess runner emitted an invalid Windows result")
+    }
+    var tstr = ty.as_str()
+    if tstr == "error" {
+        return rp_parse_error_result(val)
+    }
+    if tstr == "target-exit" {
+        var req = List<Str>.new()
+        req.push("type")
+        req.push("exitCode")
+        var opt = List<Str>.new()
+        var ec = rp_gp(val.share(), "exitCode")
+        var valid_ec = false
+        var out_ec = JsVal.of_int(0)
+        if ec.tag() == TAG_INT && ec.as_int() >= 0 {
+            valid_ec = true
+            out_ec = ec
+        } else if ec.tag() == TAG_FLOAT {
+            var fx = ec.as_f64()
+            var ti = fx.to(i64)
+            if (fx - fx) == 0.0d && fx >= 0.0d && ti.to(f64) == fx {
+                valid_ec = true
+                out_ec = JsVal.of_int(ti.to(int))
+            }
+        }
+        if !rp_has_exact_keys(val, req, opt) || !valid_ec {
+            throw_plain_error("Error", "subprocess runner emitted an invalid target-exit result")
+        }
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("target-exit"))
+        out.set_str("exitCode", out_ec)
+        return out
+    }
+    throw_plain_error("Error", "subprocess runner emitted an unknown Windows result: " + tstr)
+    return JsVal.of_undefined()
+}
+
+/// Convert an unknown failure into bounded serializable error fields (`serializeRunnerError`).
+pub fn serialize_runner_error(err JsVal) JsVal {
+    var out = JsVal.of_object()
+    if err.tag() == TAG_OBJECT {
+        var nm = rp_gp(err.share(), "name")
+        var msg = rp_gp(err.share(), "message")
+        var name_s = "Error"
+        if nm.tag() == TAG_STR { name_s = nm.as_str() }
+        var msg_s = ""
+        if msg.tag() == TAG_STR { msg_s = msg.as_str() }
+        out.set_str("name", JsVal.of_str(name_s))
+        out.set_str("message", JsVal.of_str(msg_s))
+        var c = rp_gp(err.share(), "code")
+        if c.tag() == TAG_STR { out.set_str("code", c) }
+        var sc = rp_gp(err.share(), "syscall")
+        if sc.tag() == TAG_STR { out.set_str("syscall", sc) }
+        var p = rp_gp(err, "path")
+        if p.tag() == TAG_STR { out.set_str("path", p) }
+        return out
+    }
+    out.set_str("name", JsVal.of_str("Error"))
+    if err.tag() == TAG_STR {
+        out.set_str("message", err)
+    } else if err.tag() == TAG_INT {
+        out.set_str("message", JsVal.of_str(err.as_int().to(Str)))
+    } else {
+        out.set_str("message", JsVal.of_str(""))
+    }
+    return out
+}
+
+/// Rebuild a Node-shaped error object from a strict runner record (`deserializeRunnerError`).
+pub fn deserialize_runner_error(serialized JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("name", rp_gp(serialized.share(), "name"))
+    out.set_str("message", rp_gp(serialized.share(), "message"))
+    var c = rp_gp(serialized.share(), "code")
+    if c.tag() == TAG_STR { out.set_str("code", c) }
+    var sc = rp_gp(serialized.share(), "syscall")
+    if sc.tag() == TAG_STR { out.set_str("syscall", sc) }
+    var p = rp_gp(serialized, "path")
+    if p.tag() == TAG_STR { out.set_str("path", p) }
+    return out
+}
+
+/// Host `node:fs` launch-file creation seam (see `runner-protocol.toml` `[gaps]`).
+pub fn create_linux_launch_files(_request JsVal) JsVal {
+    throw_plain_error("Error", "createLinuxLaunchFiles requires host node:fs bindings")
+    return JsVal.of_undefined()
+}
+
+/// Host `node:fs` launch-request consume seam (see `runner-protocol.toml` `[gaps]`).
+pub fn consume_linux_launch_request(_request_path Str) JsVal {
+    throw_plain_error("Error", "consumeLinuxLaunchRequest requires host node:fs bindings")
+    return JsVal.of_undefined()
+}
+
+/// Host `node:fs` startup-error writer seam (see `runner-protocol.toml` `[gaps]`).
+pub fn write_linux_startup_error(_files JsVal, _error JsVal) void {
+    throw_plain_error("Error", "writeLinuxStartupError requires host node:fs bindings")
+}
+
+/// Host `node:fs` startup-error reader seam (see `runner-protocol.toml` `[gaps]`).
+pub fn read_linux_startup_error(_path Str) JsVal {
+    return JsVal.of_undefined()
+}
+
+/// Host `node:fs` cleanup seam (no-op in pure Auto without host fs).
+pub fn cleanup_linux_launch_files(_files JsVal) void {
+}

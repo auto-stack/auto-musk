@@ -1,0 +1,242 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/windows-inspector` mirrored from
+// `packages/subprocess/subprocess-local/src/windows-inspector.ts`
+// (blob 3f7e393411e6b89ec7b80fd31bdcb9a069d74185) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Lazy `koffi` Toolhelp32/GetProcessTimes/taskkill native bindings are deferred and documented
+// in `windows-inspector.toml` `[gaps]`; all tree-walk and identity-fencing decision logic is pure Auto.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Marker type for `ProcessEntry`.
+pub type ProcessEntry { pub raw JsVal }
+/// Marker type for `WindowsProcessState`.
+pub type WindowsProcessState { pub raw JsVal }
+/// Marker type for `WindowsProcessInspectorInternals`.
+pub type WindowsProcessInspectorInternals { pub raw JsVal }
+/// Marker type for `WindowsProcessInspector`.
+pub type WindowsProcessInspector { pub js_val JsVal }
+
+fn wi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wi_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn wi_visit(pid_str Str, by_parent JsVal, visited JsVal, started JsVal, result JsVal) void {
+    if wi_has_own(visited.share(), pid_str.clone()) { return }
+    visited.set_str(pid_str.clone(), JsVal.of_bool(true))
+    var children = wi_gp(by_parent.share(), pid_str.clone())
+    if children.tag() == TAG_ARRAY {
+        var i = 0
+        while i < children.arr_len() {
+            var ch = children.arr_get(i)
+            var cpid = wi_gp(ch, "pid").as_int().to(Str)
+            wi_visit(cpid, by_parent.share(), visited.share(), started.share(), result.share())
+            i = i + 1
+        }
+    }
+    var pid_num = 0
+    var pi = 0
+    while pi < pid_str.len() {
+        pid_num = (pid_num * 10) + (pid_str.char_at(pi).to_codepoint() - 48)
+        pi = pi + 1
+    }
+    if started.tag() == TAG_FUNC {
+        var sa = List<JsVal>.new()
+        sa.push(JsVal.of_int(pid_num))
+        var id = proxy_apply(started, JsVal.of_undefined(), sa)
+        if id.tag() != TAG_UNDEF {
+            var node = JsVal.of_object()
+            node.set_str("pid", JsVal.of_int(pid_num))
+            node.set_str("started", id)
+            result.arr_push(node)
+        }
+    }
+}
+
+/// Walk a process table from `root_pid` in children-first order (`windowsProcessTree`).
+pub fn windows_process_tree(entries JsVal, root_pid int, started JsVal) JsVal {
+    var result = JsVal.of_array()
+    if entries.tag() != TAG_ARRAY { return result }
+    var by_pid = JsVal.of_object()
+    var by_parent = JsVal.of_object()
+    var i = 0
+    while i < entries.arr_len() {
+        var entry = entries.arr_get(i)
+        var pid_s = wi_gp(entry.share(), "pid").as_int().to(Str)
+        var ppid_s = wi_gp(entry.share(), "parentPid").as_int().to(Str)
+        by_pid.set_str(pid_s, entry.share())
+        var list = wi_gp(by_parent.share(), ppid_s.clone())
+        if list.tag() != TAG_ARRAY {
+            list = JsVal.of_array()
+            by_parent.set_str(ppid_s, list.share())
+        }
+        list.arr_push(entry)
+        i = i + 1
+    }
+    var root_s = root_pid.to(Str)
+    if !wi_has_own(by_pid, root_s.clone()) { return result }
+    var visited = JsVal.of_object()
+    wi_visit(root_s, by_parent, visited, started, result.share())
+    return result
+}
+
+fn wi_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "foregroundPgid" {
+        if args.len() > 0 { return args.get(0).share() }
+        return JsVal.of_int(0)
+    }
+    if op == "isStdinWaiting" {
+        return JsVal.of_bool(false)
+    }
+    if op == "isAlive" {
+        if args.len() == 0 { return JsVal.of_bool(false) }
+        var identity = args.get(0).share()
+        var internals = wi_gp(st, "internals")
+        var ps_fn = wi_gp(internals.share(), "processState")
+        if ps_fn.tag() != TAG_FUNC { return JsVal.of_bool(false) }
+        var pa = List<JsVal>.new()
+        pa.push(wi_gp(identity.share(), "pid"))
+        var state = proxy_apply(ps_fn, internals, pa)
+        if state.tag() != TAG_OBJECT { return JsVal.of_bool(false) }
+        var act_v = wi_gp(state.share(), "active")
+        var active = act_v.tag() == TAG_BOOL && act_v.as_bool()
+        var s_started = wi_gp(state, "started")
+        var i_started = wi_gp(identity, "started")
+        return JsVal.of_bool(active && s_started.tag() == TAG_STR && i_started.tag() == TAG_STR && s_started.as_str() == i_started.as_str())
+    }
+    if op == "started_of" {
+        var internals = wi_gp(st, "internals")
+        var ps_fn = wi_gp(internals.share(), "processState")
+        if ps_fn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+        var pa = List<JsVal>.new()
+        if args.len() > 0 { pa.push(args.get(0).share()) }
+        var state = proxy_apply(ps_fn, internals, pa)
+        if state.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+        return wi_gp(state, "started")
+    }
+    if op == "snapshot" {
+        var internals = wi_gp(st, "internals")
+        var sst = JsVal.of_object()
+        sst.set_str("internals", internals)
+        sst.set_str("entries", JsVal.of_undefined())
+        var snap = JsVal.of_object()
+        snap.set_str("tree", wi_mk_cb("snap_tree", sst.share()))
+        snap.set_str("group", wi_mk_cb("snap_tree", sst.share()))
+        snap.set_str("session", wi_mk_cb("snap_session", sst.share()))
+        snap.set_str("alive", wi_mk_cb("isAlive", st))
+        return snap
+    }
+    if op == "snap_session" {
+        return JsVal.of_array()
+    }
+    if op == "snap_tree" {
+        var entries = wi_gp(st.share(), "entries")
+        var internals = wi_gp(st.share(), "internals")
+        if entries.tag() != TAG_ARRAY {
+            var sf = wi_gp(internals.share(), "snapshot")
+            if sf.tag() == TAG_FUNC {
+                entries = proxy_apply(sf, internals.share(), List<JsVal>.new())
+                st.set_str("entries", entries.share())
+            } else {
+                entries = JsVal.of_array()
+            }
+        }
+        var root_pid = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT { root_pid = args.get(0).as_int() }
+        return windows_process_tree(entries, root_pid, wi_mk_cb("started_of", st))
+    }
+    if op == "signalGroup" {
+        var pid = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT { pid = args.get(0).as_int() }
+        var sig = ""
+        if args.len() > 1 && args.get(1).tag() == TAG_STR { sig = args.get(1).as_str() }
+        var internals = wi_gp(st, "internals")
+        var tk = wi_gp(internals.share(), "taskkill")
+        if tk.tag() == TAG_FUNC {
+            var ta = List<JsVal>.new()
+            ta.push(JsVal.of_int(pid))
+            ta.push(JsVal.of_bool(sig == "SIGKILL"))
+            var _r = proxy_apply(tk, internals, ta)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "signalProcess" {
+        if args.len() == 0 { return JsVal.of_undefined() }
+        var identity = args.get(0).share()
+        var sig = ""
+        if args.len() > 1 && args.get(1).tag() == TAG_STR { sig = args.get(1).as_str() }
+        var alive_args = List<JsVal>.new()
+        alive_args.push(identity.share())
+        var alive_v = wi_dispatch("isAlive", st.share(), alive_args)
+        if alive_v.tag() == TAG_BOOL && alive_v.as_bool() {
+            var internals = wi_gp(st, "internals")
+            var tk = wi_gp(internals.share(), "taskkill")
+            if tk.tag() == TAG_FUNC {
+                var ta = List<JsVal>.new()
+                ta.push(wi_gp(identity, "pid"))
+                ta.push(JsVal.of_bool(sig == "SIGKILL"))
+                var _r = proxy_apply(tk, internals, ta)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type WiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return wi_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wi_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WiCb { op: op, st: st })
+}
+
+/// Create a `WindowsProcessInspector` over injectable `internals`.
+pub fn create_windows_process_inspector(internals JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("internals", internals)
+    var inst = JsVal.of_object()
+    inst.set_str("foregroundPgid", wi_mk_cb("foregroundPgid", st.share()))
+    inst.set_str("isStdinWaiting", wi_mk_cb("isStdinWaiting", st.share()))
+    inst.set_str("isAlive", wi_mk_cb("isAlive", st.share()))
+    inst.set_str("snapshot", wi_mk_cb("snapshot", st.share()))
+    inst.set_str("signalGroup", wi_mk_cb("signalGroup", st.share()))
+    inst.set_str("signalProcess", wi_mk_cb("signalProcess", st))
+    return inst
+}

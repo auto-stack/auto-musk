@@ -1,0 +1,257 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/output` mirrored from
+// `packages/subprocess/subprocess-local/src/output.ts`
+// (blob 837d9e1e6052963bd48ae0fcead0dde93a2e6a97) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs` spill file creation/write/close/unlink is deferred and documented in `output.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Marker type for `SpillOptions`.
+pub type SpillOptions { pub raw JsVal }
+/// Marker type for `ManagedProcessBinding`.
+pub type ManagedProcessBinding { pub raw JsVal }
+/// Marker type for `OutputCollector`.
+pub type OutputCollector { pub js_val JsVal }
+
+fn oc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn oc_str_to_bytes(s Str) List<int> {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        var did_pair = false
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var u2 = units.get(i + 1)
+            if u2 >= 56320 && u2 <= 57343 {
+                var cp = 65536 + ((u - 55296) * 1024) + (u2 - 56320)
+                out.push(240 + (cp / 262144))
+                out.push(128 + ((cp / 4096) % 64))
+                out.push(128 + ((cp / 64) % 64))
+                out.push(128 + (cp % 64))
+                i = i + 2
+                did_pair = true
+            }
+        }
+        if !did_pair {
+            if u < 128 {
+                out.push(u)
+            } else if u < 2048 {
+                out.push(192 + (u / 64))
+                out.push(128 + (u % 64))
+            } else {
+                out.push(224 + (u / 4096))
+                out.push(128 + ((u / 64) % 64))
+                out.push(128 + (u % 64))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn oc_decode_utf8(bytes JsVal, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        var b0 = bytes.arr_get(i).as_int() % 256
+        if b0 < 0 { b0 = b0 + 256 }
+        if b0 < 128 {
+            out = out + char.from_codepoint(b0).to(Str)
+            i = i + 1
+        } else if (b0 / 32) == 6 && (i + 1) < end {
+            var b1 = bytes.arr_get(i + 1).as_int() % 64
+            out = out + char.from_codepoint(((b0 % 32) * 64) + b1).to(Str)
+            i = i + 2
+        } else if (b0 / 16) == 14 && (i + 2) < end {
+            var b1 = bytes.arr_get(i + 1).as_int() % 64
+            var b2 = bytes.arr_get(i + 2).as_int() % 64
+            out = out + char.from_codepoint(((b0 % 16) * 4096) + (b1 * 64) + b2).to(Str)
+            i = i + 3
+        } else if (b0 / 8) == 30 && (i + 3) < end {
+            var b1 = bytes.arr_get(i + 1).as_int() % 64
+            var b2 = bytes.arr_get(i + 2).as_int() % 64
+            var b3 = bytes.arr_get(i + 3).as_int() % 64
+            out = out + char.from_codepoint(((b0 % 8) * 262144) + (b1 * 4096) + (b2 * 64) + b3).to(Str)
+            i = i + 4
+        } else {
+            out = out + char.from_codepoint(65533).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn oc_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "log_spill_cb" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var label = ""
+        if args.len() > 1 && args.get(1).tag() == TAG_STR { label = args.get(1).as_str() }
+        var removed = false
+        if err.tag() == TAG_OBJECT {
+            var code = oc_gp(err.share(), "code")
+            if code.tag() == TAG_STR && code.as_str() == "ENOENT" { removed = true }
+        }
+        var owner = oc_gp(st.share(), "owner").as_str()
+        var msg = owner + " could not write the complete " + label + " stream to its spill file; the result keeps only the in-memory tail and reports no full-output path."
+        if removed {
+            msg = msg + " The spill directory no longer exists; a temporary-file cleaner removing it while empty is the usual cause."
+        }
+        var logger = oc_gp(st, "logger")
+        var ef = oc_gp(logger.share(), "error")
+        if ef.tag() == TAG_FUNC {
+            var la = List<JsVal>.new()
+            la.push(JsVal.of_str(msg))
+            la.push(err.move)
+            var _r = proxy_apply(ef, logger, la)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "push" {
+        var chunk = JsVal.of_array()
+        if args.len() > 0 {
+            var arg0 = args.get(0).share()
+            if arg0.tag() == TAG_STR {
+                var bs = oc_str_to_bytes(arg0.as_str())
+                var bi = 0
+                while bi < bs.len() {
+                    chunk.arr_push(JsVal.of_int(bs.get(bi)))
+                    bi = bi + 1
+                }
+            } else if arg0.tag() == TAG_ARRAY {
+                chunk = arg0
+            }
+        }
+        var clen = chunk.arr_len()
+        var total = oc_gp(st.share(), "total").as_int() + clen
+        st.set_str("total", JsVal.of_int(total))
+        var max_b = oc_gp(st.share(), "maxBytes").as_int()
+        var buf = oc_gp(st.share(), "bytes")
+        var i = 0
+        while i < clen {
+            buf.arr_push(chunk.arr_get(i))
+            i = i + 1
+        }
+        if buf.arr_len() > max_b {
+            var excess = buf.arr_len() - max_b
+            var trimmed = JsVal.of_array()
+            var j = excess
+            while j < buf.arr_len() {
+                trimmed.arr_push(buf.arr_get(j))
+                j = j + 1
+            }
+            st.set_str("bytes", trimmed)
+            st.set_str("dropped", JsVal.of_bool(true))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "readFrom" {
+        var from_byte = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT { from_byte = args.get(0).as_int() }
+        var total = oc_gp(st.share(), "total").as_int()
+        var buf = oc_gp(st.share(), "bytes")
+        var blen = buf.arr_len()
+        var window_start = total - blen
+        var lossy = from_byte < window_start
+        var start_idx = 0
+        if !lossy {
+            start_idx = from_byte - window_start
+            if start_idx < 0 { start_idx = 0 }
+            if start_idx > blen { start_idx = blen }
+        }
+        var out = JsVal.of_object()
+        out.set_str("text", JsVal.of_str(oc_decode_utf8(buf, start_idx, blen)))
+        out.set_str("nextOffset", JsVal.of_int(total))
+        out.set_str("lossy", JsVal.of_bool(lossy))
+        return out
+    }
+    if op == "snapshot" {
+        var out = JsVal.of_object()
+        out.set_str("bytes", oc_gp(st.share(), "bytes"))
+        out.set_str("totalBytes", oc_gp(st, "total"))
+        return out
+    }
+    if op == "seal" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type OcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return oc_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn oc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), OcCb { op: op, st: st })
+}
+
+/// Build the spill-failure logger callback (`logSpillFailure`).
+pub fn log_spill_failure(logger JsVal, owner Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("logger", logger)
+    st.set_str("owner", JsVal.of_str(owner))
+    return oc_mk_cb("log_spill_cb", st)
+}
+
+/// Resolve optional spill directory and reporter (`prepareManagedProcessBinding`).
+pub fn prepare_managed_process_binding(internals JsVal) JsVal {
+    var out = JsVal.of_object()
+    var dir = oc_gp(internals.share(), "spillDir")
+    if dir.tag() == TAG_STR {
+        out.set_str("spillDir", dir)
+    } else {
+        out.set_str("spillDir", JsVal.of_str(""))
+    }
+    var rep = oc_gp(internals, "onSpillFailure")
+    if rep.tag() == TAG_FUNC {
+        out.set_str("onSpillFailure", rep)
+    }
+    return out
+}
+
+/// Create a pure-Auto in-memory tail-window `OutputCollector`.
+pub fn output_collector_create(max_bytes int, label Str, _spill JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    st.set_str("label", JsVal.of_str(label))
+    st.set_str("bytes", JsVal.of_array())
+    st.set_str("total", JsVal.of_int(0))
+    st.set_str("dropped", JsVal.of_bool(false))
+    var inst = JsVal.of_object()
+    inst.set_str("push", oc_mk_cb("push", st.share()))
+    inst.set_str("readFrom", oc_mk_cb("readFrom", st.share()))
+    inst.set_str("snapshot", oc_mk_cb("snapshot", st.share()))
+    inst.set_str("seal", oc_mk_cb("seal", st))
+    return inst
+}

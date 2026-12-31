@@ -1,0 +1,334 @@
+// Behavioral parity spec for PLAN-256 (`@deepseek-ai/dsh-subprocess-local` Slice 1/2).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_subprocess_local.control_spawn.control_environment
+use dsh_subprocess_local.control_spawn.control_pipe
+use dsh_subprocess_local.linux_scope_selector.linux_scope_selector_create
+use dsh_subprocess_local.output.output_collector_create
+use dsh_subprocess_local.runner_protocol.is_windows_terminate_request
+use dsh_subprocess_local.runner_protocol.parse_windows_runner_result
+use dsh_subprocess_local.runner_protocol.parse_windows_start_request
+use dsh_subprocess_local.runner_protocol.serialize_runner_error
+use dsh_subprocess_local.windows_inspector.create_windows_process_inspector
+use dsh_subprocess_local.windows_inspector.windows_process_tree
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call0(obj JsVal, m Str) JsVal {
+    return proxy_apply(gp(obj.share(), m), obj, List<JsVal>.new())
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "probe" { return gp(st, "probeVal") }
+    if op == "listener" { return gp(st, "listener") }
+    if op == "confirm" { return gp(st, "confirmed") }
+    if op == "launcher" { return gp(st, "launcher") }
+    if op == "started_cb" {
+        var pid = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT { pid = args.get(0).as_int() }
+        if pid == 30 { return JsVal.of_undefined() }
+        return JsVal.of_str("t-" + pid.to(Str))
+    }
+    if op == "snap" {
+        var arr = JsVal.of_array()
+        var e = JsVal.of_object()
+        e.set_str("pid", JsVal.of_int(10))
+        e.set_str("parentPid", JsVal.of_int(1))
+        arr.arr_push(e)
+        return arr
+    }
+    if op == "pstate" {
+        var pid = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT { pid = args.get(0).as_int() }
+        if pid == 10 {
+            var o = JsVal.of_object()
+            o.set_str("started", JsVal.of_str("t-10"))
+            o.set_str("active", JsVal.of_bool(true))
+            return o
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "taskkill" {
+        var rec = JsVal.of_object()
+        if args.len() > 0 { rec.set_str("pid", args.get(0).share()) }
+        if args.len() > 1 { rec.set_str("force", args.get(1).share()) }
+        gp(st, "signals").arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn case_1() void {
+    var c = "case_1_scope_selector"
+    var st = JsVal.of_object()
+    st.set_str("listener", JsVal.of_str("l1"))
+    st.set_str("launcher", JsVal.of_str("s1"))
+    st.set_str("confirmed", JsVal.of_bool(true))
+    var pv = JsVal.of_object()
+    pv.set_str("literalArgv", JsVal.of_bool(true))
+    st.set_str("probeVal", pv)
+
+    var obs = JsVal.of_object()
+    obs.set_str("probe", mk_cb("probe", st.share()))
+    obs.set_str("managerListener", mk_cb("listener", st.share()))
+    obs.set_str("confirmManager", mk_cb("confirm", st.share()))
+    obs.set_str("launcherIdentity", mk_cb("launcher", st.share()))
+
+    var sel = linux_scope_selector_create(obs)
+    var d1 = call0(sel.share(), "select")
+    var d2 = call0(sel.share(), "select")
+    st.set_str("confirmed", JsVal.of_bool(false))
+    var d3 = call0(sel.share(), "select")
+    st.set_str("confirmed", JsVal.of_bool(true))
+    st.set_str("probeVal", JsVal.of_undefined())
+    st.set_str("launcher", JsVal.of_str("s2"))
+    var d4 = call0(sel.share(), "select")
+    var d5 = call0(sel.share(), "select")
+    st.set_str("listener", JsVal.of_str("l2"))
+    var pv2 = JsVal.of_object()
+    pv2.set_str("literalArgv", JsVal.of_bool(true))
+    st.set_str("probeVal", pv2)
+    var d6 = call0(sel, "select")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("r1", gp(d1.share(), "reason"))
+    f1.set_str("p1", gp(d1, "probe"))
+    f1.set_str("r2", gp(d2, "reason"))
+    f1.set_str("r3", gp(d3, "reason"))
+    emit(c, 1, "transitions_a", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("r4", gp(d4.share(), "reason"))
+    f2.set_str("p4", gp(d4, "probe"))
+    f2.set_str("r5", gp(d5, "reason"))
+    f2.set_str("r6", gp(d6.share(), "reason"))
+    f2.set_str("p6", gp(d6, "probe"))
+    emit(c, 2, "transitions_b", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2() void {
+    var c = "case_2_control_and_protocol"
+    var env = JsVal.of_object()
+    env.set_str("FOO", JsVal.of_str("1"))
+    var stamped = control_environment(env, JsVal.of_str("pipe"))
+
+    var res_rej = false
+    try {
+        var bad_env = JsVal.of_object()
+        bad_env.set_str("dsh_subprocess_control", JsVal.of_str("x"))
+        var _e = control_environment(bad_env, JsVal.of_str("pipe"))
+    } catch m {
+        var _tv = take_thrown_val(m)
+        res_rej = true
+    }
+
+    var stdio = JsVal.of_array()
+    stdio.arr_push(JsVal.of_null())
+    stdio.arr_push(JsVal.of_null())
+    stdio.arr_push(JsVal.of_null())
+    stdio.arr_push(JsVal.of_str("ctrl"))
+    var child = JsVal.of_object()
+    child.set_str("stdio", stdio)
+    var pipe = control_pipe(child, JsVal.of_str("pipe"))
+
+    var start_in = JsVal.of_object()
+    start_in.set_str("type", JsVal.of_str("start"))
+    start_in.set_str("cwd", JsVal.of_str("/tmp"))
+    var senv = JsVal.of_object()
+    senv.set_str("A", JsVal.of_str("1"))
+    start_in.set_str("env", senv)
+    start_in.set_str("control", JsVal.of_str("pipe"))
+    var start_ok = parse_windows_start_request(start_in)
+
+    var start_extra_rej = false
+    try {
+        var bad_s = JsVal.of_object()
+        bad_s.set_str("type", JsVal.of_str("start"))
+        bad_s.set_str("cwd", JsVal.of_str("/tmp"))
+        bad_s.set_str("env", JsVal.of_object())
+        bad_s.set_str("extra", JsVal.of_int(1))
+        var _bs = parse_windows_start_request(bad_s)
+    } catch m {
+        var _tv2 = take_thrown_val(m)
+        start_extra_rej = true
+    }
+
+    var tok = JsVal.of_object()
+    tok.set_str("type", JsVal.of_str("terminate"))
+    var tbad = JsVal.of_object()
+    tbad.set_str("type", JsVal.of_str("terminate"))
+    tbad.set_str("extra", JsVal.of_bool(true))
+
+    var re_in = JsVal.of_object()
+    re_in.set_str("type", JsVal.of_str("target-exit"))
+    re_in.set_str("exitCode", JsVal.of_int(7))
+    var res_exit = parse_windows_runner_result(re_in)
+
+    var res_bad_code = false
+    try {
+        var rb = JsVal.of_object()
+        rb.set_str("type", JsVal.of_str("target-exit"))
+        rb.set_str("exitCode", JsVal.of_int(-1))
+        var _rb = parse_windows_runner_result(rb)
+    } catch m {
+        var _tv3 = take_thrown_val(m)
+        res_bad_code = true
+    }
+
+    var eo = JsVal.of_object()
+    eo.set_str("name", JsVal.of_str("Error"))
+    eo.set_str("message", JsVal.of_str("boom"))
+    eo.set_str("code", JsVal.of_str("ENOENT"))
+    var ser_err = serialize_runner_error(eo)
+
+    var f1 = JsVal.of_object()
+    var ce = gp(stamped, "DSH_SUBPROCESS_CONTROL")
+    f1.set_str("hasControlEnv", JsVal.of_bool(ce.tag() == TAG_STR && ce.as_str() == "pipe"))
+    f1.set_str("reservedRejected", JsVal.of_bool(res_rej))
+    f1.set_str("pipeVal", pipe)
+    emit(c, 1, "control", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("startCtrl", gp(start_ok, "control"))
+    f2.set_str("startExtraRejected", JsVal.of_bool(start_extra_rej))
+    f2.set_str("termOk", JsVal.of_bool(is_windows_terminate_request(tok)))
+    f2.set_str("termBad", JsVal.of_bool(is_windows_terminate_request(tbad)))
+    f2.set_str("exitCode", gp(res_exit, "exitCode"))
+    f2.set_str("resBadCode", JsVal.of_bool(res_bad_code))
+    f2.set_str("errCode", gp(ser_err, "code"))
+    emit(c, 2, "protocol", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn mk_pe(pid int, ppid int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("pid", JsVal.of_int(pid))
+    o.set_str("parentPid", JsVal.of_int(ppid))
+    return o
+}
+
+fn case_3() void {
+    var c = "case_3_output_and_win_inspector"
+    var col = output_collector_create(6, "stdout", JsVal.of_undefined())
+    var a1 = List<JsVal>.new()
+    a1.push(JsVal.of_str("abcd"))
+    var _p1 = proxy_apply(gp(col.share(), "push"), col.share(), a1)
+    var a2 = List<JsVal>.new()
+    a2.push(JsVal.of_str("efgh"))
+    var _p2 = proxy_apply(gp(col.share(), "push"), col.share(), a2)
+    var ra1 = List<JsVal>.new()
+    ra1.push(JsVal.of_int(0))
+    var r_lossy = proxy_apply(gp(col.share(), "readFrom"), col.share(), ra1)
+    var ra2 = List<JsVal>.new()
+    ra2.push(JsVal.of_int(6))
+    var r_tail = proxy_apply(gp(col.share(), "readFrom"), col.share(), ra2)
+    var snap = call0(col, "snapshot")
+
+    var entries = JsVal.of_array()
+    entries.arr_push(mk_pe(10, 1))
+    entries.arr_push(mk_pe(20, 10))
+    entries.arr_push(mk_pe(30, 10))
+    entries.arr_push(mk_pe(40, 20))
+    var tree = windows_process_tree(entries, 10, mk_cb("started_cb", JsVal.of_object()))
+    var tpids = JsVal.of_array()
+    var ti = 0
+    while ti < tree.arr_len() {
+        tpids.arr_push(gp(tree.arr_get(ti), "pid"))
+        ti = ti + 1
+    }
+
+    var sst = JsVal.of_object()
+    sst.set_str("signals", JsVal.of_array())
+    var internals = JsVal.of_object()
+    internals.set_str("snapshot", mk_cb("snap", sst.share()))
+    internals.set_str("processState", mk_cb("pstate", sst.share()))
+    internals.set_str("taskkill", mk_cb("taskkill", sst.share()))
+    var insp = create_windows_process_inspector(internals)
+
+    var id_ok = JsVal.of_object()
+    id_ok.set_str("pid", JsVal.of_int(10))
+    id_ok.set_str("started", JsVal.of_str("t-10"))
+    var ia1 = List<JsVal>.new()
+    ia1.push(id_ok.move)
+    var alive_ok = proxy_apply(gp(insp.share(), "isAlive"), insp.share(), ia1)
+
+    var id_bad = JsVal.of_object()
+    id_bad.set_str("pid", JsVal.of_int(10))
+    id_bad.set_str("started", JsVal.of_str("other"))
+    var ia2 = List<JsVal>.new()
+    ia2.push(id_bad.move)
+    var alive_bad = proxy_apply(gp(insp.share(), "isAlive"), insp.share(), ia2)
+
+    var sa = List<JsVal>.new()
+    sa.push(JsVal.of_int(10))
+    sa.push(JsVal.of_str("SIGKILL"))
+    var _sk = proxy_apply(gp(insp.share(), "signalGroup"), insp, sa)
+    var sig0 = gp(sst, "signals").arr_get(0)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("lossyFlag", gp(r_lossy.share(), "lossy"))
+    f1.set_str("lossyText", gp(r_lossy.share(), "text"))
+    f1.set_str("lossyNext", gp(r_lossy, "nextOffset"))
+    f1.set_str("tailFlag", gp(r_tail.share(), "lossy"))
+    f1.set_str("tailText", gp(r_tail, "text"))
+    f1.set_str("totalBytes", gp(snap, "totalBytes"))
+    emit(c, 1, "output", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("treePids", tpids)
+    f2.set_str("aliveMatch", alive_ok)
+    f2.set_str("aliveMismatch", alive_bad)
+    f2.set_str("killedPid", gp(sig0.share(), "pid"))
+    f2.set_str("killedForce", gp(sig0, "force"))
+    emit(c, 2, "win_inspector", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+}

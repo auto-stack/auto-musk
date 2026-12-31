@@ -1,0 +1,86 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/shell-activity` mirrored from
+// `packages/subprocess/subprocess-local/src/shell-activity.ts`
+// (blob 91d448d259b35fac6fedfaa4b041bfa49e614d36) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs` rcfile generation and state-file polling are deferred and documented in `shell-activity.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+
+/// Marker type for `ShellActivity`.
+pub type ShellActivity { pub raw JsVal }
+
+fn sa_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sa_is_digits(s Str) bool {
+    if s.len() == 0 { return false }
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// Parse one top-level shell activity record (`^(\d+):(\d+):(idle|busy)\n?$`).
+pub fn parse_shell_activity_record(record Str, expected_pid Str) Str {
+    var s = record.clone()
+    if s.len() > 0 && s.char_at(s.len() - 1).to_codepoint() == 10 {
+        s = s.slice(0, s.len() - 1).to(Str)
+    }
+    var c1 = -1
+    var c2 = -1
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 58 {
+            if c1 < 0 { c1 = i } else if c2 < 0 { c2 = i } else { return "unknown" }
+        }
+        i = i + 1
+    }
+    if c1 <= 0 || c2 <= c1 + 1 || c2 + 1 >= s.len() { return "unknown" }
+    var pid = s.slice(0, c1).to(Str)
+    var seq = s.slice(c1 + 1, c2).to(Str)
+    var state = s.slice(c2 + 1, s.len()).to(Str)
+    if !sa_is_digits(pid.clone()) || !sa_is_digits(seq) { return "unknown" }
+    if state != "idle" && state != "busy" { return "unknown" }
+    if pid != expected_pid { return "unknown" }
+    return state
+}
+
+fn sa_basename(p Str) Str {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 { last = i }
+        i = i + 1
+    }
+    if last < 0 { return p }
+    return p.slice(last + 1, p.len()).to(Str)
+}
+
+/// Pure eligibility guard for `prepareShellActivity` (host fs rcfile setup in `[gaps]`).
+pub fn prepare_shell_activity(spec_obj JsVal, _env JsVal, platform Str) JsVal {
+    var en = sa_gp(spec_obj.share(), "shellActivity")
+    if en.tag() != TAG_BOOL || !en.as_bool() { return JsVal.of_undefined() }
+    if platform == "win32" { return JsVal.of_undefined() }
+    var argv = sa_gp(spec_obj, "argv")
+    if argv.tag() != TAG_ARRAY || argv.arr_len() != 2 { return JsVal.of_undefined() }
+    var a1 = argv.arr_get(1)
+    if a1.tag() != TAG_STR || a1.as_str() != "-i" { return JsVal.of_undefined() }
+    var a0 = argv.arr_get(0)
+    if a0.tag() != TAG_STR { return JsVal.of_undefined() }
+    var shell = sa_basename(a0.as_str())
+    if shell != "bash" && shell != "zsh" { return JsVal.of_undefined() }
+    return JsVal.of_undefined()
+}
