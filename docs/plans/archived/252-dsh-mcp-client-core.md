@@ -1,6 +1,6 @@
 # PLAN-252 — `@deepseek-ai/dsh-mcp-client` Slice 1/2 (9/13 Core Files)
 
-- **Status**: In Progress (`plan-252-dev`)
+- **Status**: Done (Archived, `VERDICT: PASS`)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-mcp-client` (Slice 1/2; remaining 4 files in `PLAN-253`)
 - **Depends On**: `027`, `082` (`dsh-subprocess`), `dsh-timeout`
@@ -20,8 +20,8 @@ Port 9/13 core files:
 Deferred to `PLAN-253`:
 - `src/tools.ts`, `src/probe.ts`, `src/connection.ts`, `src/index.ts`
 
-## Verification Contract
-- `tools/dsh/verify.py check-source 252`
-- `tools/dsh/verify.py compare 252` (upstream Vitest: `diagnostic.spec.ts`, `credentials.spec.ts`, `server-context.spec.ts`, `status.spec.ts`, `generation.spec.ts`)
-- `python -B -m unittest tests.test_dsh_252_mcp_client_core -v` (4/4 OK, 5/5 mutations killed)
-- Independent read-only review (`VERDICT: PASS`, 0 blockers)
+## Verification Results
+- `tools/dsh/verify.py check-source 252`: PASS (`manifests=397 vendor=9 symbols=28`)
+- `tools/dsh/verify.py compare 252`: PASS (`vitest=44/44 auto_cases=3 traces=6 bin_sha256=e14483aa952aad41`)
+- `python -B -m unittest tests.test_dsh_252_mcp_client_core -v`: `4/4 OK` (`858.671s`, 5/5 mutations killed)
+- Independent read-only review: `VERDICT: PASS` (`4387f55`, 0 blockers)
