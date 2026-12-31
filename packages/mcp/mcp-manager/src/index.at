@@ -1,0 +1,644 @@
+// Pure Auto `@deepseek-ai/dsh-mcp-manager` service mirrored from
+// `packages/mcp/mcp-manager/src/index.ts`
+// (blob 001de0fdcf0569a99c32fe12c6a72bc30b0c4814) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.create_abort_controller
+use util_values.index.deep_equal_json
+use dsh_mcp_client.index.assert_template_syntax
+use dsh_mcp_client.index.connection_status_of
+use dsh_mcp_client.index.probe_server
+use dsh_mcp_client.index.resolve_reconnect_policy
+
+pub use types.McpManagedServerStatus
+pub use types.McpManagedServerView
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default per-attempt startup budget for managed MCP servers (ms).
+pub const DEFAULT_MANAGED_STARTUP_TIMEOUT_MS int = 30000
+
+/// Type marker for `McpManagedServerEntry`.
+pub type McpManagedServerEntry {
+    pub raw JsVal
+}
+
+/// Type marker for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Type marker for `McpServerRegistration`.
+pub type McpServerRegistration {
+    pub raw JsVal
+}
+
+/// Type marker for `McpServerManager`.
+pub type McpServerManager {
+    pub js_val JsVal
+}
+
+fn mm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mm_is_server_name_char(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 95 || cp == 45
+}
+
+fn mm_is_valid_server_name(name Str) bool {
+    var n = name.len()
+    if n < 1 || n > 32 { return false }
+    var i = 0
+    while i < n {
+        if !mm_is_server_name_char(name.char_at(i).to_codepoint()) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn mm_copy_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT { return out }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), mm_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn mm_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn mm_resolve_entry(raw JsVal, force_enabled bool) JsVal {
+    var out = JsVal.of_object()
+    var transport_v = mm_gp(raw.share(), "transport")
+    var transport = ""
+    if transport_v.tag() == TAG_STR { transport = transport_v.as_str() }
+    out.set_str("transport", JsVal.of_str(transport))
+
+    var cmd_v = mm_gp(raw.share(), "command")
+    var cmd = ""
+    if cmd_v.tag() == TAG_STR { cmd = cmd_v.as_str() }
+    out.set_str("command", JsVal.of_str(cmd))
+
+    var args_v = mm_gp(raw.share(), "args")
+    var args_arr = JsVal.of_array()
+    if args_v.tag() == TAG_ARRAY {
+        var i = 0
+        while i < args_v.arr_len() {
+            args_arr.arr_push(args_v.arr_get(i))
+            i = i + 1
+        }
+    }
+    out.set_str("args", args_arr)
+
+    var env_v = mm_gp(raw.share(), "env")
+    out.set_str("env", mm_copy_obj(env_v))
+
+    var cwd_v = mm_gp(raw.share(), "cwd")
+    var cwd = ""
+    if cwd_v.tag() == TAG_STR { cwd = cwd_v.as_str() }
+    out.set_str("cwd", JsVal.of_str(cwd))
+
+    var url_v = mm_gp(raw.share(), "url")
+    var url = ""
+    if url_v.tag() == TAG_STR { url = url_v.as_str() }
+    out.set_str("url", JsVal.of_str(url))
+
+    var hdrs_v = mm_gp(raw.share(), "headers")
+    out.set_str("headers", mm_copy_obj(hdrs_v))
+
+    var en_v = mm_gp(raw.share(), "enabled")
+    var enabled = true
+    if force_enabled {
+        enabled = true
+    } else if en_v.tag() == TAG_BOOL {
+        enabled = en_v.as_bool()
+    }
+    out.set_str("enabled", JsVal.of_bool(enabled))
+
+    var tto = mm_gp(raw.share(), "toolCallTimeoutMs")
+    if !is_nullable(tto.share()) {
+        out.set_str("toolCallTimeoutMs", tto)
+    }
+    var sto = mm_gp(raw.share(), "startupTimeoutMs")
+    if is_nullable(sto.share()) {
+        out.set_str("startupTimeoutMs", JsVal.of_int(DEFAULT_MANAGED_STARTUP_TIMEOUT_MS))
+    } else {
+        out.set_str("startupTimeoutMs", sto)
+    }
+    var cto = mm_gp(raw.share(), "closeTimeoutMs")
+    if !is_nullable(cto.share()) {
+        out.set_str("closeTimeoutMs", cto)
+    }
+    var rec = mm_gp(raw, "reconnect")
+    out.set_str("reconnect", rec)
+    return out
+}
+
+/// Validate managed server entries (`validateEntries`).
+pub fn validate_entries(entries JsVal) void {
+    if entries.tag() != TAG_OBJECT { return }
+    var names = entries.own_enumerable_string_keys()
+    var ni = 0
+    while ni < names.len() {
+        var name = names.get(ni).clone()
+        var entry = mm_gp(entries.share(), name.clone())
+        var path = "servers." + name
+        if !mm_is_valid_server_name(name.clone()) {
+            throw_plain_error("Error", path + ": server name must match /^[A-Za-z0-9_-]{1,32}$/ — rename the entry key")
+        }
+        var transport_v = mm_gp(entry.share(), "transport")
+        var transport = ""
+        if transport_v.tag() == TAG_STR { transport = transport_v.as_str() }
+        var cmd_v = mm_gp(entry.share(), "command")
+        var cmd = ""
+        if cmd_v.tag() == TAG_STR { cmd = cmd_v.as_str() }
+        var url_v = mm_gp(entry.share(), "url")
+        var url = ""
+        if url_v.tag() == TAG_STR { url = url_v.as_str() }
+        var args_v = mm_gp(entry.share(), "args")
+        var args_len = 0
+        if args_v.tag() == TAG_ARRAY { args_len = args_v.arr_len() }
+        var env_v = mm_gp(entry.share(), "env")
+        var env_len = 0
+        if env_v.tag() == TAG_OBJECT { env_len = env_v.own_enumerable_string_keys().len() }
+        var cwd_v = mm_gp(entry.share(), "cwd")
+        var cwd = ""
+        if cwd_v.tag() == TAG_STR { cwd = cwd_v.as_str() }
+        var hdrs_v = mm_gp(entry.share(), "headers")
+        var hdrs_len = 0
+        if hdrs_v.tag() == TAG_OBJECT { hdrs_len = hdrs_v.own_enumerable_string_keys().len() }
+
+        if transport == "stdio" {
+            if cmd.len() == 0 {
+                throw_plain_error("Error", path + ": a stdio server requires \"command\"")
+            }
+            if url.len() > 0 {
+                throw_plain_error("Error", path + ": \"url\" is not a stdio field — remove it or set transport: streamable-http")
+            }
+            if hdrs_len > 0 {
+                throw_plain_error("Error", path + ": \"headers\" is not a stdio field — remove it or set transport: streamable-http")
+            }
+            assert_template_syntax(cmd, path + ".command")
+            if args_v.tag() == TAG_ARRAY {
+                var ai = 0
+                while ai < args_v.arr_len() {
+                    var av = args_v.arr_get(ai)
+                    if av.tag() == TAG_STR {
+                        assert_template_syntax(av.as_str(), path + ".args[" + ai.to(Str) + "]")
+                    }
+                    ai = ai + 1
+                }
+            }
+            if env_v.tag() == TAG_OBJECT {
+                var ekeys = env_v.own_enumerable_string_keys()
+                var ei = 0
+                while ei < ekeys.len() {
+                    var ek = ekeys.get(ei).clone()
+                    var ev = mm_gp(env_v.share(), ek.clone())
+                    if ev.tag() == TAG_STR {
+                        assert_template_syntax(ev.as_str(), path + ".env." + ek)
+                    }
+                    ei = ei + 1
+                }
+            }
+            assert_template_syntax(cwd, path + ".cwd")
+        } else {
+            if url.len() == 0 {
+                throw_plain_error("Error", path + ": a streamable-http server requires \"url\"")
+            }
+            if cmd.len() > 0 {
+                throw_plain_error("Error", path + ": \"command\" is not a streamable-http field — remove it or set transport: stdio")
+            }
+            if args_len > 0 {
+                throw_plain_error("Error", path + ": \"args\" is not a streamable-http field — remove it or set transport: stdio")
+            }
+            if env_len > 0 {
+                throw_plain_error("Error", path + ": \"env\" is not a streamable-http field — remove it or set transport: stdio")
+            }
+            if cwd.len() > 0 {
+                throw_plain_error("Error", path + ": \"cwd\" is not a streamable-http field — remove it or set transport: stdio")
+            }
+            assert_template_syntax(url, path + ".url")
+            if hdrs_v.tag() == TAG_OBJECT {
+                var hkeys = hdrs_v.own_enumerable_string_keys()
+                var hi = 0
+                while hi < hkeys.len() {
+                    var hk = hkeys.get(hi).clone()
+                    var hv = mm_gp(hdrs_v.share(), hk.clone())
+                    if hv.tag() == TAG_STR {
+                        assert_template_syntax(hv.as_str(), path + ".headers." + hk)
+                    }
+                    hi = hi + 1
+                }
+            }
+        }
+        var _p = resolve_reconnect_policy(mm_gp(entry, "reconnect"), path + ".reconnect")
+        ni = ni + 1
+    }
+}
+
+fn mm_read_servers(st JsVal) JsVal {
+    var cfg = mm_gp(st.share(), "config")
+    var srv_vol = mm_gp(cfg, "servers")
+    if srv_vol.tag() == TAG_OBJECT {
+        var gf = mm_gp(srv_vol.share(), "get")
+        if gf.tag() == TAG_FUNC {
+            return proxy_apply(gf, srv_vol, List<JsVal>.new())
+        }
+        return srv_vol
+    }
+    return JsVal.of_object()
+}
+
+fn mm_entries(st JsVal) JsVal {
+    var out = mm_copy_obj(mm_read_servers(st.share()))
+    var regs = mm_gp(st, "registrations")
+    if regs.tag() == TAG_OBJECT {
+        var keys = regs.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            out.set_str(k.clone(), mm_gp(regs.share(), k))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn mm_to_client_config(name Str, entry JsVal) JsVal {
+    var out = JsVal.of_object()
+    var transport = mm_gp(entry.share(), "transport").as_str()
+    out.set_str("transport", JsVal.of_str(transport.clone()))
+    out.set_str("serverName", JsVal.of_str(name))
+    out.set_str("failOnStartupError", JsVal.of_bool(false))
+    out.set_str("expandTemplates", JsVal.of_bool(true))
+    out.set_str("startupTimeoutMs", mm_gp(entry.share(), "startupTimeoutMs"))
+    out.set_str("reconnect", mm_gp(entry.share(), "reconnect"))
+    var cto = mm_gp(entry.share(), "closeTimeoutMs")
+    if cto.tag() != TAG_UNDEF { out.set_str("closeTimeoutMs", cto) }
+    var tto = mm_gp(entry.share(), "toolCallTimeoutMs")
+    if tto.tag() != TAG_UNDEF { out.set_str("toolCallTimeoutMs", tto) }
+    if transport == "stdio" {
+        out.set_str("command", mm_gp(entry.share(), "command"))
+        out.set_str("args", mm_gp(entry.share(), "args"))
+        out.set_str("env", mm_gp(entry.share(), "env"))
+        out.set_str("cwd", mm_gp(entry, "cwd"))
+    } else {
+        out.set_str("url", mm_gp(entry.share(), "url"))
+        out.set_str("headers", mm_gp(entry, "headers"))
+    }
+    return out
+}
+
+fn mm_list(st JsVal) JsVal {
+    var entries = mm_entries(st.share())
+    var insts = mm_gp(st.share(), "instances")
+    var statuses = mm_gp(st, "statuses")
+    var seen = JsVal.of_object()
+    var names = List<Str>.new()
+    var ekeys = entries.own_enumerable_string_keys()
+    var ei = 0
+    while ei < ekeys.len() {
+        var k = ekeys.get(ei).clone()
+        if !mm_has_own(seen.share(), k.clone()) {
+            seen.set_str(k.clone(), JsVal.of_bool(true))
+            names.push(k.move)
+        }
+        ei = ei + 1
+    }
+    var ikeys = insts.own_enumerable_string_keys()
+    var ii = 0
+    while ii < ikeys.len() {
+        var k = ikeys.get(ii).clone()
+        if !mm_has_own(seen.share(), k.clone()) {
+            seen.set_str(k.clone(), JsVal.of_bool(true))
+            names.push(k.move)
+        }
+        ii = ii + 1
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < names.len() {
+        var name = names.get(i).clone()
+        var is_cfg = mm_has_own(entries.share(), name.clone())
+        var status = mm_gp(statuses.share(), name.clone())
+        if status.tag() == TAG_UNDEF {
+            if is_cfg {
+                var en_v = mm_gp(mm_gp(entries.share(), name.clone()), "enabled")
+                var enabled = en_v.tag() == TAG_BOOL && en_v.as_bool()
+                if enabled {
+                    status = JsVal.of_object()
+                    status.set_str("state", JsVal.of_str("connecting"))
+                    status.set_str("attempt", JsVal.of_int(0))
+                } else {
+                    status = JsVal.of_object()
+                    status.set_str("state", JsVal.of_str("disabled"))
+                }
+            } else {
+                status = JsVal.of_object()
+                status.set_str("state", JsVal.of_str("disabled"))
+            }
+        }
+        var view_obj = JsVal.of_object()
+        view_obj.set_str("name", JsVal.of_str(name))
+        view_obj.set_str("configured", JsVal.of_bool(is_cfg))
+        view_obj.set_str("status", status)
+        out.arr_push(view_obj)
+        i = i + 1
+    }
+    return out
+}
+
+fn mm_retain_failure(rec JsVal, result JsVal) JsVal {
+    var prev = mm_gp(rec.share(), "failure")
+    var out = JsVal.of_object()
+    var rc_v = mm_gp(result.share(), "closeConfirmed")
+    var rc = rc_v.tag() == TAG_BOOL && rc_v.as_bool()
+    var pc = true
+    if prev.tag() == TAG_OBJECT {
+        var pc_v = mm_gp(prev.share(), "closeConfirmed")
+        if pc_v.tag() == TAG_BOOL { pc = pc_v.as_bool() }
+    }
+    out.set_str("closeConfirmed", JsVal.of_bool(rc && pc))
+    var ce = mm_gp(result, "cleanupError")
+    if prev.tag() == TAG_OBJECT {
+        var pce = mm_gp(prev, "cleanupError")
+        if pce.tag() != TAG_UNDEF { ce = pce }
+    }
+    if ce.tag() != TAG_UNDEF {
+        out.set_str("cleanupError", ce)
+    }
+    rec.set_str("failure", out.share())
+    return out
+}
+
+fn mm_set_status(st JsVal, name Str, next_status JsVal) void {
+    var entries = mm_entries(st.share())
+    var insts = mm_gp(st.share(), "instances")
+    if !mm_has_own(entries, name.clone()) && !mm_has_own(insts, name.clone()) {
+        return
+    }
+    var statuses = mm_gp(st.share(), "statuses")
+    var prev = mm_gp(statuses.share(), name.clone())
+    if prev.tag() != TAG_UNDEF && deep_equal_json(prev, next_status.share()) {
+        return
+    }
+    statuses.set_str(name.clone(), next_status.share())
+    var stop_v = mm_gp(st.share(), "stopped")
+    var stopped = stop_v.tag() == TAG_BOOL && stop_v.as_bool()
+    if stopped { return }
+    var ctx = mm_gp(st, "ctx")
+    var pf = mm_gp(ctx.share(), "parallel")
+    if pf.tag() == TAG_FUNC {
+        var pa = List<JsVal>.new()
+        pa.push(JsVal.of_str("mcp-manager/status"))
+        pa.push(JsVal.of_str(name))
+        pa.push(next_status)
+        var _p = proxy_apply(pf, ctx, pa)
+    }
+}
+
+fn mm_make_error(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "list" {
+        return mm_list(st)
+    }
+    if op == "register" {
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { name = args.get(0).as_str() }
+        var entry_in = JsVal.of_object()
+        if args.len() > 1 { entry_in = args.get(1).share() }
+        var resolved = mm_resolve_entry(entry_in, true)
+        var tmp = JsVal.of_object()
+        tmp.set_str(name.clone(), resolved.share())
+        validate_entries(tmp)
+        var stop_v = mm_gp(st.share(), "stopped")
+        var stopped = stop_v.tag() == TAG_BOOL && stop_v.as_bool()
+        if stopped {
+            throw_plain_error("Error", "mcp-manager: the manager is disposed")
+        }
+        var servers = mm_read_servers(st.share())
+        var regs = mm_gp(st.share(), "registrations")
+        if mm_has_own(servers, name.clone()) || mm_has_own(regs.share(), name.clone()) {
+            throw_plain_error("Error", "mcp-manager: server \"" + name + "\" is already configured or registered")
+        }
+        regs.set_str(name.clone(), resolved)
+        var dst = JsVal.of_object()
+        dst.set_str("st", st)
+        dst.set_str("name", JsVal.of_str(name))
+        return mm_mk_cb("unregister", dst)
+    }
+    if op == "unregister" {
+        var base_st = mm_gp(st.share(), "st")
+        var name = mm_gp(st, "name").as_str()
+        var regs = mm_gp(base_st.share(), "registrations")
+        if mm_has_own(regs.share(), name.clone()) {
+            var next = JsVal.of_object()
+            var keys = regs.own_enumerable_string_keys()
+            var i = 0
+            while i < keys.len() {
+                var k = keys.get(i).clone()
+                if k != name {
+                    next.set_str(k.clone(), mm_gp(regs.share(), k))
+                }
+                i = i + 1
+            }
+            base_st.set_str("registrations", next)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "restart" {
+        var stop_v = mm_gp(st.share(), "stopped")
+        var stopped = stop_v.tag() == TAG_BOOL && stop_v.as_bool()
+        if stopped {
+            return promise_reject(mm_make_error("mcp-manager: the manager is disposed"))
+        }
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { name = args.get(0).as_str() }
+        var entries = mm_entries(st)
+        if !mm_has_own(entries, name.clone()) {
+            return promise_reject(mm_make_error("mcp-manager: unknown server \"" + name + "\" — it is neither configured nor registered"))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "probe" {
+        var stop_v = mm_gp(st.share(), "stopped")
+        var stopped = stop_v.tag() == TAG_BOOL && stop_v.as_bool()
+        if stopped {
+            return promise_reject(mm_make_error("mcp-manager: the manager is disposed"))
+        }
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { name = args.get(0).as_str() }
+        var opts = JsVal.of_object()
+        if args.len() > 1 { opts = args.get(1).share() }
+        var entries = mm_entries(st.share())
+        if !mm_has_own(entries.share(), name.clone()) {
+            return promise_reject(mm_make_error("mcp-manager: unknown server \"" + name + "\""))
+        }
+        var entry = mm_gp(entries, name.clone())
+        var insts = mm_gp(st.share(), "instances")
+        var rec = mm_gp(insts.share(), name.clone())
+        if rec.tag() == TAG_UNDEF {
+            rec = JsVal.of_object()
+            rec.set_str("entrySnapshot", entry.share())
+            rec.set_str("probes", JsVal.of_array())
+            insts.set_str(name.clone(), rec.share())
+        }
+        var ret_v = mm_gp(rec.share(), "retired")
+        var retired = ret_v.tag() == TAG_BOOL && ret_v.as_bool()
+        if retired || !deep_equal_json(entry.share(), mm_gp(rec.share(), "entrySnapshot")) {
+            return promise_reject(mm_make_error("mcp-manager: configuration for \"" + name + "\" is changing"))
+        }
+        if mm_gp(rec.share(), "failure").tag() != TAG_UNDEF {
+            return promise_reject(mm_make_error("mcp-manager: cleanup for \"" + name + "\" is incomplete; restart the Host"))
+        }
+        var p_res = probe_server(mm_gp(st.share(), "ctx"), mm_to_client_config(name.clone(), entry), opts)
+        var pst = JsVal.of_object()
+        pst.set_str("st", st)
+        pst.set_str("name", JsVal.of_str(name))
+        pst.set_str("rec", rec)
+        return promise_then(p_res, mm_mk_cb("after_probe", pst), JsVal.of_undefined())
+    }
+    if op == "after_probe" {
+        var result = JsVal.of_object()
+        if args.len() > 0 { result = args.get(0).share() }
+        var cc_v = mm_gp(result.share(), "closeConfirmed")
+        var conf = cc_v.tag() == TAG_BOOL && cc_v.as_bool()
+        var ce = mm_gp(result.share(), "cleanupError")
+        if !conf || ce.tag() != TAG_UNDEF {
+            var closure = JsVal.of_object()
+            closure.set_str("closeConfirmed", JsVal.of_bool(conf))
+            if ce.tag() != TAG_UNDEF { closure.set_str("cleanupError", ce) }
+            var merged = mm_retain_failure(mm_gp(st.share(), "rec"), closure)
+            var s_obj = JsVal.of_object()
+            s_obj.set_str("state", JsVal.of_str("failed"))
+            s_obj.set_str("reason", JsVal.of_str("cleanup"))
+            s_obj.set_str("result", merged)
+            mm_set_status(mm_gp(st.share(), "st"), mm_gp(st, "name").as_str(), s_obj)
+        }
+        return result
+    }
+    if op == "dispose" {
+        st.set_str("stopped", JsVal.of_bool(true))
+        var ac = mm_gp(st, "lifetime")
+        var af = mm_gp(ac.share(), "abort")
+        if af.tag() == TAG_FUNC {
+            var _ab = proxy_apply(af, ac, List<JsVal>.new())
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type MmCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return mm_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MmCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mm_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), MmCb { op: op, st: st })
+}
+
+/// Construct and mount `McpServerManager` on `ctx` (`ctx.mcpManager`).
+pub fn mcp_server_manager_create(ctx_js JsVal, config JsVal) JsVal {
+    var srv_vol = mm_gp(config.share(), "servers")
+    var servers = JsVal.of_object()
+    if srv_vol.tag() == TAG_OBJECT {
+        var gf = mm_gp(srv_vol.share(), "get")
+        if gf.tag() == TAG_FUNC {
+            servers = proxy_apply(gf, srv_vol, List<JsVal>.new())
+        } else {
+            servers = srv_vol
+        }
+    }
+    var ac = create_abort_controller()
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("config", config)
+    st.set_str("instances", JsVal.of_object())
+    st.set_str("statuses", JsVal.of_object())
+    st.set_str("registrations", JsVal.of_object())
+    st.set_str("lifetime", ac)
+    st.set_str("stopped", JsVal.of_bool(false))
+
+    var inst = JsVal.of_object()
+    inst.set_str("list", mm_mk_cb("list", st.share()))
+    inst.set_str("register", mm_mk_cb("register", st.share()))
+    inst.set_str("restart", mm_mk_cb("restart", st.share()))
+    inst.set_str("probe", mm_mk_cb("probe", st.share()))
+    inst.set_str("dispose", mm_mk_cb("dispose", st))
+
+    var constructed = JsVal.of_undefined()
+    var refl = mm_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl) {
+        var rid = 0
+        var r_obj = mm_gp(ctx_js.share(), "root")
+        if r_obj.tag() == TAG_OBJECT {
+            var uid_v = mm_gp(r_obj, "uid")
+            if uid_v.tag() == TAG_INT { rid = uid_v.as_int() }
+        }
+        constructed = Service.construct(inst, Context { js_val: ctx_js, root_id: rid }, JsVal.of_str("mcpManager"))
+    } else {
+        ctx_js.set_str("mcpManager", inst.share())
+        constructed = inst
+    }
+
+    validate_entries(servers)
+    return constructed
+}

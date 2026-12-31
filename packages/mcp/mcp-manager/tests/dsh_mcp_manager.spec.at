@@ -1,0 +1,204 @@
+// Behavioral parity spec for PLAN-254 (`@deepseek-ai/dsh-mcp-manager`, closes `packages/mcp/*` 100%).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_mcp_manager.index.mcp_server_manager_create
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn make_cfg(servers JsVal) JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("servers", servers)
+    return cfg
+}
+
+fn case_1_validation() void {
+    var c = "case_1_validation"
+
+    var bad_name = false
+    try {
+        var ctx1 = Context.new()
+        var s = JsVal.of_object()
+        var e = JsVal.of_object()
+        e.set_str("transport", JsVal.of_str("stdio"))
+        e.set_str("command", JsVal.of_str("node"))
+        s.set_str("bad name!", e)
+        var _m = mcp_server_manager_create(ctx1.js_val, make_cfg(s))
+    } catch m {
+        bad_name = str_contains(err_msg(take_thrown_val(m)), "server name must match")
+    }
+
+    var missing_cmd = false
+    try {
+        var ctx2 = Context.new()
+        var s2 = JsVal.of_object()
+        var e2 = JsVal.of_object()
+        e2.set_str("transport", JsVal.of_str("stdio"))
+        s2.set_str("demo", e2)
+        var _m2 = mcp_server_manager_create(ctx2.js_val, make_cfg(s2))
+    } catch m {
+        missing_cmd = str_contains(err_msg(take_thrown_val(m)), "a stdio server requires \"command\"")
+    }
+
+    var cross_field = false
+    try {
+        var ctx3 = Context.new()
+        var s3 = JsVal.of_object()
+        var e3 = JsVal.of_object()
+        e3.set_str("transport", JsVal.of_str("stdio"))
+        e3.set_str("command", JsVal.of_str("node"))
+        e3.set_str("url", JsVal.of_str("http://x"))
+        s3.set_str("demo", e3)
+        var _m3 = mcp_server_manager_create(ctx3.js_val, make_cfg(s3))
+    } catch m {
+        cross_field = str_contains(err_msg(take_thrown_val(m)), "\"url\" is not a stdio field")
+    }
+
+    var missing_url = false
+    try {
+        var ctx4 = Context.new()
+        var s4 = JsVal.of_object()
+        var e4 = JsVal.of_object()
+        e4.set_str("transport", JsVal.of_str("streamable-http"))
+        s4.set_str("demo", e4)
+        var _m4 = mcp_server_manager_create(ctx4.js_val, make_cfg(s4))
+    } catch m {
+        missing_url = str_contains(err_msg(take_thrown_val(m)), "a streamable-http server requires \"url\"")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("badName", JsVal.of_bool(bad_name))
+    f1.set_str("missingCmd", JsVal.of_bool(missing_cmd))
+    f1.set_str("crossField", JsVal.of_bool(cross_field))
+    emit(c, 1, "stdio_errors", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("missingUrl", JsVal.of_bool(missing_url))
+    emit(c, 2, "http_errors", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_and_3() void {
+    var c2 = "case_2_list_and_register"
+    var ctx = Context.new()
+    var servers = JsVal.of_object()
+    var off_e = JsVal.of_object()
+    off_e.set_str("transport", JsVal.of_str("stdio"))
+    off_e.set_str("command", JsVal.of_str("node"))
+    off_e.set_str("enabled", JsVal.of_bool(false))
+    var on_e = JsVal.of_object()
+    on_e.set_str("transport", JsVal.of_str("streamable-http"))
+    on_e.set_str("url", JsVal.of_str("http://127.0.0.1:1/mcp"))
+    on_e.set_str("enabled", JsVal.of_bool(true))
+    servers.set_str("off", off_e)
+    servers.set_str("on", on_e)
+
+    var mgr = mcp_server_manager_create(ctx.js_val.share(), make_cfg(servers))
+    var list_before = proxy_apply(gp(mgr.share(), "list"), mgr.share(), List<JsVal>.new())
+
+    var dup_rej = false
+    try {
+        var re = JsVal.of_object()
+        re.set_str("transport", JsVal.of_str("stdio"))
+        re.set_str("command", JsVal.of_str("node"))
+        var ra = List<JsVal>.new()
+        ra.push(JsVal.of_str("off"))
+        ra.push(re)
+        var _d = proxy_apply(gp(mgr.share(), "register"), mgr.share(), ra)
+    } catch m {
+        dup_rej = str_contains(err_msg(take_thrown_val(m)), "is already configured or registered")
+    }
+
+    var first = list_before.arr_get(0)
+    var second = list_before.arr_get(1)
+    var f1 = JsVal.of_object()
+    f1.set_str("count", JsVal.of_int(list_before.arr_len()))
+    f1.set_str("firstName", gp(first.share(), "name"))
+    f1.set_str("firstState", gp(gp(first, "status"), "state"))
+    f1.set_str("secondName", gp(second.share(), "name"))
+    f1.set_str("secondState", gp(gp(second, "status"), "state"))
+    emit(c2, 1, "initial_list", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("dupRejected", JsVal.of_bool(dup_rej))
+    emit(c2, 2, "duplicate_guard", f2)
+    print("CASE_PASS|" + c2)
+
+    var c3 = "case_3_restart_and_probe"
+    var r_args = List<JsVal>.new()
+    r_args.push(JsVal.of_str("nope"))
+    var rp = proxy_apply(gp(mgr.share(), "restart"), mgr.share(), r_args)
+    drain_microtasks()
+    var restart_unk = str_contains(err_msg(promise_reason(rp)), "unknown server \"nope\" — it is neither configured nor registered")
+
+    var p_args = List<JsVal>.new()
+    p_args.push(JsVal.of_str("nope"))
+    var pp = proxy_apply(gp(mgr.share(), "probe"), mgr, p_args)
+    drain_microtasks()
+    var probe_unk = str_contains(err_msg(promise_reason(pp)), "unknown server \"nope\"")
+
+    var f3 = JsVal.of_object()
+    f3.set_str("restartUnknown", JsVal.of_bool(restart_unk))
+    emit(c3, 1, "restart_unknown", f3)
+
+    var f4 = JsVal.of_object()
+    f4.set_str("probeUnknown", JsVal.of_bool(probe_unk))
+    emit(c3, 2, "probe_unknown", f4)
+
+    var _disp = ctx.fiber().dispose()
+    drain_microtasks()
+    print("CASE_PASS|" + c3)
+}
+
+fn main() {
+    case_1_validation()
+    case_2_and_3()
+    print("ALL_SPEC_PASS|3")
+}
