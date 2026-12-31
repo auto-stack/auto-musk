@@ -1,0 +1,201 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/process-inspector` mirrored from
+// `packages/subprocess/subprocess-local/src/process-inspector.ts`
+// (blob e357fd680a00b1a7c2cd8e77f1c4828402a75510) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `/proc` filesystem and POSIX `kill` calls are deferred and documented in `process-inspector.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use windows_inspector.create_windows_process_inspector
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+
+/// Marker type for `ProcessIdentity`.
+pub type ProcessIdentity { pub raw JsVal }
+/// Marker type for `ProcessSnapshot`.
+pub type ProcessSnapshot { pub raw JsVal }
+/// Marker type for `ProcessInspector`.
+pub type ProcessInspector { pub raw JsVal }
+/// Marker type for `ProcessInspectorInternals`.
+pub type ProcessInspectorInternals { pub raw JsVal }
+
+fn pi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pi_is_ws(cp int) bool {
+    return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32
+}
+
+fn pi_trim(s Str) Str {
+    var n = s.len()
+    var st = 0
+    while st < n && pi_is_ws(s.char_at(st).to_codepoint()) { st = st + 1 }
+    var en = n
+    while en > st && pi_is_ws(s.char_at(en - 1).to_codepoint()) { en = en - 1 }
+    return s.slice(st, en).to(Str)
+}
+
+fn pi_split_ws(s Str) List<Str> {
+    var out = List<Str>.new()
+    var n = s.len()
+    var i = 0
+    while i < n {
+        while i < n && pi_is_ws(s.char_at(i).to_codepoint()) { i = i + 1 }
+        var st = i
+        while i < n && !pi_is_ws(s.char_at(i).to_codepoint()) { i = i + 1 }
+        if i > st {
+            out.push(s.slice(st, i).to(Str))
+        }
+    }
+    return out
+}
+
+fn pi_is_digits(s Str) bool {
+    if s.len() == 0 { return false }
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pi_parse_int(s Str) JsVal {
+    var t = pi_trim(s)
+    if t.len() == 0 { return JsVal.of_undefined() }
+    var neg = false
+    var i = 0
+    if t.char_at(0).to_codepoint() == 45 {
+        neg = true
+        i = 1
+    }
+    if i >= t.len() { return JsVal.of_undefined() }
+    var acc = 0
+    while i < t.len() {
+        var cp = t.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 { return JsVal.of_undefined() }
+        acc = (acc * 10) + (cp - 48)
+        i = i + 1
+    }
+    if neg { acc = -acc }
+    return JsVal.of_int(acc)
+}
+
+/// Parse one Linux `/proc/<pid>/stat` line (`parseProcStat`).
+pub fn parse_proc_stat(text Str) JsVal {
+    var open = -1
+    var close = -1
+    var i = 0
+    while i < text.len() {
+        var cp = text.char_at(i).to_codepoint()
+        if cp == 40 && open < 0 { open = i }
+        if cp == 41 { close = i }
+        i = i + 1
+    }
+    if open <= 0 || close <= open || close + 2 > text.len() {
+        return JsVal.of_undefined()
+    }
+    var pid_v = pi_parse_int(text.slice(0, open).to(Str))
+    if pid_v.tag() != TAG_INT { return JsVal.of_undefined() }
+    var rest = pi_split_ws(pi_trim(text.slice(close + 2, text.len()).to(Str)))
+    if rest.len() < 20 { return JsVal.of_undefined() }
+    var state = rest.get(0).clone()
+    if state.len() != 1 { return JsVal.of_undefined() }
+    var ppid_v = pi_parse_int(rest.get(1).clone())
+    var pgrp_v = pi_parse_int(rest.get(2).clone())
+    var sess_v = pi_parse_int(rest.get(3).clone())
+    var tty_v = pi_parse_int(rest.get(4).clone())
+    var tpgid_v = pi_parse_int(rest.get(5).clone())
+    var started = rest.get(19).clone()
+    if ppid_v.tag() != TAG_INT || pgrp_v.tag() != TAG_INT || sess_v.tag() != TAG_INT || tty_v.tag() != TAG_INT || tpgid_v.tag() != TAG_INT {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("pid", pid_v)
+    out.set_str("parentPid", ppid_v)
+    out.set_str("pgrp", pgrp_v)
+    out.set_str("session", sess_v)
+    out.set_str("state", JsVal.of_str(state))
+    out.set_str("ttyDevice", tty_v)
+    out.set_str("tpgid", tpgid_v)
+    out.set_str("started", JsVal.of_str(started))
+    return out
+}
+
+fn pi_quiescent(state Str) bool {
+    return state == "Z" || state == "X" || state == "x"
+}
+
+fn pi_read_stat(internals JsVal, pid int) JsVal {
+    var rf = pi_gp(internals.share(), "readFile")
+    if rf.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var res = JsVal.of_undefined()
+    try {
+        var ra = List<JsVal>.new()
+        ra.push(JsVal.of_str("/proc/" + pid.to(Str) + "/stat"))
+        res = proxy_apply(rf, internals, ra)
+    } catch _e {
+        return JsVal.of_undefined()
+    }
+    if res.tag() != TAG_STR { return JsVal.of_undefined() }
+    return parse_proc_stat(res.as_str())
+}
+
+/// Find a live member of `process_group_id` via injectable `/proc` internals (`linuxProcessGroupLiveMember`).
+pub fn linux_process_group_live_member(pgid int, known_member JsVal, internals JsVal) JsVal {
+    if known_member.tag() == TAG_INT {
+        var kpid = known_member.as_int()
+        var ks = pi_read_stat(internals.share(), kpid)
+        if ks.tag() == 6 && pi_gp(ks.share(), "pgrp").as_int() == pgid && !pi_quiescent(pi_gp(ks, "state").as_str()) {
+            return JsVal.of_int(kpid)
+        }
+    }
+    var rd = pi_gp(internals.share(), "readDir")
+    if rd.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var entries = JsVal.of_undefined()
+    try {
+        var da = List<JsVal>.new()
+        da.push(JsVal.of_str("/proc"))
+        entries = proxy_apply(rd, internals.share(), da)
+    } catch _e {
+        return JsVal.of_undefined()
+    }
+    if entries.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var matched = false
+    var i = 0
+    while i < entries.arr_len() {
+        var ev = entries.arr_get(i)
+        if ev.tag() == TAG_STR && pi_is_digits(ev.as_str()) {
+            var pv = pi_parse_int(ev.as_str())
+            if pv.tag() == TAG_INT {
+                var st = pi_read_stat(internals.share(), pv.as_int())
+                if st.tag() == 6 && pi_gp(st.share(), "pgrp").as_int() == pgid {
+                    matched = true
+                    if !pi_quiescent(pi_gp(st.share(), "state").as_str()) {
+                        return pi_gp(st, "pid")
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if matched { return JsVal.of_bool(false) }
+    return JsVal.of_undefined()
+}
+
+/// Create platform-appropriate process inspector (`createProcessInspector`).
+pub fn create_process_inspector(platform Str, internals JsVal) JsVal {
+    if platform == "win32" {
+        return create_windows_process_inspector(internals)
+    }
+    return JsVal.of_undefined()
+}

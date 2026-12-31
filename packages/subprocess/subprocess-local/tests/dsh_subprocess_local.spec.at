@@ -1,0 +1,269 @@
+// Behavioral parity spec for PLAN-257 (`@deepseek-ai/dsh-subprocess-local` Slice 2/2, closes `packages/subprocess/*` 100%).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use dsh_subprocess_local.index.child_env
+use dsh_subprocess_local.index.consume_runner_selection
+use dsh_subprocess_local.index.linux_process_group_live_member
+use dsh_subprocess_local.index.parse_proc_stat
+use dsh_subprocess_local.index.parse_runner_target_argv
+use dsh_subprocess_local.index.resolve_windows_executable
+use dsh_subprocess_local.index.runner_stdio
+use dsh_subprocess_local.index.validate_subprocess_spec
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn s2_dispatch(op Str, _st JsVal, args List<JsVal>) JsVal {
+    if op == "readDir" {
+        var arr = JsVal.of_array()
+        arr.arr_push(JsVal.of_str("42"))
+        arr.arr_push(JsVal.of_str("abc"))
+        arr.arr_push(JsVal.of_str("99"))
+        return arr
+    }
+    if op == "readFile" {
+        var p = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { p = args.get(0).as_str() }
+        if p == "/proc/42/stat" {
+            return JsVal.of_str("42 (a) Z 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0")
+        }
+        if p == "/proc/99/stat" {
+            return JsVal.of_str("99 (b) S 42 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 101 0 0")
+        }
+        throw_plain_error("Error", "ENOENT")
+        return JsVal.of_undefined()
+    }
+    if op == "exists_exe" {
+        var c = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { c = args.get(0).as_str() }
+        return JsVal.of_bool(c == "C:\\bin\\tool.exe")
+    }
+    return JsVal.of_undefined()
+}
+
+type S2Cb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return s2_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = S2Cb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), S2Cb { op: op, st: JsVal.of_object() })
+}
+
+fn case_1() void {
+    var c = "case_1_proc_inspector"
+    var stat = parse_proc_stat("42 (my (weird) proc) S 1 42 42 0 -1 4194304 100 0 0 0 1 2 0 0 20 0 1 0 123456 0 0")
+    var bad = parse_proc_stat("not-a-stat-line")
+    var internals = JsVal.of_object()
+    internals.set_str("readDir", mk_cb("readDir"))
+    internals.set_str("readFile", mk_cb("readFile"))
+    var live_pid = linux_process_group_live_member(42, JsVal.of_undefined(), internals)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pid", gp(stat.share(), "pid"))
+    f1.set_str("pgrp", gp(stat.share(), "pgrp"))
+    f1.set_str("state", gp(stat.share(), "state"))
+    f1.set_str("started", gp(stat, "started"))
+    f1.set_str("badIsUndef", JsVal.of_bool(bad.tag() == 0))
+    emit(c, 1, "parse_stat", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("livePid", live_pid)
+    emit(c, 2, "live_member", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn mk_spec(grace int, prog Str, sig JsVal) JsVal {
+    var argv = JsVal.of_array()
+    argv.arr_push(JsVal.of_str(prog))
+    argv.arr_push(JsVal.of_str("hi"))
+    var stdio = JsVal.of_object()
+    stdio.set_str("stdin", JsVal.of_str("ignore"))
+    stdio.set_str("stdout", JsVal.of_str("pipe"))
+    stdio.set_str("stderr", JsVal.of_str("pipe"))
+    var s = JsVal.of_object()
+    s.set_str("argv", argv)
+    s.set_str("cwd", JsVal.of_str("/tmp"))
+    s.set_str("graceMs", JsVal.of_int(grace))
+    s.set_str("stdio", stdio)
+    if !is_nullable(sig.share()) {
+        s.set_str("signal", sig)
+    }
+    return s
+}
+
+fn case_2() void {
+    var c = "case_2_spawn_validation"
+    var valid_ok = true
+    try {
+        validate_subprocess_spec(mk_spec(1000, "echo", JsVal.of_undefined()))
+    } catch m {
+        var _tv = take_thrown_val(m)
+        valid_ok = false
+    }
+
+    var bad_grace = false
+    try {
+        validate_subprocess_spec(mk_spec(0, "echo", JsVal.of_undefined()))
+    } catch m {
+        var _tv2 = take_thrown_val(m)
+        bad_grace = true
+    }
+
+    var bad_argv = false
+    try {
+        validate_subprocess_spec(mk_spec(1000, "", JsVal.of_undefined()))
+    } catch m {
+        var e = take_thrown_val(m)
+        if e.tag() == TAG_OBJECT {
+            var code = gp(e, "code")
+            bad_argv = code.tag() == TAG_STR && code.as_str() == "SUBPROCESS_INVALID_ARGV"
+        }
+    }
+
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(true))
+    sig.set_str("reason", JsVal.of_str("stop-now"))
+    var pre_aborted = false
+    try {
+        validate_subprocess_spec(mk_spec(1000, "echo", sig))
+    } catch m {
+        var e2 = take_thrown_val(m)
+        if e2.tag() == TAG_OBJECT {
+            var nm = gp(e2.share(), "name")
+            var msg = gp(e2, "message")
+            pre_aborted = nm.tag() == TAG_STR && nm.as_str() == "AbortError" && msg.tag() == TAG_STR && str_contains(msg.as_str(), "stop-now")
+        }
+    }
+
+    var extra = JsVal.of_object()
+    extra.set_str("MY_KEY", JsVal.of_str("v1"))
+    var env_merged = child_env(extra, false)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("validOk", JsVal.of_bool(valid_ok))
+    f1.set_str("badGrace", JsVal.of_bool(bad_grace))
+    f1.set_str("badArgv", JsVal.of_bool(bad_argv))
+    f1.set_str("preAborted", JsVal.of_bool(pre_aborted))
+    emit(c, 1, "validate", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("myKey", gp(env_merged, "MY_KEY"))
+    emit(c, 2, "child_env", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3() void {
+    var c = "case_3_runner_launch"
+    var a_in = JsVal.of_array()
+    a_in.arr_push(JsVal.of_str("--"))
+    a_in.arr_push(JsVal.of_str("node"))
+    a_in.arr_push(JsVal.of_str("-v"))
+    var target_argv = parse_runner_target_argv(a_in)
+
+    var missing_delim = false
+    try {
+        var b_in = JsVal.of_array()
+        b_in.arr_push(JsVal.of_str("node"))
+        b_in.arr_push(JsVal.of_str("-v"))
+        var _t = parse_runner_target_argv(b_in)
+    } catch m {
+        var _tv = take_thrown_val(m)
+        missing_delim = true
+    }
+
+    var r_env = JsVal.of_object()
+    r_env.set_str("DSH_SUBPROCESS_RUNNER", JsVal.of_str("windows"))
+    r_env.set_str("KEEP", JsVal.of_str("yes"))
+    var consumed = consume_runner_selection(r_env.share())
+    var after_v = gp(r_env, "DSH_SUBPROCESS_RUNNER")
+
+    var sd_in = JsVal.of_object()
+    var s1 = JsVal.of_object()
+    s1.set_str("stdin", JsVal.of_str("ignore"))
+    s1.set_str("stdout", JsVal.of_str("inherit"))
+    s1.set_str("stderr", JsVal.of_str("pipe"))
+    s1.set_str("control", JsVal.of_str("pipe"))
+    sd_in.set_str("stdio", s1)
+    var direct_stdio = runner_stdio(sd_in, false, JsVal.of_undefined())
+
+    var si_in = JsVal.of_object()
+    var s2 = JsVal.of_object()
+    s2.set_str("stdin", JsVal.of_str("pipe"))
+    s2.set_str("stdout", JsVal.of_str("inherit"))
+    s2.set_str("stderr", JsVal.of_str("pipe"))
+    s2.set_str("control", JsVal.of_str("pipe"))
+    si_in.set_str("stdio", s2)
+    var ipc_stdio = runner_stdio(si_in, true, JsVal.of_undefined())
+
+    var p_env = JsVal.of_object()
+    p_env.set_str("PATH", JsVal.of_str("C:\\bin;C:\\other"))
+    var cur_env = JsVal.of_object()
+    cur_env.set_str("NODEFAULTCURRENTDIRECTORYINEXEPATH", JsVal.of_str("1"))
+    var resolved = resolve_windows_executable("tool", "C:\\work", p_env, mk_cb("exists_exe"), cur_env)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("targetArgv", target_argv)
+    f1.set_str("missingDelim", JsVal.of_bool(missing_delim))
+    f1.set_str("consumed", consumed)
+    f1.set_str("afterUndef", JsVal.of_bool(after_v.tag() == 0))
+    emit(c, 1, "argv_and_env", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("directStdio", direct_stdio)
+    f2.set_str("ipcStdio", ipc_stdio)
+    f2.set_str("resolved", resolved)
+    emit(c, 2, "stdio_and_exe", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+}

@@ -1,0 +1,342 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/runner-launch` mirrored from
+// `packages/subprocess/subprocess-local/src/runner-launch.ts`
+// (blob 1a052ded7cf854338b19cca462f6007ef143aa9b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs` access/stat/lstat checks and `import.meta.url` resolution are documented in `runner-launch.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use dsh_subprocess.control.SUBPROCESS_CONTROL_FD
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+pub const SUBPROCESS_RUNNER_ENV Str = "DSH_SUBPROCESS_RUNNER"
+pub const WINDOWS_RUNNER_SELECTION Str = "windows"
+
+/// Marker type for `RunnerInvocation`.
+pub type RunnerInvocation { pub raw JsVal }
+
+fn rl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rl_to_upper(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 97 && cp <= 122 {
+            out = out + char.from_codepoint(cp - 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn rl_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn rl_is_slash(cp int) bool {
+    return cp == 47 || cp == 92
+}
+
+fn rl_is_sep_or_colon(cp int) bool {
+    return cp == 47 || cp == 92 || cp == 58
+}
+
+/// Read and delete the private runner selector from a mutable env object (`consumeRunnerSelection`).
+pub fn consume_runner_selection(env JsVal) JsVal {
+    if env.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var sel = rl_gp(env.share(), SUBPROCESS_RUNNER_ENV)
+    env.set_str(SUBPROCESS_RUNNER_ENV, JsVal.of_undefined())
+    return sel
+}
+
+/// Require the private `--` delimiter and at least one target argv entry (`parseRunnerTargetArgv`).
+pub fn parse_runner_target_argv(argv JsVal) JsVal {
+    if argv.tag() != TAG_ARRAY || argv.arr_len() < 2 {
+        throw_plain_error("Error", "subprocess runner requires target argv after a private -- delimiter")
+    }
+    var a0 = argv.arr_get(0)
+    if a0.tag() != TAG_STR || a0.as_str() != "--" {
+        throw_plain_error("Error", "subprocess runner requires target argv after a private -- delimiter")
+    }
+    var out = JsVal.of_array()
+    var i = 1
+    while i < argv.arr_len() {
+        out.arr_push(argv.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Build direct Linux or isolated Windows runner stdio tuple (`runnerStdio`).
+pub fn runner_stdio(spec_obj JsVal, ipc bool, stdin_carrier JsVal) JsVal {
+    var stdio = rl_gp(spec_obj, "stdio")
+    var s_in = rl_gp(stdio.share(), "stdin")
+    var s_out = rl_gp(stdio.share(), "stdout")
+    var s_err = rl_gp(stdio.share(), "stderr")
+    var s_ctrl = rl_gp(stdio, "control")
+    var want_ctrl = s_ctrl.tag() == TAG_STR && s_ctrl.as_str() == "pipe"
+
+    if !ipc {
+        var target = JsVal.of_array()
+        if s_in.tag() == TAG_STR && s_in.as_str() == "ignore" {
+            target.arr_push(JsVal.of_str("ignore"))
+        } else {
+            target.arr_push(JsVal.of_str("pipe"))
+        }
+        if s_out.tag() == TAG_STR && s_out.as_str() == "inherit" {
+            target.arr_push(JsVal.of_str("inherit"))
+        } else {
+            target.arr_push(JsVal.of_str("pipe"))
+        }
+        if s_err.tag() == TAG_STR && s_err.as_str() == "inherit" {
+            target.arr_push(JsVal.of_str("inherit"))
+        } else {
+            target.arr_push(JsVal.of_str("pipe"))
+        }
+        if want_ctrl {
+            while target.arr_len() < SUBPROCESS_CONTROL_FD {
+                target.arr_push(JsVal.of_str("ignore"))
+            }
+            target.arr_push(JsVal.of_str("overlapped"))
+        }
+        return target
+    }
+
+    var runner = JsVal.of_array()
+    runner.arr_push(JsVal.of_str("ignore"))
+    runner.arr_push(JsVal.of_str("ignore"))
+    runner.arr_push(JsVal.of_str("ignore"))
+    runner.arr_push(JsVal.of_str("ipc"))
+    if stdin_carrier.tag() == TAG_UNDEF {
+        runner.arr_push(JsVal.of_str("pipe"))
+    } else {
+        runner.arr_push(stdin_carrier)
+    }
+    if s_out.tag() == TAG_STR && s_out.as_str() == "inherit" {
+        runner.arr_push(JsVal.of_int(1))
+    } else {
+        runner.arr_push(JsVal.of_str("pipe"))
+    }
+    if s_err.tag() == TAG_STR && s_err.as_str() == "inherit" {
+        runner.arr_push(JsVal.of_int(2))
+    } else {
+        runner.arr_push(JsVal.of_str("pipe"))
+    }
+    if want_ctrl {
+        runner.arr_push(JsVal.of_str("overlapped"))
+    }
+    return runner
+}
+
+fn rl_win_env_val(env JsVal, upper_name Str) JsVal {
+    if env.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var keys = env.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if rl_to_upper(k.clone()) == upper_name {
+            return rl_gp(env.share(), k)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn rl_win_path_dirs(path Str) List<Str> {
+    var dirs = List<Str>.new()
+    var n = path.len()
+    var start = 0
+    while start < n {
+        if path.char_at(start).to_codepoint() == 59 {
+            start = start + 1
+            continue
+        }
+        var q = path.char_at(start).to_codepoint()
+        var quoted = q == 34 || q == 39
+        var q_end = -1
+        if quoted {
+            var qi = start + 1
+            while qi < n {
+                if path.char_at(qi).to_codepoint() == q {
+                    q_end = qi
+                    break
+                }
+                qi = qi + 1
+            }
+        }
+        var search_from = start
+        if quoted {
+            if q_end < 0 { search_from = n } else { search_from = q_end }
+        }
+        var sep = -1
+        var si = search_from
+        while si < n {
+            if path.char_at(si).to_codepoint() == 59 {
+                sep = si
+                break
+            }
+            si = si + 1
+        }
+        var end = n
+        if sep >= 0 { end = sep }
+        var d = path.slice(start, end).to(Str)
+        if d.len() > 0 && (d.char_at(0).to_codepoint() == 34 || d.char_at(0).to_codepoint() == 39) {
+            d = d.slice(1, d.len()).to(Str)
+        }
+        if d.len() > 0 && (d.char_at(d.len() - 1).to_codepoint() == 34 || d.char_at(d.len() - 1).to_codepoint() == 39) {
+            d = d.slice(0, d.len() - 1).to(Str)
+        }
+        if d.len() > 0 { dirs.push(d.move) }
+        start = end + 1
+    }
+    return dirs
+}
+
+fn rl_append(base Str, part Str) Str {
+    if base.len() == 0 || part.len() == 0 { return base + part }
+    if rl_is_sep_or_colon(base.char_at(base.len() - 1).to_codepoint()) {
+        return base + part
+    }
+    return base + "\\" + part
+}
+
+fn rl_win_join(dir Str, name Str, cwd Str) Str {
+    var prefix = cwd.clone()
+    var adj = dir.clone()
+    if dir.len() > 2 && rl_is_slash(dir.char_at(0).to_codepoint()) && rl_is_slash(dir.char_at(1).to_codepoint()) {
+        prefix = ""
+    } else if dir.len() >= 1 && rl_is_slash(dir.char_at(0).to_codepoint()) {
+        var lim = 2
+        if cwd.len() < 2 { lim = cwd.len() }
+        prefix = cwd.slice(0, lim).to(Str)
+    } else if dir.len() >= 2 && dir.char_at(1).to_codepoint() == 58 && (dir.len() < 3 || !rl_is_slash(dir.char_at(2).to_codepoint())) {
+        if cwd.len() < 2 || rl_to_lower(cwd.slice(0, 2).to(Str)) != rl_to_lower(dir.slice(0, 2).to(Str)) {
+            prefix = ""
+        } else {
+            adj = dir.slice(2, dir.len()).to(Str)
+        }
+    } else if dir.len() > 2 && dir.char_at(1).to_codepoint() == 58 {
+        prefix = ""
+    }
+    return rl_append(rl_append(prefix, adj), name)
+}
+
+fn rl_win_exe_names(cmd Str, name Str) List<Str> {
+    var dot = -1
+    var i = 0
+    while i < name.len() {
+        if name.char_at(i).to_codepoint() == 46 {
+            dot = i
+            break
+        }
+        i = i + 1
+    }
+    var has_ext = dot >= 0 && dot < name.len() - 1
+    var sep = "."
+    if name.len() > 0 && name.char_at(name.len() - 1).to_codepoint() == 46 {
+        sep = ""
+    }
+    var out = List<Str>.new()
+    if has_ext { out.push(cmd.clone()) }
+    out.push(cmd.clone() + sep.clone() + "com")
+    out.push(cmd + sep + "exe")
+    return out
+}
+
+/// Resolve Windows executable path using libuv/Node search order (`resolveWindowsExecutable`).
+pub fn resolve_windows_executable(command Str, cwd Str, env JsVal, exists JsVal, current_env JsVal) JsVal {
+    var name_start = command.len()
+    while name_start > 0 && !rl_is_sep_or_colon(command.char_at(name_start - 1).to_codepoint()) {
+        name_start = name_start - 1
+    }
+    var directory = command.slice(0, name_start).to(Str)
+    var name = command.slice(name_start, command.len()).to(Str)
+    var roots = List<Str>.new()
+    if name_start != 0 {
+        roots.push(directory.move)
+    } else {
+        if rl_win_env_val(current_env.share(), "NODEFAULTCURRENTDIRECTORYINEXEPATH").tag() == TAG_UNDEF {
+            roots.push("")
+        }
+        var pv = rl_win_env_val(env, "PATH")
+        if pv.tag() != TAG_STR {
+            pv = rl_win_env_val(current_env, "PATH")
+        }
+        if pv.tag() == TAG_STR {
+            var pdirs = rl_win_path_dirs(pv.as_str())
+            var pi = 0
+            while pi < pdirs.len() {
+                roots.push(pdirs.get(pi).clone())
+                pi = pi + 1
+            }
+        }
+    }
+    var ri = 0
+    while ri < roots.len() {
+        var base = rl_win_join(roots.get(ri).clone(), name.clone(), cwd.clone())
+        var cands = rl_win_exe_names(base, name.clone())
+        var ci = 0
+        while ci < cands.len() {
+            var cand = cands.get(ci).clone()
+            if exists.tag() == TAG_FUNC {
+                var ea = List<JsVal>.new()
+                ea.push(JsVal.of_str(cand.clone()))
+                var ok = proxy_apply(exists.share(), JsVal.of_undefined(), ea)
+                if ok.tag() == TAG_BOOL && ok.as_bool() {
+                    return JsVal.of_str(cand)
+                }
+            }
+            ci = ci + 1
+        }
+        ri = ri + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Host invocation resolution seam (see `runner-launch.toml` `[gaps]`).
+pub fn spawn_runner_invocation() JsVal {
+    return JsVal.of_array()
+}
+
+/// Host invocation availability check seam (see `runner-launch.toml` `[gaps]`).
+pub fn runner_invocation_available(_invocation JsVal) bool {
+    return false
+}
+
+/// Host runner environment builder seam (see `runner-launch.toml` `[gaps]`).
+pub fn runner_environment(_selection Str, _invocation JsVal) JsVal {
+    return JsVal.of_object()
+}
+
+/// Host target environment validation seam (see `runner-launch.toml` `[gaps]`).
+pub fn target_environment(_spec_obj JsVal) JsVal {
+    return JsVal.of_object()
+}

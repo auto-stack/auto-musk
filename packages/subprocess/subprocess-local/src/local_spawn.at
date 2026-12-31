@@ -1,0 +1,152 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess-local/spawn` mirrored from
+// `packages/subprocess/subprocess-local/src/spawn.ts`
+// (blob e3a47ee818aeab5ef69cf4a31c9088a22cee0ce6) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Named `local_spawn.at` because `spawn` is a reserved keyword in Auto.
+// Live `node:child_process` spawn and OS signalling are deferred and documented in `spawn.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_subprocess.index.scrubbed_parent_env
+use dsh_subprocess.error.make_subprocess_error_js
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+/// Marker type for `SpawnInternals`.
+pub type SpawnInternals { pub raw JsVal }
+/// Marker type for `LocalSubprocessHandle`.
+pub type LocalSubprocessHandle { pub raw JsVal }
+
+fn ls_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ls_to_upper(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 97 && cp <= 122 {
+            out = out + char.from_codepoint(cp - 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Merge scrubbed parent env with explicit overrides (`childEnv`).
+pub fn child_env(extra JsVal, is_win32 bool) JsVal {
+    var env = scrubbed_parent_env()
+    if extra.tag() != TAG_OBJECT { return env }
+    var ekeys = extra.own_enumerable_string_keys()
+    if !is_win32 {
+        var i = 0
+        while i < ekeys.len() {
+            var k = ekeys.get(i).clone()
+            env.set_str(k.clone(), ls_gp(extra.share(), k))
+            i = i + 1
+        }
+        return env
+    }
+    var out = JsVal.of_object()
+    var base_keys = env.own_enumerable_string_keys()
+    var upper_overrides = JsVal.of_object()
+    var oi = 0
+    while oi < ekeys.len() {
+        upper_overrides.set_str(ls_to_upper(ekeys.get(oi).clone()), JsVal.of_bool(true))
+        oi = oi + 1
+    }
+    var bi = 0
+    while bi < base_keys.len() {
+        var bk = base_keys.get(bi).clone()
+        var bku = ls_to_upper(bk.clone())
+        if ls_gp(upper_overrides.share(), bku).tag() != TAG_BOOL {
+            out.set_str(bk.clone(), ls_gp(env.share(), bk))
+        }
+        bi = bi + 1
+    }
+    var ei = 0
+    while ei < ekeys.len() {
+        var ek = ekeys.get(ei).clone()
+        out.set_str(ek.clone(), ls_gp(extra.share(), ek))
+        ei = ei + 1
+    }
+    return out
+}
+
+/// Validate `graceMs`, pre-aborted `signal`, and non-empty `argv[0]` (`validateSubprocessSpec`).
+pub fn validate_subprocess_spec(spec_obj JsVal) void {
+    var grace_v = ls_gp(spec_obj.share(), "graceMs")
+    var grace_ok = false
+    if grace_v.tag() == TAG_INT {
+        var g = grace_v.as_int()
+        grace_ok = g > 0 && g <= MAX_TIMER_DELAY_MS
+    } else if grace_v.tag() == TAG_FLOAT {
+        var gf = grace_v.as_f64()
+        grace_ok = (gf - gf) == 0.0d && gf > 0.0d && gf <= MAX_TIMER_DELAY_MS.to(f64)
+    }
+    if !grace_ok {
+        throw_plain_error("Error", "subprocess graceMs must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+    }
+    var sig = ls_gp(spec_obj.share(), "signal")
+    if sig.tag() == TAG_OBJECT {
+        var ab = ls_gp(sig.share(), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            var reason_s = "aborted"
+            var rv = ls_gp(sig, "reason")
+            if rv.tag() == TAG_STR {
+                reason_s = rv.as_str()
+            } else if rv.tag() == TAG_OBJECT {
+                var rm = ls_gp(rv, "message")
+                if rm.tag() == TAG_STR { reason_s = rm.as_str() }
+            }
+            var err = JsVal.of_object()
+            err.set_str("name", JsVal.of_str("AbortError"))
+            err.set_str("message", JsVal.of_str("aborted before spawn: " + reason_s))
+            throw_js_val(err)
+        }
+    }
+    var argv = ls_gp(spec_obj, "argv")
+    if argv.tag() != TAG_ARRAY || argv.arr_len() == 0 {
+        throw_js_val(make_subprocess_error_js("invalid argv: expected a non-empty program name at argv[0]", "SUBPROCESS_INVALID_ARGV", JsVal.of_undefined()))
+    }
+    var prog = argv.arr_get(0)
+    if prog.tag() != TAG_STR || prog.as_str().len() == 0 {
+        throw_js_val(make_subprocess_error_js("invalid argv: expected a non-empty program name at argv[0]", "SUBPROCESS_INVALID_ARGV", JsVal.of_undefined()))
+    }
+}
+
+/// Host `node:child_process` spawn seam (see `spawn.toml` `[gaps]`).
+pub fn spawn_subprocess(spec_obj JsVal, _internals JsVal) JsVal {
+    validate_subprocess_spec(spec_obj)
+    throw_plain_error("Error", "spawnSubprocess requires host node:child_process bindings")
+    return JsVal.of_undefined()
+}
+
+/// Host POSIX `kill(-pid, sig)` seam (see `spawn.toml` `[gaps]`).
+pub fn kill_group(_pid JsVal, _sig Str) void {
+}
+
+/// Host Windows `taskkill` tree seam (see `spawn.toml` `[gaps]`).
+pub fn taskkill_process_tree(_pid JsVal) void {
+}
+
+/// Host managed-process binding seam (see `spawn.toml` `[gaps]`).
+pub fn bind_managed_process(_launch JsVal, _spec_obj JsVal, _binding JsVal) JsVal {
+    throw_plain_error("Error", "bindManagedProcess requires host stream/child_process bindings")
+    return JsVal.of_undefined()
+}
