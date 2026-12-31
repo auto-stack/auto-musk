@@ -1,0 +1,347 @@
+// Pure Auto `@deepseek-ai/dsh-tool-bash` background job adaptation mirrored from
+// `packages/shell/tool-bash/src/background.ts`
+// (blob 8835c6603c3295593bd2f81b369d07b4a9fa2dd2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_sandbox.index.escalation_hint_marker
+use dsh_sandbox.index.sandbox_denial_marker
+use dsh_timeout.index.create_abort_controller
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+const FN_REGULAR int = 0
+
+/// Type marker for `ProcessJobHooks`.
+pub type ProcessJobHooks {
+    pub raw JsVal
+}
+
+fn bg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn bg_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn bg_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn bg_is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn bg_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn bg_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn bg_ends_with_nl(s Str) bool {
+    var n = s.len()
+    if n == 0 {
+        return false
+    }
+    return s.char_at(n - 1).to_codepoint() == 0x0A
+}
+
+fn bg_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), BgCb { op: op, st: st })
+}
+
+fn bg_sandbox_notes(sandbox JsVal, escalation_modes JsVal) List<Str> {
+    var notes = List<Str>.new()
+    if sandbox.tag() != TAG_OBJECT {
+        return notes
+    }
+    if bg_is_true(bg_gp(sandbox.share(), "runnerFailed")) {
+        var mode_rf_s = bg_str_or(bg_gp(sandbox, "mode"), "")
+        var rfn = "[sandbox: the sandbox runner itself failed under " + mode_rf_s + " mode \u{2014} the command did not run; this is a sandbox problem, not a command failure]"
+        notes.push(rfn.move)
+        return notes
+    }
+    if bg_is_true(bg_gp(sandbox.share(), "denied")) {
+        var mode_d_s = bg_str_or(bg_gp(sandbox, "mode"), "")
+        var dm = sandbox_denial_marker(mode_d_s)
+        notes.push(dm.move)
+        if escalation_modes.arr_len() > 0 {
+            var hm = escalation_hint_marker("command")
+            notes.push(hm.move)
+        }
+    }
+    return notes
+}
+
+/// Map a settled process handle onto generic job outcome (`processOutcome`).
+pub fn process_outcome(proc JsVal, escalation_modes JsVal) JsVal {
+    var status = bg_str_or(bg_gp(proc.share(), "status"), "")
+    var out_status = "completed"
+    var detail = ""
+    if status == "killed" {
+        out_status = "killed"
+        var sig = bg_gp(proc.share(), "signal")
+        if sig.tag() != TAG_NULL && sig.tag() != TAG_UNDEF {
+            detail = "signal: " + bg_str_or(sig, "")
+        } else {
+            detail = "killed before exit"
+        }
+    } else {
+        var ec = bg_gp(proc.share(), "exitCode")
+        var ec_n = 0
+        if ec.tag() == TAG_INT {
+            ec_n = ec.as_int()
+        }
+        detail = "exit code: " + ec_n.to(Str)
+    }
+    var notes = bg_sandbox_notes(bg_gp(proc, "sandbox"), escalation_modes)
+    if notes.len() > 0 {
+        detail = detail + "; "
+        var i = 0
+        while i < notes.len() {
+            if i > 0 {
+                detail = detail + " "
+            }
+            detail = detail + notes.get(i).clone()
+            i = i + 1
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("status", JsVal.of_str(out_status))
+    out.set_str("detail", JsVal.of_str(detail))
+    return out
+}
+
+fn bg_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "source_read" {
+        var from_b = bg_arg(args, 0)
+        var get_proc = bg_gp(st.share(), "getProc")
+        var channel = bg_str_or(bg_gp(st, "channel"), "stdout")
+        var live = bg_call_0(get_proc, JsVal.of_undefined())
+        if live.tag() == TAG_UNDEF || live.tag() == TAG_NULL {
+            var empty = JsVal.of_object()
+            empty.set_str("text", JsVal.of_str(""))
+            empty.set_str("nextOffset", from_b)
+            empty.set_str("lossy", JsVal.of_bool(false))
+            return empty
+        }
+        var obs = bg_gp(live, "observed")
+        var rdr = bg_gp(obs, channel)
+        return bg_call_1(bg_gp(rdr.share(), "readFrom"), rdr, from_b)
+    }
+    if op == "job_after_start" {
+        var proc = bg_arg(args, 0)
+        st.set_str("proc", proc.share())
+        var sig = bg_gp(st.share(), "signal")
+        var kill_failed = false
+        var kill_err = JsVal.of_undefined()
+        if bg_is_true(bg_gp(sig, "aborted")) {
+            try {
+                var _k = bg_call_0(bg_gp(proc.share(), "kill"), proc.share())
+            } catch m {
+                kill_failed = true
+                kill_err = take_thrown_val(m)
+            }
+        }
+        var done_p = bg_gp(proc, "done")
+        if kill_failed {
+            var kst = JsVal.of_object()
+            kst.set_str("st", st)
+            kst.set_str("err", kill_err)
+            return promise_then(done_p, bg_mk_cb("job_kill_err", kst.share()), bg_mk_cb("job_kill_err", kst))
+        }
+        return promise_then(done_p, bg_mk_cb("job_after_done", st.share()), bg_mk_cb("job_on_err", st))
+    }
+    if op == "job_kill_err" {
+        var eargs = List<JsVal>.new()
+        eargs.push(bg_gp(st.share(), "err"))
+        return bg_dispatch("job_on_err", bg_gp(st, "st"), JsVal.of_undefined(), eargs)
+    }
+    if op == "job_after_done" {
+        var outcome_fn = bg_gp(st.share(), "outcome")
+        var proc = bg_gp(st.share(), "proc")
+        var out_threw = false
+        var out_err = JsVal.of_undefined()
+        var out_val = JsVal.of_undefined()
+        try {
+            out_val = bg_call_1(outcome_fn, JsVal.of_undefined(), proc)
+        } catch m {
+            out_threw = true
+            out_err = take_thrown_val(m)
+        }
+        if out_threw {
+            var eargs = List<JsVal>.new()
+            eargs.push(out_err.move)
+            return bg_dispatch("job_on_err", st, JsVal.of_undefined(), eargs)
+        }
+        return out_val
+    }
+    if op == "job_on_err" {
+        var err = bg_arg(args, 0)
+        var sig = bg_gp(st.share(), "signal")
+        var has_p = bg_gp(st.share(), "proc").tag() != TAG_UNDEF
+        var killed = bg_is_true(bg_gp(sig, "aborted")) && !has_p
+        if !killed {
+            var fbox = JsVal.of_object()
+            fbox.set_str("error", err.share())
+            st.set_str("failure", fbox)
+        }
+        var msg = ""
+        if err.tag() == TAG_STR {
+            msg = err.as_str()
+        } else {
+            msg = bg_str_or(bg_gp(err, "message"), "")
+        }
+        var out = JsVal.of_object()
+        if killed {
+            out.set_str("status", JsVal.of_str("killed"))
+        } else {
+            out.set_str("status", JsVal.of_str("failed"))
+        }
+        out.set_str("detail", JsVal.of_str(msg))
+        return out
+    }
+    if op == "job_cancel" {
+        var reason = bg_arg(args, 0)
+        var ac = bg_gp(st.share(), "ac")
+        var sig = bg_gp(ac.share(), "signal")
+        if bg_is_true(bg_gp(sig, "aborted")) {
+            return JsVal.of_undefined()
+        }
+        var _a = bg_call_1(bg_gp(ac.share(), "abort"), ac, reason)
+        var proc = bg_gp(st, "proc")
+        if proc.tag() != TAG_UNDEF && proc.tag() != TAG_NULL {
+            var _k = bg_call_0(bg_gp(proc.share(), "kill"), proc)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "job_failure" {
+        return bg_gp(st, "failure")
+    }
+    return JsVal.of_undefined()
+}
+
+type BgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return bg_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Registry pull sources for a lazily spawned process (`processSources`).
+pub fn process_sources(get_proc JsVal) JsVal {
+    var st_out = JsVal.of_object()
+    st_out.set_str("getProc", get_proc.share())
+    st_out.set_str("channel", JsVal.of_str("stdout"))
+    var s_out = JsVal.of_object()
+    s_out.set_str("channel", JsVal.of_str("stdout"))
+    s_out.set_str("read", bg_mk_cb("source_read", st_out))
+
+    var st_err = JsVal.of_object()
+    st_err.set_str("getProc", get_proc)
+    st_err.set_str("channel", JsVal.of_str("stderr"))
+    var s_err = JsVal.of_object()
+    s_err.set_str("channel", JsVal.of_str("stderr"))
+    s_err.set_str("read", bg_mk_cb("source_read", st_err))
+
+    var out = JsVal.of_array()
+    out.arr_push(s_out)
+    out.arr_push(s_err)
+    return out
+}
+
+/// Merge ring chunks into stdout then `[stderr]` section (`ringDelta`).
+pub fn ring_delta(chunks JsVal) Str {
+    var out = ""
+    var err = ""
+    var i = 0
+    while i < chunks.arr_len() {
+        var c = chunks.arr_get(i)
+        var ch = bg_str_or(bg_gp(c.share(), "channel"), "")
+        var txt = bg_str_or(bg_gp(c, "text"), "")
+        if ch == "stderr" {
+            err = err + txt
+        } else {
+            out = out + txt
+        }
+        i = i + 1
+    }
+    var sep = ""
+    if out.len() > 0 && !bg_ends_with_nl(out.clone()) {
+        sep = "\n"
+    }
+    if err.len() > 0 {
+        return out + sep + "[stderr]\n" + err
+    }
+    return out
+}
+
+/// Adapt async shell preparation into synchronous job hooks (`processJob`).
+pub fn process_job(start_fn JsVal, outcome_fn JsVal) JsVal {
+    var ac = create_abort_controller()
+    var sig = bg_gp(ac.share(), "signal")
+    var st = JsVal.of_object()
+    st.set_str("ac", ac)
+    st.set_str("signal", sig.share())
+    st.set_str("outcome", outcome_fn)
+    st.set_str("proc", JsVal.of_undefined())
+    st.set_str("failure", JsVal.of_undefined())
+
+    var start_p = JsVal.of_undefined()
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    try {
+        start_p = bg_call_1(start_fn, JsVal.of_undefined(), sig)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    var done_p = JsVal.of_undefined()
+    if threw {
+        var eargs = List<JsVal>.new()
+        eargs.push(err_v.move)
+        done_p = promise_resolve(bg_dispatch("job_on_err", st.share(), JsVal.of_undefined(), eargs))
+    } else {
+        done_p = promise_then(start_p, bg_mk_cb("job_after_start", st.share()), bg_mk_cb("job_on_err", st.share()))
+    }
+
+    var hooks = JsVal.of_object()
+    hooks.set_str("cancel", bg_mk_cb("job_cancel", st.share()))
+    hooks.set_str("done", done_p)
+    hooks.set_str("failure", bg_mk_cb("job_failure", st))
+    return hooks
+}
