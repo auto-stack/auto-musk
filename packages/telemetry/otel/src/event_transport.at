@@ -1,0 +1,303 @@
+// Pure Auto `@deepseek-ai/dsh-otel` cancellable event transport mirrored from
+// `packages/telemetry/otel/src/event-transport.ts`
+// (blob 74b4ebd1343a923751cfa6fe709c643facf6e7fa) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `got`, `node:zlib`, and `@opentelemetry/otlp-exporter-base` delegate transport
+// are abstracted through the `otel_transport_set_host` host seam.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use transport.create_log_exporter_metrics
+use transport.log_transport_options
+use transport.otel_get_host
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// OTLP HTTP response-body ceiling (4 MiB).
+pub const EVENT_TRANSPORT_MAX_RESPONSE_BYTES int = 4194304
+
+fn et_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn et_check_aborted(sig JsVal) void {
+    if is_nullable(sig.share()) { return }
+    var tf = et_gp(sig.share(), "throwIfAborted")
+    if tf.tag() == TAG_FUNC {
+        var _r = proxy_apply(tf, sig.share(), List<JsVal>.new())
+        return
+    }
+    var ab = et_gp(sig, "aborted")
+    if ab.tag() == 2 && ab.as_bool() {
+        throw_plain_error("AbortError", "The operation was aborted")
+    }
+}
+
+fn et_proto_of(url Str) Str {
+    var i = 0
+    while i < url.len() {
+        if url.char_at(i).to_codepoint() == 58 {
+            return url.slice(0, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return "http:"
+}
+
+fn et_destroy_agent(agent JsVal) void {
+    if agent.tag() != TAG_OBJECT { return }
+    var df = et_gp(agent.share(), "destroy")
+    if df.tag() == TAG_FUNC {
+        var _d = proxy_apply(df, agent, List<JsVal>.new())
+    }
+}
+
+fn et_copy_obj(dst JsVal, src JsVal) void {
+    if src.tag() != TAG_OBJECT { return }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), et_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn et_err_result(err JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("code", JsVal.of_int(1))
+    r.set_str("error", err)
+    return r
+}
+
+fn et_ok_result() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("code", JsVal.of_int(0))
+    return r
+}
+
+fn et_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "export" {
+        var records = JsVal.of_array()
+        if args.len() > 0 { records = args.get(0).share() }
+        var cb = JsVal.of_undefined()
+        if args.len() > 1 { cb = args.get(1).share() }
+        var sig = et_gp(st.share(), "signal")
+        var cfg = et_gp(st.share(), "config")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            et_check_aborted(sig.share())
+            var agent = et_gp(st.share(), "agent")
+            if agent.tag() == TAG_UNDEF {
+                var af = et_gp(cfg.share(), "agentFactory")
+                if af.tag() == TAG_FUNC {
+                    var url_s = ""
+                    var uv = et_gp(cfg.share(), "url")
+                    if uv.tag() == TAG_STR { url_s = uv.as_str() }
+                    var fa = List<JsVal>.new()
+                    fa.push(JsVal.of_str(et_proto_of(url_s)))
+                    agent = proxy_apply(af, JsVal.of_undefined(), fa)
+                    st.set_str("agent", agent.share())
+                }
+            }
+            var hfn = et_gp(cfg.share(), "headers")
+            var headers_p = promise_resolve(JsVal.of_object())
+            if hfn.tag() == TAG_FUNC {
+                headers_p = proxy_apply(hfn, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            var hst = JsVal.of_object()
+            hst.set_str("st", st.share())
+            hst.set_str("records", records)
+            hst.set_str("cb", cb.share())
+            var _pt = promise_then(headers_p, et_mk_cb("after_headers", hst.share()), et_mk_cb("on_send_err", hst))
+            return JsVal.of_undefined()
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw && cb.tag() == TAG_FUNC {
+            var ea = List<JsVal>.new()
+            ea.push(et_err_result(err_v))
+            var _c = proxy_apply(cb, JsVal.of_undefined(), ea)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "after_headers" {
+        var resolved_h = JsVal.of_object()
+        if args.len() > 0 { resolved_h = args.get(0).share() }
+        var base_st = et_gp(st.share(), "st")
+        var sig = et_gp(base_st.share(), "signal")
+        var cfg = et_gp(base_st.share(), "config")
+        var records = et_gp(st.share(), "records")
+        var cb = et_gp(st, "cb")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            et_check_aborted(sig)
+            var hdrs = JsVal.of_object()
+            ot_copy_for_et(hdrs.share(), resolved_h)
+            var comp = et_gp(cfg.share(), "compression")
+            var is_gzip = comp.tag() == TAG_STR && comp.as_str() == "gzip"
+            if is_gzip {
+                hdrs.set_str("content-encoding", JsVal.of_str("gzip"))
+            }
+            var ua = et_gp(cfg.share(), "userAgent")
+            if ua.tag() == TAG_STR {
+                hdrs.set_str("user-agent", ua)
+            }
+            var url_s = ""
+            var uv = et_gp(cfg.share(), "url")
+            if uv.tag() == TAG_STR { url_s = uv.as_str() }
+            var body = js_json_stringify(records)
+            var host = otel_get_host()
+            var send_fn = et_gp(host.share(), "send")
+            if send_fn.tag() == TAG_FUNC {
+                var req = JsVal.of_object()
+                req.set_str("url", JsVal.of_str(url_s))
+                req.set_str("body", JsVal.of_str(body))
+                req.set_str("headers", hdrs)
+                req.set_str("gzip", JsVal.of_bool(is_gzip))
+                req.set_str("followRedirect", JsVal.of_bool(false))
+                req.set_str("maxResponseBytes", JsVal.of_int(EVENT_TRANSPORT_MAX_RESPONSE_BYTES))
+                var sa = List<JsVal>.new()
+                sa.push(req)
+                var res = proxy_apply(send_fn, host, sa)
+                if res.tag() == TAG_OBJECT {
+                    var status_v = et_gp(res.share(), "statusCode")
+                    if status_v.tag() == TAG_INT && status_v.as_int() >= 300 {
+                        var sc = status_v.as_int()
+                        throw_plain_error("Error", "OTLP collector returned HTTP " + sc.to(Str))
+                    }
+                    var blen = et_gp(res, "bodyBytes")
+                    if blen.tag() == TAG_INT && blen.as_int() > EVENT_TRANSPORT_MAX_RESPONSE_BYTES {
+                        throw_plain_error("Error", "OTLP response exceeded 4 MiB limit")
+                    }
+                }
+            }
+            if cb.tag() == TAG_FUNC {
+                var oa = List<JsVal>.new()
+                oa.push(et_ok_result())
+                var _c = proxy_apply(cb.share(), JsVal.of_undefined(), oa)
+            }
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw && cb.tag() == TAG_FUNC {
+            var ea = List<JsVal>.new()
+            ea.push(et_err_result(err_v))
+            var _c2 = proxy_apply(cb, JsVal.of_undefined(), ea)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_send_err" {
+        var cb = et_gp(st, "cb")
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        if cb.tag() == TAG_FUNC {
+            var ea = List<JsVal>.new()
+            ea.push(et_err_result(err))
+            var _c = proxy_apply(cb, JsVal.of_undefined(), ea)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "force_flush" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "shutdown" {
+        var existing = et_gp(st.share(), "shutdownPromise")
+        if existing.tag() != TAG_UNDEF {
+            return existing
+        }
+        var agent = et_gp(st.share(), "agent")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            if agent.tag() == TAG_OBJECT && et_gp(agent.share(), "then").tag() == TAG_FUNC {
+                var p = promise_then(agent, et_mk_cb("destroy_resolved_agent", JsVal.of_object()), JsVal.of_undefined())
+                st.set_str("shutdownPromise", p.share())
+                return p
+            }
+            et_destroy_agent(agent)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        var sp = promise_resolve(JsVal.of_undefined())
+        if threw {
+            sp = promise_reject(err_v)
+        }
+        st.set_str("shutdownPromise", sp.share())
+        return sp
+    }
+    if op == "destroy_resolved_agent" {
+        if args.len() > 0 {
+            et_destroy_agent(args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ot_copy_for_et(dst JsVal, src JsVal) void {
+    et_copy_obj(dst, src)
+}
+
+type EtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return et_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn et_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), EtCb { op: op, st: st })
+}
+
+/// Create a channel-owned event exporter whose cancellation releases requests (`createEventLogExporter`).
+pub fn create_event_log_exporter(options JsVal, signal JsVal) JsVal {
+    var cfg = log_transport_options(options)
+    var url_s = ""
+    var uv = et_gp(cfg.share(), "url")
+    if uv.tag() == TAG_STR { url_s = uv.as_str() }
+    var _metrics = create_log_exporter_metrics(url_s)
+    var st = JsVal.of_object()
+    st.set_str("config", cfg)
+    st.set_str("signal", signal)
+    st.set_str("agent", JsVal.of_undefined())
+    st.set_str("shutdownPromise", JsVal.of_undefined())
+
+    var exp = JsVal.of_object()
+    exp.set_str("export", et_mk_cb("export", st.share()))
+    exp.set_str("forceFlush", et_mk_cb("force_flush", st.share()))
+    exp.set_str("shutdown", et_mk_cb("shutdown", st))
+    return exp
+}

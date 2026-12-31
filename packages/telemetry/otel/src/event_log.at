@@ -1,0 +1,201 @@
+// Pure Auto `@deepseek-ai/dsh-otel` ordinary event reporter mirrored from
+// `packages/telemetry/otel/src/event-log.ts`
+// (blob feb01de458f9e7741e14348d2f52c6259130e83a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use event_transport.create_event_log_exporter
+use transport.otel_get_host
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// OTel `SeverityNumber.INFO`.
+pub const SEVERITY_INFO int = 9
+
+/// Type marker for `OTelEventScalar`.
+pub type OTelEventScalar {
+    pub raw JsVal
+}
+
+/// Type marker for `OTelEventRecord`.
+pub type OTelEventRecord {
+    pub raw JsVal
+}
+
+/// Type marker for `EventLogOptions`.
+pub type EventLogOptions {
+    pub raw JsVal
+}
+
+/// Type marker for `EventLogReporter`.
+pub type EventLogReporter {
+    pub js_val JsVal
+}
+
+fn el_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn el_now() JsVal {
+    var h = otel_get_host()
+    var nf = el_gp(h.share(), "now")
+    if nf.tag() == TAG_FUNC {
+        return proxy_apply(nf, h, List<JsVal>.new())
+    }
+    return JsVal.of_int(0)
+}
+
+fn el_severity_text(n int) Str {
+    if n == 1 { return "TRACE" }
+    if n == 5 { return "DEBUG" }
+    if n == 9 { return "INFO" }
+    if n == 13 { return "WARN" }
+    if n == 17 { return "ERROR" }
+    if n == 21 { return "FATAL" }
+    return "INFO"
+}
+
+fn el_make_signal() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_undefined())
+    sig.set_str("throwIfAborted", el_mk_cb("throw_if_aborted", sig.share()))
+    return sig
+}
+
+fn el_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "throw_if_aborted" {
+        var ab = el_gp(st, "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            var r = JsVal.of_object()
+            r.set_str("name", JsVal.of_str("AbortError"))
+            r.set_str("message", JsVal.of_str("The operation was aborted"))
+            cordis_throw(r)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "emit" {
+        if el_gp(st.share(), "stopped").as_bool() {
+            return JsVal.of_undefined()
+        }
+        var rec = JsVal.of_object()
+        if args.len() > 0 { rec = args.get(0).share() }
+        var out = JsVal.of_object()
+        var keys = rec.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            out.set_str(k.clone(), el_gp(rec.share(), k))
+            i = i + 1
+        }
+        var sev_v = el_gp(rec, "severityNumber")
+        var sev = SEVERITY_INFO
+        if sev_v.tag() == TAG_INT { sev = sev_v.as_int() }
+        out.set_str("observedTimestamp", el_now())
+        out.set_str("severityNumber", JsVal.of_int(sev))
+        out.set_str("severityText", JsVal.of_str(el_severity_text(sev)))
+        el_gp(st, "queue").arr_push(out)
+        return JsVal.of_undefined()
+    }
+    if op == "export_cb" {
+        var res = JsVal.of_object()
+        if args.len() > 0 { res = args.get(0).share() }
+        var code_v = el_gp(res.share(), "code")
+        var is_ok = code_v.tag() == TAG_INT && code_v.as_int() == 0
+        if !is_ok {
+            var on_fail = el_gp(st.share(), "onFailure")
+            if on_fail.tag() == TAG_FUNC {
+                var fa = List<JsVal>.new()
+                fa.push(JsVal.of_str("Product telemetry export failed"))
+                fa.push(el_gp(res, "error"))
+                var _r = proxy_apply(on_fail, JsVal.of_undefined(), fa)
+            }
+        }
+        var exp = el_gp(st, "exporter")
+        return proxy_apply(el_gp(exp.share(), "shutdown"), exp, List<JsVal>.new())
+    }
+    if op == "shutdown" {
+        if args.len() > 0 {
+            var outer = args.get(0).share()
+            if !is_nullable(outer.share()) {
+                var ab = el_gp(outer.share(), "aborted")
+                if ab.tag() == TAG_BOOL && ab.as_bool() {
+                    var cancel = el_gp(st.share(), "cancellation")
+                    cancel.set_str("aborted", JsVal.of_bool(true))
+                    cancel.set_str("reason", el_gp(outer, "reason"))
+                }
+            }
+        }
+        st.set_str("stopped", JsVal.of_bool(true))
+        var q = el_gp(st.share(), "queue")
+        if q.arr_len() == 0 {
+            var exp0 = el_gp(st, "exporter")
+            return proxy_apply(el_gp(exp0.share(), "shutdown"), exp0, List<JsVal>.new())
+        }
+        st.set_str("queue", JsVal.of_array())
+        var exp = el_gp(st.share(), "exporter")
+        var ea = List<JsVal>.new()
+        ea.push(q)
+        ea.push(el_mk_cb("export_cb", st.share()))
+        var _e = proxy_apply(el_gp(exp.share(), "export"), exp.share(), ea)
+        return promise_then(proxy_apply(el_gp(exp.share(), "shutdown"), exp, List<JsVal>.new()), el_mk_cb("noop", JsVal.of_object()), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+fn cordis_throw(val JsVal) void {
+    cordis.index.throw_js_val(val)
+}
+
+type ElCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return el_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ElCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn el_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ElCb { op: op, st: st })
+}
+
+/// Construct an independent ordinary-event channel (`new EventLogReporter(options)`).
+pub fn event_log_reporter_create(options JsVal) JsVal {
+    var cancel = el_make_signal()
+    var exp = create_event_log_exporter(el_gp(options.share(), "exporter"), cancel.share())
+    var st = JsVal.of_object()
+    st.set_str("exporter", exp)
+    st.set_str("cancellation", cancel)
+    st.set_str("onFailure", el_gp(options.share(), "onFailure"))
+    st.set_str("scope", el_gp(options.share(), "scope"))
+    st.set_str("resourceAttributes", el_gp(options, "resourceAttributes"))
+    st.set_str("queue", JsVal.of_array())
+    st.set_str("stopped", JsVal.of_bool(false))
+
+    var obj = JsVal.of_object()
+    obj.set_str("emit", el_mk_cb("emit", st.share()))
+    obj.set_str("shutdown", el_mk_cb("shutdown", st))
+    return obj
+}

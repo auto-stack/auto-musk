@@ -1,0 +1,311 @@
+// Behavioral parity spec for PLAN-250 (`@deepseek-ai/dsh-otel`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_otel.index.SESSION_LOG_MAX_REQUEST_BYTES
+use dsh_otel.index.otel_create
+use dsh_otel.index.resolve_session_log_limits
+use dsh_otel.transport.log_transport_options
+
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "push_msg" {
+        if args.len() > 0 {
+            st.arr_push(args.get(0).share())
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+type OtelSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OtelSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), OtelSpecCb { op: op, st: st })
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == 6 {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn arr_has_str(arr JsVal, needle Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn case_1_limits_and_transport() void {
+    var c = "case_1_limits_and_transport"
+    var def_lim = resolve_session_log_limits(JsVal.of_object())
+
+    var p_ok = JsVal.of_object()
+    p_ok.set_str("maxQueueSize", JsVal.of_int(10))
+    p_ok.set_str("maxExportBatchSize", JsVal.of_int(5))
+    var o_ok = JsVal.of_object()
+    o_ok.set_str("maxRequestBytes", JsVal.of_int(2048))
+    o_ok.set_str("processor", p_ok)
+    var custom_lim = resolve_session_log_limits(o_ok)
+
+    var zero_rej = false
+    try {
+        var o0 = JsVal.of_object()
+        o0.set_str("maxRequestBytes", JsVal.of_int(0))
+        var _r0 = resolve_session_log_limits(o0)
+    } catch m {
+        zero_rej = str_contains(err_msg(take_thrown_val(m)), "between 1 and 4000000")
+    }
+
+    var over_rej = false
+    try {
+        var om = JsVal.of_object()
+        om.set_str("maxRequestBytes", JsVal.of_int(SESSION_LOG_MAX_REQUEST_BYTES + 1))
+        var _rm = resolve_session_log_limits(om)
+    } catch m {
+        over_rej = str_contains(err_msg(take_thrown_val(m)), "between 1 and 4000000")
+    }
+
+    var batch_rej = false
+    try {
+        var pb = JsVal.of_object()
+        pb.set_str("maxQueueSize", JsVal.of_int(2))
+        pb.set_str("maxExportBatchSize", JsVal.of_int(3))
+        var ob = JsVal.of_object()
+        ob.set_str("processor", pb)
+        var _rb = resolve_session_log_limits(ob)
+    } catch m {
+        batch_rej = str_contains(err_msg(take_thrown_val(m)), "must not exceed maxQueueSize")
+    }
+
+    var proc_rej = false
+    try {
+        var pp = JsVal.of_object()
+        pp.set_str("exportTimeoutMillis", JsVal.of_int(0))
+        var op = JsVal.of_object()
+        op.set_str("processor", pp)
+        var _rp = resolve_session_log_limits(op)
+    } catch m {
+        proc_rej = str_contains(err_msg(take_thrown_val(m)), "processor.exportTimeoutMillis")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("maxConst", JsVal.of_int(SESSION_LOG_MAX_REQUEST_BYTES))
+    f1.set_str("defLimit", JsVal.of_int(def_lim))
+    f1.set_str("customLimit", JsVal.of_int(custom_lim))
+    f1.set_str("zeroRejected", JsVal.of_bool(zero_rej))
+    f1.set_str("overMaxRejected", JsVal.of_bool(over_rej))
+    f1.set_str("batchExceedsQueue", JsVal.of_bool(batch_rej))
+    f1.set_str("badProcField", JsVal.of_bool(proc_rej))
+    emit(c, 1, "limits", f1)
+
+    var hdrs_in = JsVal.of_object()
+    hdrs_in.set_str("x-custom", JsVal.of_str("yes"))
+    var to_in = JsVal.of_object()
+    to_in.set_str("url", JsVal.of_str("http://collector.test/v1/logs"))
+    to_in.set_str("userAgent", JsVal.of_str("dsh-test/1"))
+    to_in.set_str("headers", hdrs_in)
+    var topts = log_transport_options(to_in)
+    var hp = proxy_apply(gp(topts.share(), "headers"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var rh = promise_value(hp)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("url", gp(topts.share(), "url"))
+    f2.set_str("userAgent", gp(topts, "userAgent"))
+    f2.set_str("contentType", gp(rh.share(), "Content-Type"))
+    f2.set_str("xCustom", gp(rh, "x-custom"))
+    emit(c, 2, "transport_options", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_service_and_channels() void {
+    var c = "case_2_service_and_channels"
+    var ctx = Context.new()
+    var _svc = otel_create(ctx.js_val.share())
+    var otel_svc = gp(ctx.js_val.share(), "otel")
+    var mounted = otel_svc.tag() == 6
+
+    var failures = JsVal.of_array()
+    var exp_o = JsVal.of_object()
+    exp_o.set_str("url", JsVal.of_str("http://127.0.0.1:1/v1/logs"))
+    exp_o.set_str("timeoutMillis", JsVal.of_int(200))
+    var res_o = JsVal.of_object()
+    res_o.set_str("service.name", JsVal.of_str("probe"))
+    var sc_o = JsVal.of_object()
+    sc_o.set_str("name", JsVal.of_str("probe-ev"))
+    var pr_o = JsVal.of_object()
+    pr_o.set_str("scheduledDelayMillis", JsVal.of_int(60000))
+    var ev_opts = JsVal.of_object()
+    ev_opts.set_str("exporter", exp_o)
+    ev_opts.set_str("resourceAttributes", res_o)
+    ev_opts.set_str("scope", sc_o)
+    ev_opts.set_str("processor", pr_o)
+    ev_opts.set_str("onFailure", mk_cb("push_msg", failures.share()))
+
+    var cea = List<JsVal>.new()
+    cea.push(ev_opts)
+    var ev = proxy_apply(gp(otel_svc.share(), "createEventReporter"), otel_svc.share(), cea)
+
+    var rec = JsVal.of_object()
+    rec.set_str("eventName", JsVal.of_str("ui.ping"))
+    rec.set_str("body", JsVal.of_str("ping"))
+    rec.set_str("timestamp", JsVal.of_int(1700000000))
+    var ema = List<JsVal>.new()
+    ema.push(rec)
+    var _em = proxy_apply(gp(ev.share(), "emit"), ev.share(), ema)
+
+    var ab_sig = JsVal.of_object()
+    ab_sig.set_str("aborted", JsVal.of_bool(true))
+    var sha = List<JsVal>.new()
+    sha.push(ab_sig)
+    var _sh = proxy_apply(gp(ev.share(), "shutdown"), ev, sha)
+    drain_microtasks()
+    drain_microtasks()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("mounted", JsVal.of_bool(mounted))
+    emit(c, 1, "service_mount", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("sawFailure", JsVal.of_bool(arr_has_str(failures, "Product telemetry export failed")))
+    emit(c, 2, "event_abort_shutdown", f2)
+
+    var _disp = ctx.fiber().dispose()
+    drain_microtasks()
+    print("CASE_PASS|" + c)
+}
+
+fn make_xs(n int) Str {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = s + "xxxxxxxxxx"
+        i = i + 1
+    }
+    return s
+}
+
+fn case_3_session_log_guards() void {
+    var c = "case_3_session_log_guards"
+    var ctx = Context.new()
+    var _svc = otel_create(ctx.js_val.share())
+    var otel_svc = gp(ctx.js_val.share(), "otel")
+
+    var sl_failures = JsVal.of_array()
+    var exp_o = JsVal.of_object()
+    exp_o.set_str("url", JsVal.of_str("http://127.0.0.1:1/v1/logs"))
+    exp_o.set_str("timeoutMillis", JsVal.of_int(200))
+    var sc_o = JsVal.of_object()
+    sc_o.set_str("name", JsVal.of_str("probe-sl"))
+    var pr_o = JsVal.of_object()
+    pr_o.set_str("maxQueueSize", JsVal.of_int(1))
+    pr_o.set_str("maxExportBatchSize", JsVal.of_int(1))
+    pr_o.set_str("scheduledDelayMillis", JsVal.of_int(60000))
+    var sl_opts = JsVal.of_object()
+    sl_opts.set_str("exporter", exp_o)
+    sl_opts.set_str("maxRequestBytes", JsVal.of_int(256))
+    sl_opts.set_str("scope", sc_o)
+    sl_opts.set_str("resourceAttributes", JsVal.of_object())
+    sl_opts.set_str("processor", pr_o)
+    sl_opts.set_str("onFailure", mk_cb("push_msg", sl_failures.share()))
+
+    var csa = List<JsVal>.new()
+    csa.push(sl_opts)
+    var sl = proxy_apply(gp(otel_svc.share(), "createSessionLogReporter"), otel_svc, csa)
+
+    var inner_ev = JsVal.of_object()
+    inner_ev.set_str("seq", JsVal.of_int(0))
+    inner_ev.set_str("time", JsVal.of_int(1700000000))
+    inner_ev.set_str("type", JsVal.of_str("message"))
+    inner_ev.set_str("data", JsVal.of_str(make_xs(50)))
+    var rec = JsVal.of_object()
+    rec.set_str("sessionId", JsVal.of_str("sess-1"))
+    rec.set_str("event", inner_ev)
+    var ra = List<JsVal>.new()
+    ra.push(rec)
+    var _rp = proxy_apply(gp(sl.share(), "reportSessionLog"), sl.share(), ra)
+    var _stp = proxy_apply(gp(sl.share(), "stopPending"), sl.share(), List<JsVal>.new())
+    var _sh = proxy_apply(gp(sl.share(), "shutdown"), sl, List<JsVal>.new())
+    drain_microtasks()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("rejectedOversized", JsVal.of_bool(arr_has_str(sl_failures, "Session log record rejected; content was not truncated")))
+    emit(c, 1, "oversized_rejected", f1)
+
+    var _disp = ctx.fiber().dispose()
+    drain_microtasks()
+    var after_disp = gp(ctx.js_val, "otel").tag() == 0
+    var f2 = JsVal.of_object()
+    f2.set_str("afterDisposeUnmounted", JsVal.of_bool(after_disp))
+    emit(c, 2, "stopped_clean", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_limits_and_transport()
+    case_2_service_and_channels()
+    case_3_session_log_guards()
+    print("ALL_SPEC_PASS|3")
+}

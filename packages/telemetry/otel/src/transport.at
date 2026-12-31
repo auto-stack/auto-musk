@@ -1,0 +1,235 @@
+// Pure Auto `@deepseek-ai/dsh-otel` transport configuration mirrored from
+// `packages/telemetry/otel/src/transport.ts`
+// (blob 769d3e8e15fbfa78c1c908b86baa94ecc510e063) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `@opentelemetry/otlp-exporter-base`, `@opentelemetry/otlp-transformer`, and
+// HTTP agent factories are abstracted through an injectable pure-Auto host seam
+// (`otel_transport_set_host` / `otel_transport_reset_host`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// `otel.component.type` reported by OTLP HTTP log exporter self-observability metrics.
+pub const OTLP_HTTP_LOG_EXPORTER_COMPONENT_TYPE Str = "otlp_http_log_exporter"
+
+/// Type marker for `LogExporterOptions`.
+pub type LogExporterOptions {
+    pub raw JsVal
+}
+
+var _otel_host_box List<JsVal> = List<JsVal>.new()
+
+/// Override host callbacks (`createExporter`, `createMetrics`, `httpAgentFactory`, `send`, `gzip`, `now`, `defaultTimeoutMillis`).
+pub fn otel_transport_set_host(host JsVal) void {
+    _otel_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _otel_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto OTel host seam.
+pub fn otel_transport_reset_host() void {
+    _otel_host_box = List<JsVal>.new()
+}
+
+/// Read the active pure-Auto OTel host seam object.
+pub fn otel_get_host() JsVal {
+    if _otel_host_box.len() > 0 {
+        return _otel_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn ot_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ot_copy_obj(dst JsVal, src JsVal) void {
+    if src.tag() != TAG_OBJECT { return }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), ot_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn ot_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "resolve_headers" {
+        var h = JsVal.of_object()
+        h.set_str("Content-Type", JsVal.of_str("application/json"))
+        var raw_h = ot_gp(st, "rawHeaders")
+        if raw_h.tag() == TAG_FUNC {
+            var res = proxy_apply(raw_h, JsVal.of_undefined(), List<JsVal>.new())
+            if res.tag() == TAG_OBJECT && ot_gp(res.share(), "then").tag() == TAG_FUNC {
+                var mst = JsVal.of_object()
+                mst.set_str("base", h)
+                return promise_then(res, ot_mk_cb("merge_headers_done", mst), JsVal.of_undefined())
+            }
+            ot_copy_obj(h.share(), res)
+            return promise_resolve(h)
+        }
+        ot_copy_obj(h.share(), raw_h)
+        return promise_resolve(h)
+    }
+    if op == "merge_headers_done" {
+        var h = ot_gp(st, "base")
+        if args.len() > 0 {
+            ot_copy_obj(h.share(), args.get(0).share())
+        }
+        return h
+    }
+    if op == "default_agent_factory" {
+        var proto = "http:"
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            proto = args.get(0).as_str()
+        }
+        var ag = JsVal.of_object()
+        ag.set_str("protocol", JsVal.of_str(proto))
+        var opts = ot_gp(st, "agentOpts")
+        ot_copy_obj(ag.share(), opts)
+        ag.set_str("destroyed", JsVal.of_bool(false))
+        ag.set_str("destroy", ot_mk_cb("destroy_agent", ag.share()))
+        return ag
+    }
+    if op == "destroy_agent" {
+        st.set_str("destroyed", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "stub_export" {
+        if args.len() > 1 && args.get(1).tag() == TAG_FUNC {
+            var cb = args.get(1).share()
+            var ok = JsVal.of_object()
+            ok.set_str("code", JsVal.of_int(0))
+            var ca = List<JsVal>.new()
+            ca.push(ok)
+            var _r = proxy_apply(cb, JsVal.of_undefined(), ca)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stub_noop_async" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type OtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ot_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ot_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), OtCb { op: op, st: st })
+}
+
+/// Resolve collector-local headers and agents with shared SDK timeout and compression defaults (`logTransportOptions`).
+pub fn log_transport_options(options JsVal) JsVal {
+    var out = JsVal.of_object()
+    ot_copy_obj(out.share(), options.share())
+    var host = otel_get_host()
+    var def_timeout = 10000
+    var dt = ot_gp(host.share(), "defaultTimeoutMillis")
+    if dt.tag() == TAG_INT { def_timeout = dt.as_int() }
+    if ot_gp(out.share(), "timeoutMillis").tag() == TAG_UNDEF {
+        out.set_str("timeoutMillis", JsVal.of_int(def_timeout))
+    }
+    if ot_gp(out.share(), "concurrencyLimit").tag() == TAG_UNDEF {
+        out.set_str("concurrencyLimit", JsVal.of_int(30))
+    }
+    var url_v = ot_gp(options.share(), "url")
+    if url_v.tag() != TAG_UNDEF {
+        out.set_str("url", url_v)
+    }
+    var hst = JsVal.of_object()
+    hst.set_str("rawHeaders", ot_gp(options.share(), "headers"))
+    out.set_str("headers", ot_mk_cb("resolve_headers", hst))
+
+    var agent_opt = ot_gp(options.share(), "httpAgentOptions")
+    if agent_opt.tag() == TAG_FUNC {
+        out.set_str("agentFactory", agent_opt)
+    } else {
+        var haf = ot_gp(host, "httpAgentFactory")
+        var merged = JsVal.of_object()
+        var ka = ot_gp(options.share(), "keepAlive")
+        if ka.tag() == TAG_UNDEF {
+            merged.set_str("keepAlive", JsVal.of_bool(true))
+        } else {
+            merged.set_str("keepAlive", ka)
+        }
+        ot_copy_obj(merged.share(), agent_opt)
+        if haf.tag() == TAG_FUNC {
+            var fa = List<JsVal>.new()
+            fa.push(merged)
+            out.set_str("agentFactory", proxy_apply(haf, JsVal.of_undefined(), fa))
+        } else {
+            var ast = JsVal.of_object()
+            ast.set_str("agentOpts", merged)
+            out.set_str("agentFactory", ot_mk_cb("default_agent_factory", ast))
+        }
+    }
+    var ua = ot_gp(options, "userAgent")
+    if ua.tag() != TAG_UNDEF {
+        out.set_str("userAgent", ua)
+    }
+    return out
+}
+
+/// Create one log exporter's self-observability metrics recorder (`createLogExporterMetrics`).
+pub fn create_log_exporter_metrics(url Str) JsVal {
+    var host = otel_get_host()
+    var cm = ot_gp(host.share(), "createMetrics")
+    if cm.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(OTLP_HTTP_LOG_EXPORTER_COMPONENT_TYPE))
+        a.push(JsVal.of_str(url))
+        return proxy_apply(cm, host, a)
+    }
+    var m = JsVal.of_object()
+    m.set_str("componentType", JsVal.of_str(OTLP_HTTP_LOG_EXPORTER_COMPONENT_TYPE))
+    m.set_str("url", JsVal.of_str(url))
+    return m
+}
+
+/// Create an SDK JSON exporter without inheriting another collector's headers or TLS identity (`createLogExporter`).
+pub fn create_log_exporter(options JsVal) JsVal {
+    var host = otel_get_host()
+    var ce = ot_gp(host.share(), "createExporter")
+    var cfg = log_transport_options(options)
+    if ce.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(cfg)
+        return proxy_apply(ce, host, a)
+    }
+    var exp = JsVal.of_object()
+    exp.set_str("export", ot_mk_cb("stub_export", cfg.share()))
+    exp.set_str("forceFlush", ot_mk_cb("stub_noop_async", JsVal.of_object()))
+    exp.set_str("shutdown", ot_mk_cb("stub_noop_async", JsVal.of_object()))
+    return exp
+}

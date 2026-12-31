@@ -1,0 +1,392 @@
+// Pure Auto `@deepseek-ai/dsh-otel` byte-bounded Session-log reporter mirrored from
+// `packages/telemetry/otel/src/session-log.ts`
+// (blob 81e8b90d531d3d5bc61a54df6100c4eb9f5aa60f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use event_log.SEVERITY_INFO
+use transport.create_log_exporter
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Collector request ceiling in uncompressed UTF-8 bytes (`SESSION_LOG_MAX_REQUEST_BYTES`).
+pub const SESSION_LOG_MAX_REQUEST_BYTES int = 4000000
+
+/// Type marker for `SessionLogRecord`.
+pub type SessionLogRecord {
+    pub raw JsVal
+}
+
+/// Type marker for `SessionLogProcessorOptions`.
+pub type SessionLogProcessorOptions {
+    pub raw JsVal
+}
+
+/// Type marker for `SessionLogOptions`.
+pub type SessionLogOptions {
+    pub raw JsVal
+}
+
+/// Type marker for `SessionLogReporter`.
+pub type SessionLogReporter {
+    pub js_val JsVal
+}
+
+fn sl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sl_check_int_range(val JsVal, min_v int, max_v int, err_msg Str) int {
+    if val.tag() == TAG_INT {
+        var iv = val.as_int()
+        if iv >= min_v && iv <= max_v {
+            return iv
+        }
+    }
+    throw_plain_error("Error", err_msg)
+    return 0
+}
+
+/// Validate byte and queue settings before constructing an SDK pipeline (`resolveSessionLogLimits`).
+pub fn resolve_session_log_limits(options JsVal) int {
+    var lim_v = sl_gp(options.share(), "maxRequestBytes")
+    var limit = SESSION_LOG_MAX_REQUEST_BYTES
+    if lim_v.tag() != TAG_UNDEF {
+        limit = sl_check_int_range(
+            lim_v,
+            1,
+            SESSION_LOG_MAX_REQUEST_BYTES,
+            "session log maxRequestBytes must be an integer between 1 and 4000000"
+        )
+    }
+    var proc = sl_gp(options, "processor")
+    if proc.tag() == TAG_OBJECT {
+        var keys = List<Str>.new()
+        keys.push("maxQueueSize")
+        keys.push("maxExportBatchSize")
+        keys.push("scheduledDelayMillis")
+        keys.push("exportTimeoutMillis")
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var v = sl_gp(proc.share(), k.clone())
+            if v.tag() != TAG_UNDEF {
+                var _ok = sl_check_int_range(
+                    v,
+                    1,
+                    2147483647,
+                    "session log processor." + k + " must be a positive integer no greater than 2147483647"
+                )
+            }
+            i = i + 1
+        }
+    }
+    var queue = 2048
+    var batch = 512
+    if proc.tag() == TAG_OBJECT {
+        var qv = sl_gp(proc.share(), "maxQueueSize")
+        if qv.tag() == TAG_INT { queue = qv.as_int() }
+        var bv = sl_gp(proc, "maxExportBatchSize")
+        if bv.tag() == TAG_INT { batch = bv.as_int() }
+    }
+    if batch > queue {
+        throw_plain_error("Error", "session log maxExportBatchSize must not exceed maxQueueSize")
+    }
+    return limit
+}
+
+fn sl_warn(st JsVal, msg Str, err JsVal) void {
+    var wf = sl_gp(st, "onFailure")
+    if wf.tag() != TAG_FUNC { return }
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(msg))
+    if err.tag() != TAG_UNDEF {
+        a.push(err)
+    }
+    var _r = proxy_apply(wf, JsVal.of_undefined(), a)
+}
+
+fn sl_utf8_len(s Str) int {
+    var bytes = 0
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 128 {
+            bytes = bytes + 1
+        } else if cp < 2048 {
+            bytes = bytes + 2
+        } else if cp < 65536 {
+            bytes = bytes + 3
+        } else {
+            bytes = bytes + 4
+        }
+        i = i + 1
+    }
+    return bytes
+}
+
+fn sl_measure_record(rec JsVal) int {
+    var arr = JsVal.of_array()
+    arr.arr_push(rec)
+    var env = JsVal.of_object()
+    env.set_str("resourceLogs", arr)
+    return sl_utf8_len(js_json_stringify(env))
+}
+
+fn sl_make_error(err JsVal) JsVal {
+    if err.tag() == TAG_OBJECT {
+        return err
+    }
+    var msg = ""
+    if err.tag() == TAG_STR {
+        msg = err.as_str()
+    } else if err.tag() == TAG_INT {
+        msg = err.as_int().to(Str)
+    } else {
+        msg = "Session log HTTP export failed"
+    }
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn sl_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "report" {
+        if sl_gp(st.share(), "stopped").as_bool() {
+            return JsVal.of_undefined()
+        }
+        var max_q = sl_gp(st.share(), "maxQueueSize").as_int()
+        var q = sl_gp(st.share(), "queue")
+        if q.arr_len() >= max_q {
+            sl_warn(st, "Session log queue is full; record rejected", JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        var rec_in = JsVal.of_object()
+        if args.len() > 0 { rec_in = args.get(0).share() }
+        var ev = sl_gp(rec_in.share(), "event")
+        var attrs = JsVal.of_object()
+        var in_attrs = sl_gp(rec_in.share(), "attributes")
+        if in_attrs.tag() == TAG_OBJECT {
+            var akeys = in_attrs.own_enumerable_string_keys()
+            var ai = 0
+            while ai < akeys.len() {
+                var ak = akeys.get(ai).clone()
+                attrs.set_str(ak.clone(), sl_gp(in_attrs.share(), ak))
+                ai = ai + 1
+            }
+        }
+        attrs.set_str("sessionId", sl_gp(rec_in.share(), "sessionId"))
+        attrs.set_str("content", JsVal.of_str(js_json_stringify(ev.share())))
+        var sev_v = sl_gp(rec_in, "severityNumber")
+        var sev = SEVERITY_INFO
+        if sev_v.tag() == TAG_INT { sev = sev_v.as_int() }
+
+        var log_rec = JsVal.of_object()
+        log_rec.set_str("eventName", JsVal.of_str("session-log"))
+        log_rec.set_str("body", JsVal.of_str("session-log"))
+        log_rec.set_str("timestamp", sl_gp(ev.share(), "time"))
+        log_rec.set_str("observedTimestamp", sl_gp(ev, "time"))
+        log_rec.set_str("severityNumber", JsVal.of_int(sev))
+        log_rec.set_str("attributes", attrs)
+
+        var rbytes = sl_measure_record(log_rec.share())
+        var limit = sl_gp(st.share(), "limit").as_int()
+        if rbytes > limit {
+            var e = JsVal.of_object()
+            e.set_str("name", JsVal.of_str("Error"))
+            e.set_str("message", JsVal.of_str("Session log record exceeds maxRequestBytes: " + rbytes.to(Str) + " > " + limit.to(Str)))
+            sl_warn(st, "Session log record rejected; content was not truncated", e)
+            return JsVal.of_undefined()
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("record", log_rec)
+        entry.set_str("bytes", JsVal.of_int(rbytes))
+        q.arr_push(entry)
+        var cur_bytes = sl_gp(st.share(), "bytes").as_int() + rbytes
+        st.set_str("bytes", JsVal.of_int(cur_bytes))
+        var max_b = sl_gp(st.share(), "maxExportBatchSize").as_int()
+        var is_active = sl_gp(st.share(), "active")
+        var act_b = is_active.tag() == TAG_BOOL && is_active.as_bool()
+        if !act_b && (q.arr_len() >= max_b || cur_bytes >= limit) {
+            var _fp = sl_dispatch("force_flush", st, List<JsVal>.new())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "force_flush" {
+        if sl_gp(st.share(), "active").as_bool() {
+            return sl_gp(st, "activePromise")
+        }
+        var q = sl_gp(st.share(), "queue")
+        if q.arr_len() == 0 {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        st.set_str("active", JsVal.of_bool(true))
+        var limit = sl_gp(st.share(), "limit").as_int()
+        var max_b = sl_gp(st.share(), "maxExportBatchSize").as_int()
+        var exp = sl_gp(st.share(), "exporter")
+        var stop_init = sl_gp(st.share(), "stopped")
+        var stopped_b = stop_init.tag() == TAG_BOOL && stop_init.as_bool()
+        while !stopped_b && q.arr_len() > 0 {
+            var bsum = 0
+            var count = 0
+            var n = q.arr_len()
+            while count < n {
+                var e_bytes = sl_gp(q.arr_get(count), "bytes").as_int()
+                if count == max_b || bsum + e_bytes > limit {
+                    break
+                }
+                bsum = bsum + e_bytes
+                count = count + 1
+            }
+            if count == 0 { break }
+            var batch = JsVal.of_array()
+            var rest = JsVal.of_array()
+            var idx = 0
+            while idx < n {
+                var item = q.arr_get(idx)
+                if idx < count {
+                    batch.arr_push(sl_gp(item, "record"))
+                } else {
+                    rest.arr_push(item)
+                }
+                idx = idx + 1
+            }
+            q = rest
+            st.set_str("queue", q.share())
+            var nb = sl_gp(st.share(), "bytes").as_int() - bsum
+            if nb < 0 { nb = 0 }
+            st.set_str("bytes", JsVal.of_int(nb))
+            var threw = false
+            var err_v = JsVal.of_undefined()
+            try {
+                var ea = List<JsVal>.new()
+                ea.push(batch)
+                ea.push(sl_mk_cb("export_result", st.share()))
+                var _e = proxy_apply(sl_gp(exp.share(), "export"), exp.share(), ea)
+            } catch m {
+                threw = true
+                err_v = take_thrown_val(m)
+            }
+            if threw {
+                sl_warn(st.share(), "Session log export failed", sl_make_error(err_v))
+            }
+            var stop_chk = sl_gp(st.share(), "stopped")
+            stopped_b = stop_chk.tag() == TAG_BOOL && stop_chk.as_bool()
+        }
+        st.set_str("active", JsVal.of_bool(false))
+        var done_p = promise_resolve(JsVal.of_undefined())
+        st.set_str("activePromise", done_p.share())
+        return done_p
+    }
+    if op == "export_result" {
+        var res = JsVal.of_object()
+        if args.len() > 0 { res = args.get(0).share() }
+        var cv = sl_gp(res.share(), "code")
+        var ok = cv.tag() == TAG_INT && cv.as_int() == 0
+        if !ok {
+            var ev = sl_gp(res, "error")
+            sl_warn(st, "Session log export failed", sl_make_error(ev))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stop_pending" {
+        st.set_str("stopped", JsVal.of_bool(true))
+        st.set_str("queue", JsVal.of_array())
+        st.set_str("bytes", JsVal.of_int(0))
+        return JsVal.of_undefined()
+    }
+    if op == "shutdown" {
+        var existing = sl_gp(st.share(), "shutdownPromise")
+        if existing.tag() != TAG_UNDEF {
+            return existing
+        }
+        var fp = sl_dispatch("force_flush", st.share(), List<JsVal>.new())
+        var sp = promise_then(fp, sl_mk_cb("shutdown_exporter", st.share()), JsVal.of_undefined())
+        st.set_str("shutdownPromise", sp.share())
+        return sp
+    }
+    if op == "shutdown_exporter" {
+        var exp = sl_gp(st, "exporter")
+        return proxy_apply(sl_gp(exp.share(), "shutdown"), exp, List<JsVal>.new())
+    }
+    return JsVal.of_undefined()
+}
+
+type SlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sl_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SlCb { op: op, st: st })
+}
+
+/// Construct an independent byte-bounded Session-log channel (`new SessionLogReporter(options)`).
+pub fn session_log_reporter_create(options JsVal) JsVal {
+    var limit = resolve_session_log_limits(options.share())
+    var proc = sl_gp(options.share(), "processor")
+    var max_q = 2048
+    var max_b = 512
+    var sched = 1000
+    var timeout = 30000
+    if proc.tag() == TAG_OBJECT {
+        var qv = sl_gp(proc.share(), "maxQueueSize")
+        if qv.tag() == TAG_INT { max_q = qv.as_int() }
+        var bv = sl_gp(proc.share(), "maxExportBatchSize")
+        if bv.tag() == TAG_INT { max_b = bv.as_int() }
+        var sv = sl_gp(proc.share(), "scheduledDelayMillis")
+        if sv.tag() == TAG_INT { sched = sv.as_int() }
+        var tv = sl_gp(proc, "exportTimeoutMillis")
+        if tv.tag() == TAG_INT { timeout = tv.as_int() }
+    }
+    var exp = create_log_exporter(sl_gp(options.share(), "exporter"))
+    var st = JsVal.of_object()
+    st.set_str("exporter", exp)
+    st.set_str("limit", JsVal.of_int(limit))
+    st.set_str("maxQueueSize", JsVal.of_int(max_q))
+    st.set_str("maxExportBatchSize", JsVal.of_int(max_b))
+    st.set_str("scheduledDelayMillis", JsVal.of_int(sched))
+    st.set_str("exportTimeoutMillis", JsVal.of_int(timeout))
+    st.set_str("onFailure", sl_gp(options, "onFailure"))
+    st.set_str("queue", JsVal.of_array())
+    st.set_str("bytes", JsVal.of_int(0))
+    st.set_str("active", JsVal.of_bool(false))
+    st.set_str("activePromise", JsVal.of_undefined())
+    st.set_str("shutdownPromise", JsVal.of_undefined())
+    st.set_str("stopped", JsVal.of_bool(false))
+
+    var obj = JsVal.of_object()
+    obj.set_str("reportSessionLog", sl_mk_cb("report", st.share()))
+    obj.set_str("stopPending", sl_mk_cb("stop_pending", st.share()))
+    obj.set_str("shutdown", sl_mk_cb("shutdown", st))
+    return obj
+}
