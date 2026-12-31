@@ -69,7 +69,7 @@ async function main(): Promise<void> {
   try { parseRunnerTargetArgv(['node', '-v']) } catch { missingDelim = true }
   const rEnv: Record<string, string | undefined> = { DSH_SUBPROCESS_RUNNER: 'windows', KEEP: 'yes' }
   const consumed = consumeRunnerSelection(rEnv)
-  const afterConsumed = rEnv.DSH_SUBPROCESS_RUNNER
+  const afterHasKey = Object.hasOwn(rEnv, 'DSH_SUBPROCESS_RUNNER')
   const directStdio = runnerStdio({ stdio: { stdin: 'ignore', stdout: 'inherit', stderr: 'pipe', control: 'pipe' } } as never, false)
   const ipcStdio = runnerStdio({ stdio: { stdin: 'pipe', stdout: 'inherit', stderr: 'pipe', control: 'pipe' } } as never, true)
   const resolved = resolveWindowsExecutable(
@@ -79,7 +79,7 @@ async function main(): Promise<void> {
     (cand) => cand === 'C:\\bin\\tool.exe',
     { NODEFAULTCURRENTDIRECTORYINEXEPATH: '1' },
   )
-  emit('case_3_runner_launch', 1, 'argv_and_env', { targetArgv, missingDelim, consumed, afterUndef: afterConsumed === undefined })
+  emit('case_3_runner_launch', 1, 'argv_and_env', { targetArgv, missingDelim, consumed, afterHasKey })
   emit('case_3_runner_launch', 2, 'stdio_and_exe', { directStdio, ipcStdio, resolved })
   console.log('CASE_PASS|case_3_runner_launch')
 }
