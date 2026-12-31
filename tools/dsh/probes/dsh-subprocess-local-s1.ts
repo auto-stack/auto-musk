@@ -9,6 +9,7 @@ import {
   serializeRunnerError,
 } from './rc/packages/subprocess/subprocess-local/src/runner-protocol.ts'
 import { createWindowsProcessInspector, windowsProcessTree } from './rc/packages/subprocess/subprocess-local/src/windows-inspector.ts'
+import { waitWithAbort } from './rc/packages/subprocess/subprocess-local/src/managed-owner.ts'
 
 function emit(caseId: string, step: number, op: string, fields: Record<string, unknown>): void {
   console.log(`TRACE|${JSON.stringify({ case: caseId, step, op, ...fields })}`)
@@ -90,6 +91,14 @@ async function main(): Promise<void> {
   const rLossy = col.readFrom(0)
   const rTail = col.readFrom(6)
   const snap = col.snapshot()
+  const snapLenBefore = snap.bytes.length
+  const fin = col.finalize()
+  col.push(Buffer.from('zz'))
+  const snapLenAfter = snap.bytes.length
+  let waitRejected = false
+  try { await waitWithAbort(Promise.reject(new Error('wait-boom')), new AbortController().signal) } catch (e) {
+    waitRejected = String(e).includes('wait-boom')
+  }
   const tree = windowsProcessTree(
     [
       { pid: 10, parentPid: 1 },
@@ -116,6 +125,10 @@ async function main(): Promise<void> {
     tailFlag: rTail.lossy,
     tailText: rTail.text,
     totalBytes: snap.totalBytes,
+    snapImmutable: snapLenBefore === snapLenAfter,
+    finText: fin.text,
+    finTruncated: fin.truncated,
+    waitRejected,
   })
   emit('case_3_output_and_win_inspector', 2, 'win_inspector', {
     treePids: tree.map(n => n.pid),
