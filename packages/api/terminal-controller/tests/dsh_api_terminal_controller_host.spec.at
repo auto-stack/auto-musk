@@ -1,0 +1,660 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_typert_protocol.index.remote_error_of
+use dsh_typert_protocol.index.remote_methods
+use dsh_api_terminal_controller.terminal.BrowserTerminal
+use dsh_api_terminal_controller.index.TerminalController
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn t_emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn t_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn t_flush() void {
+    var i = 0
+    while i < 40 {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn t_cap(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    var _t = promise_then(promise_resolve(p), t_mk_cb("cap_ok", box.share()), t_mk_cb("cap_err", box.share()))
+    t_flush()
+    return box
+}
+
+fn t_contains(hay Str, needle Str) bool {
+    var n = hay.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    var i = 0
+    while i + m <= n {
+        if hay.sub(i, i + m) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn t_starts_with_bom(s Str) bool {
+    var u = str_to_utf16(s)
+    return u.len() > 0 && u.get(0) == 65279
+}
+
+fn t_make_q() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("q", JsVal.of_array())
+    st.set_str("head", JsVal.of_int(0))
+    st.set_str("wake", JsVal.of_undefined())
+    st.set_str("ended", JsVal.of_bool(false))
+    var it = JsVal.of_object()
+    it.set_str("return", t_mk_cb("q_end", st.share()))
+    it.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("q_iter", st.share()))
+    st.set_str("iter", it)
+    return st
+}
+
+fn t_q_push(q JsVal, v JsVal) void {
+    var r = JsVal.of_object()
+    r.set_str("done", JsVal.of_bool(false))
+    r.set_str("value", v)
+    t_gp(q.share(), "q").arr_push(r)
+    var w = t_gp(q.share(), "wake")
+    if w.tag() == TAG_FUNC {
+        q.set_str("wake", JsVal.of_undefined())
+        var _w = t_call_0(w, JsVal.of_undefined())
+    }
+}
+
+fn t_q_end(q JsVal) void {
+    q.set_str("ended", JsVal.of_bool(true))
+    var r = JsVal.of_object()
+    r.set_str("done", JsVal.of_bool(true))
+    r.set_str("value", JsVal.of_undefined())
+    t_gp(q.share(), "q").arr_push(r)
+    var w = t_gp(q.share(), "wake")
+    if w.tag() == TAG_FUNC {
+        q.set_str("wake", JsVal.of_undefined())
+        var _w = t_call_0(w, JsVal.of_undefined())
+    }
+}
+
+fn t_make_pty(pid int) JsVal {
+    var out = t_make_q()
+    var done = promise_with_resolvers()
+    var st = JsVal.of_object()
+    st.set_str("pid", JsVal.of_int(pid))
+    st.set_str("out", out.share())
+    st.set_str("doneRes", t_gp(done.share(), "resolve"))
+    st.set_str("writes", JsVal.of_array())
+    st.set_str("signals", JsVal.of_array())
+    st.set_str("terminated", JsVal.of_int(0))
+    var h = JsVal.of_object()
+    h.set_str("pid", JsVal.of_int(pid))
+    h.set_str("output", t_gp(out, "iter"))
+    h.set_str("done", t_gp(done, "promise"))
+    h.set_str("write", t_mk_cb("pty_write", st.share()))
+    h.set_str("resize", t_mk_cb("pty_resize", st.share()))
+    h.set_str("signalForeground", t_mk_cb("pty_sig", st.share()))
+    h.set_str("inspectForeground", t_mk_cb("ret_undef_p", JsVal.of_undefined()))
+    h.set_str("inspectActivity", t_mk_cb("pty_act", JsVal.of_undefined()))
+    h.set_str("terminate", t_mk_cb("pty_term", st.share()))
+    st.set_str("handle", h)
+    return st
+}
+
+fn t_mk_bytes(nums List<int>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < nums.len() { arr.arr_push(JsVal.of_int(nums.get(i))); i = i + 1 }
+    return arr
+}
+
+fn t_mk_info(id Str, origin Str, ctrl Str) JsVal {
+    var sh = JsVal.of_object()
+    sh.set_str("path", JsVal.of_str("/bin/sh"))
+    var sa = JsVal.of_array(); sa.arr_push(JsVal.of_str("-i"))
+    sh.set_str("args", sa)
+    sh.set_str("name", JsVal.of_str("sh"))
+    var info = JsVal.of_object()
+    info.set_str("id", JsVal.of_str(id))
+    info.set_str("title", JsVal.of_str("sh"))
+    info.set_str("shell", sh)
+    info.set_str("cwd", JsVal.of_str("/ws"))
+    info.set_str("cols", JsVal.of_int(40))
+    info.set_str("rows", JsVal.of_int(10))
+    info.set_str("state", JsVal.of_str("running"))
+    info.set_str("exitCode", JsVal.of_null())
+    info.set_str("origin", JsVal.of_str(origin))
+    info.set_str("control", JsVal.of_str(ctrl))
+    return info
+}
+
+fn t_mk_limits() JsVal {
+    var l = JsVal.of_object()
+    l.set_str("maxInputBytes", JsVal.of_int(1024))
+    l.set_str("maxCols", JsVal.of_int(200))
+    l.set_str("maxRows", JsVal.of_int(100))
+    return l
+}
+
+fn t_mk_cmd_write(seq int, data Str, typed bool) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("type", JsVal.of_str("write"))
+    c.set_str("sequence", JsVal.of_int(seq))
+    c.set_str("data", JsVal.of_str(data))
+    if typed { c.set_str("typed", JsVal.of_bool(true)) }
+    return c
+}
+
+fn t_mk_cmd_resize(seq int, cols int, rows int) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("type", JsVal.of_str("resize"))
+    c.set_str("sequence", JsVal.of_int(seq))
+    c.set_str("cols", JsVal.of_int(cols))
+    c.set_str("rows", JsVal.of_int(rows))
+    return c
+}
+
+fn t_str_lt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var na = ua.len()
+    var nb = ub.len()
+    var lim = na
+    if nb < lim { lim = nb }
+    var i = 0
+    while i < lim {
+        if ua.get(i) != ub.get(i) {
+            return ua.get(i) < ub.get(i)
+        }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn t_sort_strs(arr JsVal) JsVal {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var j = i + 1
+        while j < n {
+            var a = arr.arr_get(i).as_str()
+            var b = arr.arr_get(j).as_str()
+            if t_str_lt(b.clone(), a.clone()) {
+                arr.arr_set(i, JsVal.of_str(b))
+                arr.arr_set(j, JsVal.of_str(a))
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return arr
+}
+
+fn t_mk_agent(id Str, spawned JsVal, rm_calls JsVal) JsVal {
+    var ctx = Context.new()
+    var cjs = ctx.js_val.share()
+    var sst = JsVal.of_object()
+    sst.set_str("spawned", spawned)
+    sst.set_str("rmCalls", rm_calls)
+    var sub = JsVal.of_object()
+    sub.set_str("terminalEnvironment", t_mk_cb("sub_env", JsVal.of_undefined()))
+    sub.set_str("resolveExecutable", t_mk_cb("sub_res", JsVal.of_undefined()))
+    sub.set_str("spawnTerminal", t_mk_cb("sub_spawn_term", sst.share()))
+    sub.set_str("spawn", t_mk_cb("sub_spawn", sst))
+    var wd = JsVal.of_object()
+    wd.set_str("get", t_mk_cb("wd_get", JsVal.of_undefined()))
+    wd.set_str("ensure", t_mk_cb("wd_ensure", JsVal.of_undefined()))
+    var sb = JsVal.of_object()
+    sb.set_str("confine", t_mk_cb("sb_confine", JsVal.of_undefined()))
+    var _p1 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("subprocess"), sub)
+    var _p2 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("sandboxPolicy"), JsVal.of_object())
+    var _p3 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("workingDirectory"), wd)
+    var _p4 = t_call_2(t_gp(cjs.share(), "provide"), cjs.share(), JsVal.of_str("sandbox"), sb)
+    var sess = JsVal.of_object(); sess.set_str("id", JsVal.of_str(id.clone()))
+    var ag = JsVal.of_object()
+    ag.set_str("id", JsVal.of_str(id))
+    ag.set_str("session", sess)
+    ag.set_str("ctx", cjs)
+    return ag
+}
+
+fn t_mk_ctrl_cfg(max_t int, max_a int) JsVal {
+    var c = JsVal.of_object()
+    var cs = JsVal.of_array(); cs.arr_push(JsVal.of_str("bash"))
+    c.set_str("shellCandidates", cs)
+    c.set_str("maxTerminals", JsVal.of_int(max_t))
+    c.set_str("maxAgentTerminals", JsVal.of_int(max_a))
+    c.set_str("maxCols", JsVal.of_int(200))
+    c.set_str("maxRows", JsVal.of_int(100))
+    c.set_str("scrollback", JsVal.of_int(100))
+    c.set_str("maxBufferedBytes", JsVal.of_int(65536))
+    c.set_str("maxInputBytes", JsVal.of_int(1024))
+    c.set_str("disposeGraceMs", JsVal.of_int(100))
+    c.set_str("unattendedTimeoutMs", JsVal.of_int(0))
+    c.set_str("activityPollIntervalMs", JsVal.of_int(1000))
+    c.set_str("cleanupRetryMs", JsVal.of_int(1000))
+    return c
+}
+
+fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "cap_ok" { st.set_str("val", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "cap_err" { st.set_str("err", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "ret_undef_p" { return promise_resolve(JsVal.of_undefined()) }
+    if op == "q_iter" {
+        var it = JsVal.of_object()
+        it.set_str("next", t_mk_cb("q_next", st.share()))
+        it.set_str("return", t_mk_cb("q_end", st))
+        return it
+    }
+    if op == "q_next" {
+        var q = t_gp(st.share(), "q")
+        var h = t_gp(st.share(), "head").as_int()
+        if h < q.arr_len() {
+            var v = q.arr_get(h)
+            st.set_str("head", JsVal.of_int(h + 1))
+            return promise_resolve(v)
+        }
+        if t_gp(st.share(), "ended").as_bool() {
+            var d = JsVal.of_object(); d.set_str("done", JsVal.of_bool(true)); d.set_str("value", JsVal.of_undefined())
+            return promise_resolve(d)
+        }
+        var pwr = promise_with_resolvers()
+        st.set_str("wake", t_gp(pwr.share(), "resolve"))
+        return promise_then(t_gp(pwr, "promise"), t_mk_cb("q_next", st), JsVal.of_undefined())
+    }
+    if op == "q_end" {
+        t_q_end(st)
+        var d = JsVal.of_object(); d.set_str("done", JsVal.of_bool(true)); d.set_str("value", JsVal.of_undefined())
+        return promise_resolve(d)
+    }
+    if op == "pty_write" {
+        t_gp(st, "writes").arr_push(t_arg(args, 0))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "pty_resize" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "pty_sig" {
+        t_gp(st.share(), "signals").arr_push(t_arg(args, 0))
+        return promise_resolve(t_gp(st, "pid"))
+    }
+    if op == "pty_act" {
+        var a = JsVal.of_object(); a.set_str("state", JsVal.of_str("busy")); a.set_str("revision", JsVal.of_int(1))
+        return promise_resolve(a)
+    }
+    if op == "pty_term" {
+        st.set_str("terminated", JsVal.of_int(t_gp(st.share(), "terminated").as_int() + 1))
+        t_q_end(t_gp(st.share(), "out"))
+        var res = JsVal.of_object(); res.set_str("exitCode", JsVal.of_int(0))
+        var _r = t_call_1(t_gp(st, "doneRes"), JsVal.of_undefined(), res)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "sub_env" {
+        var e = JsVal.of_object()
+        e.set_str("platform", JsVal.of_str("posix"))
+        e.set_str("defaultShell", JsVal.of_str("/bin/sh"))
+        return promise_resolve(e)
+    }
+    if op == "sub_res" {
+        var p = t_arg(args, 0).as_str()
+        if t_contains(p.clone(), "bash") { return promise_resolve(JsVal.of_str("/bin/bash")) }
+        return promise_resolve(JsVal.of_str("/bin/sh"))
+    }
+    if op == "sub_spawn_term" {
+        var sp = t_gp(st, "spawned")
+        var pty = t_make_pty(300 + sp.arr_len())
+        sp.arr_push(pty.share())
+        return promise_resolve(t_gp(pty, "handle"))
+    }
+    if op == "sub_spawn" {
+        var argv = t_gp(t_arg(args, 0), "argv")
+        var s = ""
+        var i = 0
+        while i < argv.arr_len() {
+            if i > 0 { s = s + " " }
+            s = s + argv.arr_get(i).as_str()
+            i = i + 1
+        }
+        t_gp(st, "rmCalls").arr_push(JsVal.of_str(s))
+        var done_o = JsVal.of_object(); done_o.set_str("exitCode", JsVal.of_int(0)); done_o.set_str("signal", JsVal.of_null())
+        var p = JsVal.of_object(); p.set_str("done", promise_resolve(done_o))
+        return p
+    }
+    if op == "wd_get" { return JsVal.of_str("/ws") }
+    if op == "wd_ensure" { return promise_resolve(JsVal.of_str("/ws")) }
+    if op == "sb_confine" {
+        var src = t_arg(args, 0)
+        var arr = JsVal.of_array()
+        arr.arr_push(JsVal.of_str("/usr/bin/bwrap"))
+        var i = 0
+        while i < src.arr_len() { arr.arr_push(src.arr_get(i)); i = i + 1 }
+        var o = JsVal.of_object(); o.set_str("argv", arr)
+        return promise_resolve(o)
+    }
+    if op == "inv_uplink" { return st }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_terminal_utf8_attach_and_control"
+    var pty = t_make_pty(201)
+    var term = BrowserTerminal.create(t_gp(pty.share(), "handle"), t_mk_info("t1", "agent", "agent"), 100, 65536, JsVal.of_undefined())
+    var b1_nums = List<int>.new()
+    b1_nums.push(239); b1_nums.push(187); b1_nums.push(191); b1_nums.push(231); b1_nums.push(187)
+    var b2_nums = List<int>.new()
+    b2_nums.push(136)
+    var rev0 = term.revision()
+    t_q_push(t_gp(pty.share(), "out"), t_mk_bytes(b1_nums))
+    var _c0 = t_cap(term.changed(JsVal.of_int(rev0), t_gp(create_abort_controller(), "signal")))
+    var rev1 = term.revision()
+    t_q_push(t_gp(pty.share(), "out"), t_mk_bytes(b2_nums))
+    var _c1 = t_cap(term.changed(JsVal.of_int(rev1), t_gp(create_abort_controller(), "signal")))
+    var _dr = t_cap(term.drain())
+    var rq = JsVal.of_object(); rq.set_str("offset", JsVal.of_int(0)); rq.set_str("count", JsVal.of_int(5)); rq.set_str("maxBytes", JsVal.of_int(1024))
+    var ptxt = t_gp(term.read_screen(rq), "text").as_str()
+    var d1 = JsVal.of_object()
+    d1.set_str("hasBom", JsVal.of_bool(t_starts_with_bom(ptxt.clone())))
+    d1.set_str("hasZhong", JsVal.of_bool(t_contains(ptxt, "终")))
+    t_emit(cid, 1, "split_utf8_and_bom", d1)
+
+    var q1 = t_make_q()
+    var q2 = t_make_q()
+    var limits = t_mk_limits()
+    var io1 = term.attach(t_gp(q1.share(), "iter"), limits.share(), t_gp(create_abort_controller(), "signal"), JsVal.of_undefined())
+    var it1 = t_call_0(proxy_get(io1.share(), JsKey.sym(sym_async_iterator()), io1.share()), io1)
+    var b1 = t_gp(t_gp(t_cap(t_call_0(t_gp(it1.share(), "next"), it1.share())), "val"), "value")
+    var io2 = term.attach(t_gp(q2.share(), "iter"), limits, t_gp(create_abort_controller(), "signal"), JsVal.of_undefined())
+    var it2 = t_call_0(proxy_get(io2.share(), JsKey.sym(sym_async_iterator()), io2.share()), io2)
+    var b2 = t_gp(t_gp(t_cap(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val"), "value")
+    var s1_after = t_gp(t_gp(t_cap(t_call_0(t_gp(it1.share(), "next"), it1.share())), "val"), "value")
+
+    t_q_push(q1, t_mk_cmd_write(1, "old", false))
+    var ack1 = t_gp(t_gp(t_cap(t_call_0(t_gp(it1.share(), "next"), it1.share())), "val"), "value")
+    t_q_push(q2.share(), t_mk_cmd_write(1, "hi", true))
+    var st_take = t_gp(t_gp(t_cap(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val"), "value")
+    var ack2 = t_gp(t_gp(t_cap(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val"), "value")
+    t_q_push(q2, t_mk_cmd_resize(2, 60, 20))
+    var st_res = t_gp(t_gp(t_cap(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val"), "value")
+    var ack3 = t_gp(t_gp(t_cap(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val"), "value")
+    var _r1 = t_cap(t_call_0(t_gp(it1.share(), "return"), it1))
+    var _r2 = t_cap(t_call_0(t_gp(it2.share(), "return"), it2))
+    var _di = t_cap(term.dispose())
+
+    var d2 = JsVal.of_object()
+    d2.set_str("b1Writable", t_gp(b1, "writable"))
+    d2.set_str("s1WritableAfterB2", t_gp(s1_after, "writable"))
+    d2.set_str("b2Writable", t_gp(b2, "writable"))
+    d2.set_str("ack1Refusal", t_gp(ack1, "refusal"))
+    d2.set_str("ctrlAfterTyped", t_gp(t_gp(st_take, "info"), "control"))
+    d2.set_str("ack2Type", t_gp(ack2, "type"))
+    d2.set_str("resizedCols", t_gp(t_gp(st_res, "info"), "cols"))
+    d2.set_str("ack3Type", t_gp(ack3, "type"))
+    d2.set_str("writes", t_gp(pty, "writes"))
+    t_emit(cid, 2, "attach_control_and_takeover", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_terminal_screen_mark_exit_and_close"
+    var pty = t_make_pty(202)
+    var term = BrowserTerminal.create(t_gp(pty.share(), "handle"), t_mk_info("t2", "user", "user"), 100, 65536, JsVal.of_undefined())
+    var rev0 = term.revision()
+    t_q_push(t_gp(pty.share(), "out"), JsVal.of_str("before\r\n"))
+    var _c0 = t_cap(term.changed(JsVal.of_int(rev0), t_gp(create_abort_controller(), "signal")))
+    var _d1 = t_cap(term.drain())
+    var mark = term.mark_screen()
+    var rev1 = term.revision()
+    t_q_push(t_gp(pty.share(), "out"), JsVal.of_str("after\r\n"))
+    var _c1 = t_cap(term.changed(JsVal.of_int(rev1), t_gp(create_abort_controller(), "signal")))
+    var _d2 = t_cap(term.drain())
+    var marked = t_call_0(t_gp(mark.share(), "lines"), mark.share())
+    var _md = t_call_0(t_gp(mark.share(), "dispose"), mark)
+    var dm1 = JsVal.of_object()
+    dm1.set_str("markedLines", t_gp(marked.share(), "lines"))
+    dm1.set_str("markedTrunc", t_gp(marked, "truncated"))
+    t_emit(cid, 1, "screen_mark_and_drain", dm1)
+
+    var q = t_make_q()
+    var io = term.attach(t_gp(q.share(), "iter"), t_mk_limits(), t_gp(create_abort_controller(), "signal"), JsVal.of_undefined())
+    var it = t_call_0(proxy_get(io.share(), JsKey.sym(sym_async_iterator()), io.share()), io)
+    var _b = t_cap(t_call_0(t_gp(it.share(), "next"), it.share()))
+    t_q_end(t_gp(pty.share(), "out"))
+    var ex_o = JsVal.of_object(); ex_o.set_str("exitCode", JsVal.of_int(7))
+    var _ex = t_call_1(t_gp(pty, "doneRes"), JsVal.of_undefined(), ex_o)
+    var exit_f = t_gp(t_gp(t_cap(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    t_q_push(q, t_mk_cmd_write(1, "late", false))
+    var late_ack = t_gp(t_gp(t_cap(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var _rt = t_cap(t_call_0(t_gp(it.share(), "return"), it))
+    var _cl = t_cap(term.close())
+    var closed_code = ""
+    try {
+        var rq = JsVal.of_object(); rq.set_str("offset", JsVal.of_int(0)); rq.set_str("count", JsVal.of_int(5)); rq.set_str("maxBytes", JsVal.of_int(1024))
+        var _s = term.read_screen(rq)
+    } catch m {
+        var cerr_v = take_thrown_val(m)
+        closed_code = t_gp(cerr_v, "code").as_str()
+    }
+    var dm2 = JsVal.of_object()
+    dm2.set_str("exitState", t_gp(t_gp(exit_f.share(), "info"), "state"))
+    dm2.set_str("exitCode", t_gp(t_gp(exit_f.share(), "info"), "exitCode"))
+    dm2.set_str("exitWritable", t_gp(exit_f, "writable"))
+    dm2.set_str("lateRefusal", t_gp(late_ack, "refusal"))
+    dm2.set_str("closedCode", JsVal.of_str(closed_code))
+    t_emit(cid, 2, "exit_refusal_and_close_screen", dm2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_controller_create_rename_watch_and_limits"
+    var ctx = Context.new()
+    var ctrl = TerminalController.create(ctx, t_mk_ctrl_cfg(1, 1))
+    var craw = ctrl.raw
+    var rms = remote_methods(craw.share())
+    var desc = JsVal.of_array()
+    var i = 0
+    while i < rms.arr_len() {
+        var m = rms.arr_get(i)
+        var mode = t_gp(m.share(), "mode")
+        var ms = "call"
+        if mode.tag() == TAG_STR { ms = mode.as_str() }
+        desc.arr_push(JsVal.of_str(t_gp(m, "method").as_str() + ":" + ms))
+        i = i + 1
+    }
+    desc = t_sort_strs(desc)
+    var spawned = JsVal.of_array()
+    var rm_calls = JsVal.of_array()
+    var agent = t_mk_agent("s1", spawned, rm_calls)
+    var env = t_call_2(t_gp(craw.share(), "environment"), craw.share(), agent.share(), t_gp(create_abort_controller(), "signal"))
+    var wio = t_call_2(t_gp(craw.share(), "watch"), craw.share(), JsVal.of_str("s1"), t_gp(create_abort_controller(), "signal"))
+    var wit = t_call_0(proxy_get(wio.share(), JsKey.sym(sym_async_iterator()), wio.share()), wio)
+    var w0 = t_gp(t_gp(t_cap(t_call_0(t_gp(wit.share(), "next"), wit.share())), "val"), "value")
+    var req1 = JsVal.of_object(); req1.set_str("id", JsVal.of_str("u1")); req1.set_str("cols", JsVal.of_int(40)); req1.set_str("rows", JsVal.of_int(10))
+    var info1 = t_gp(t_cap(t_call_3(t_gp(craw.share(), "create"), craw.share(), agent.share(), req1.share(), t_gp(create_abort_controller(), "signal"))), "val")
+    var info1a = t_gp(t_cap(t_call_3(t_gp(craw.share(), "create"), craw.share(), agent.share(), req1, t_gp(create_abort_controller(), "signal"))), "val")
+    var w1 = t_gp(t_gp(t_cap(t_call_0(t_gp(wit.share(), "next"), wit.share())), "val"), "value")
+    var req2 = JsVal.of_object(); req2.set_str("id", JsVal.of_str("u2")); req2.set_str("cols", JsVal.of_int(40)); req2.set_str("rows", JsVal.of_int(10))
+    var lerr = t_gp(t_cap(t_call_3(t_gp(craw.share(), "create"), craw.share(), agent.share(), req2, t_gp(create_abort_controller(), "signal"))), "err")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("desc", desc)
+    d1.set_str("envCwd", t_gp(env, "cwd"))
+    d1.set_str("w0Len", JsVal.of_int(w0.arr_len()))
+    d1.set_str("sameId", JsVal.of_bool(t_gp(info1, "id").as_str() == t_gp(info1a, "id").as_str()))
+    d1.set_str("w1Len", JsVal.of_int(w1.arr_len()))
+    d1.set_str("limitCode", t_gp(remote_error_of(lerr), "code"))
+    t_emit(cid, 1, "descriptors_env_create_and_limit", d1)
+
+    var _rn = t_call_3(t_gp(craw.share(), "rename"), craw.share(), agent.share(), JsVal.of_str("u1"), JsVal.of_str("  Main  "))
+    var w2 = t_gp(t_gp(t_cap(t_call_0(t_gp(wit.share(), "next"), wit.share())), "val"), "value")
+    var _cl = t_cap(t_call_2(t_gp(craw.share(), "close"), craw.share(), agent.share(), JsVal.of_str("u1")))
+    var req1b = JsVal.of_object(); req1b.set_str("id", JsVal.of_str("u1")); req1b.set_str("cols", JsVal.of_int(40)); req1b.set_str("rows", JsVal.of_int(10))
+    var cerr = t_gp(t_cap(t_call_3(t_gp(craw.share(), "create"), craw.share(), agent, req1b, t_gp(create_abort_controller(), "signal"))), "err")
+    var _wr = t_cap(t_call_0(t_gp(wit.share(), "return"), wit))
+    var l_after = t_call_1(t_gp(craw.share(), "list"), craw, JsVal.of_str("s1"))
+
+    var d2 = JsVal.of_object()
+    d2.set_str("renamedTitle", t_gp(w2.arr_get(0), "title"))
+    d2.set_str("closedCode", t_gp(remote_error_of(cerr), "code"))
+    d2.set_str("listLenAfterClose", JsVal.of_int(l_after.arr_len()))
+    t_emit(cid, 2, "rename_watch_and_permanent_close", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_controller_agent_open_confine_and_dispose"
+    var ctx = Context.new()
+    var cjs = ctx.js_val.share()
+    var ctrl = TerminalController.create(ctx, t_mk_ctrl_cfg(4, 1))
+    var craw = ctrl.raw
+    var spawned = JsVal.of_array()
+    var rm_calls = JsVal.of_array()
+    var agent = t_mk_agent("s2", spawned.share(), rm_calls.share())
+    var pol1 = JsVal.of_object(); pol1.set_str("mode", JsVal.of_str("workspace-write"))
+    var ps1 = JsVal.of_array(); ps1.arr_push(JsVal.of_str("bash"))
+    var req1 = JsVal.of_object()
+    req1.set_str("title", JsVal.of_str("  agent-sh  "))
+    req1.set_str("cols", JsVal.of_int(40))
+    req1.set_str("rows", JsVal.of_int(10))
+    req1.set_str("policy", pol1)
+    req1.set_str("preferredShells", ps1)
+    var h = t_gp(t_cap(t_call_3(t_gp(craw.share(), "openForAgent"), craw.share(), agent.share(), req1, t_gp(create_abort_controller(), "signal"))), "val")
+    var pol2 = JsVal.of_object(); pol2.set_str("mode", JsVal.of_str("danger-full-access"))
+    var req2 = JsVal.of_object()
+    req2.set_str("title", JsVal.of_str("extra"))
+    req2.set_str("cols", JsVal.of_int(40))
+    req2.set_str("rows", JsVal.of_int(10))
+    req2.set_str("policy", pol2)
+    req2.set_str("preferredShells", JsVal.of_array())
+    var lerr = t_gp(t_cap(t_call_3(t_gp(craw.share(), "openForAgent"), craw.share(), agent.share(), req2, t_gp(create_abort_controller(), "signal"))), "err")
+    var _wr = t_cap(t_call_1(t_gp(h.share(), "write"), h.share(), JsVal.of_str("ls\n")))
+    var sig_pg = t_gp(t_cap(t_call_1(t_gp(h.share(), "signal"), h.share(), JsVal.of_str("SIGINT"))), "val")
+    var hinfo = t_call_0(t_gp(h.share(), "getInfo"), h.share())
+
+    var d1 = JsVal.of_object()
+    d1.set_str("title", t_gp(hinfo.share(), "title"))
+    d1.set_str("sandboxMode", t_gp(hinfo.share(), "sandboxMode"))
+    d1.set_str("limitCode", t_gp(remote_error_of(lerr), "code"))
+    d1.set_str("sigPg", sig_pg)
+    d1.set_str("wroteLs", JsVal.of_bool(t_gp(spawned.arr_get(0), "writes").arr_get(0).as_str() == "ls\n"))
+    t_emit(cid, 1, "agent_open_limit_and_ops", d1)
+
+    var q = t_make_q()
+    var inv = JsVal.of_object()
+    inv.set_str("uplink", t_mk_cb("inv_uplink", t_gp(q.share(), "iter")))
+    var ext_o = JsVal.of_object()
+    ext_o.set_str("invocation", inv)
+    var ext_ctx = t_call_1(t_gp(cjs.share(), "extend"), cjs, ext_o)
+    craw.set_str("ctx", ext_ctx)
+    var hid = t_gp(hinfo, "id")
+    var io = t_call_3(t_gp(craw.share(), "attach"), craw.share(), agent.share(), hid.share(), t_gp(create_abort_controller(), "signal"))
+    var it = t_call_0(proxy_get(io.share(), JsKey.sym(sym_async_iterator()), io.share()), io)
+    var _b = t_cap(t_call_0(t_gp(it.share(), "next"), it.share()))
+    t_q_push(q, t_mk_cmd_write(1, "x", true))
+    var _s = t_cap(t_call_0(t_gp(it.share(), "next"), it.share()))
+    var _a = t_cap(t_call_0(t_gp(it.share(), "next"), it.share()))
+    var _rt = t_cap(t_call_0(t_gp(it.share(), "return"), it))
+    var werr = t_gp(t_cap(t_call_1(t_gp(h.share(), "write"), h.share(), JsVal.of_str("nope"))), "err")
+    var cerr = t_gp(t_cap(t_call_0(t_gp(h.share(), "close"), h)), "err")
+    var _cl = t_cap(t_call_2(t_gp(craw.share(), "close"), craw, agent, hid))
+    var has_rm = false
+    var i = 0
+    while i < rm_calls.arr_len() {
+        if t_contains(rm_calls.arr_get(i).as_str(), "rm -f -- /tmp/dsh-agent-history-") { has_rm = true }
+        i = i + 1
+    }
+
+    var d2 = JsVal.of_object()
+    d2.set_str("writeErr", t_gp(werr, "code"))
+    d2.set_str("closeErr", t_gp(cerr, "code"))
+    d2.set_str("hasRmHistory", JsVal.of_bool(has_rm))
+    d2.set_str("terminated", t_gp(spawned.arr_get(0), "terminated"))
+    t_emit(cid, 2, "takeover_refusal_and_history_cleanup", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() void {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}

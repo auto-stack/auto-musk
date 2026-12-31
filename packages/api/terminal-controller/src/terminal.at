@@ -1,0 +1,1717 @@
+// Pure Auto `@deepseek-ai/dsh-api-terminal-controller/terminal` mirrored from
+// `packages/api/terminal-controller/src/terminal.ts`
+// (blob bb935256a8c01aa353235bc0e6ca7ccd22796578) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto builds have no `@xterm/headless` / `@xterm/addon-serialize` npm packages,
+// so this module embeds a compact pure-Auto headless VT screen emulator supporting
+// normal/alternate buffers (`\x1b[?1049h`/`l`), `\r`/`\n`/`\b`/`\t`, CSI `H`/`f`/`J`/`K`,
+// soft-wrapping, scrollback trimming, marker tracking, and serialization.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cosmokit.string.utf16_to_str
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_of
+use agent.agent_terminal_error_create
+use screen.cursor_line_start
+use screen.last_content_row
+use screen.page_lines
+use screen.render_lines
+use stream.TerminalFollower
+use retention.TerminalRetention
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn bt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn bt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn bt_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn bt_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn bt_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn bt_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn bt_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), BtCb { op: op, st: st })
+}
+
+fn bt_to_i32(v JsVal) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    if v.is_finite_number() {
+        var r i32 = v.as_f64().to(i32)
+        return r
+    }
+    return 0
+}
+
+fn bt_to_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn bt_to_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn bt_is_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return true
+    }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        if f >= -9007199254740991.0d && f <= 9007199254740991.0d {
+            var k i64 = f.to(i64)
+            return k.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn bt_is_aborted(sig JsVal) bool {
+    return bt_to_bool(bt_gp(sig, "aborted"))
+}
+
+fn bt_abort_reason(sig JsVal) JsVal {
+    var r = bt_gp(sig, "reason")
+    if r.tag() != TAG_UNDEF {
+        return r
+    }
+    var err = new_error_with_stack("This operation was aborted", "")
+    err.set_str("name", JsVal.of_str("AbortError"))
+    return err
+}
+
+fn bt_throw_if_aborted(sig JsVal) void {
+    if bt_is_aborted(sig.share()) {
+        throw_js_val(bt_abort_reason(sig))
+    }
+}
+
+fn bt_utf8_byte_len(s Str) int {
+    var units = str_to_utf16(s)
+    var total = 0
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var c = units.get(i)
+        if c >= 55296 && c <= 56319 && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                total = total + 4
+                i = i + 2
+            } else {
+                total = total + 3
+                i = i + 1
+            }
+        } else if c < 128 {
+            total = total + 1
+            i = i + 1
+        } else if c < 2048 {
+            total = total + 2
+            i = i + 1
+        } else {
+            total = total + 3
+            i = i + 1
+        }
+    }
+    return total
+}
+
+fn bt_clone_with_kv(obj JsVal, k Str, v JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var key = keys.get(i).clone()
+        out.set_str(key.clone(), bt_gp(obj.share(), key))
+        i = i + 1
+    }
+    out.set_str(k, v)
+    return out
+}
+
+fn bt_error_msg(err JsVal) Str {
+    if !is_nullable(err.share()) {
+        var m = bt_gp(err.share(), "message")
+        if m.tag() == TAG_STR {
+            return m.as_str()
+        }
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return "Terminal error"
+}
+
+fn bt_make_res(val JsVal, done bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("value", val)
+    r.set_str("done", JsVal.of_bool(done))
+    return r
+}
+
+fn bt_snapshot_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn bt_remove_ref(arr JsVal, target JsVal) void {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).same_ref(target.share()) {
+            arr.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stateful streaming UTF-8 decoder (`ignoreBOM: true`)
+// ---------------------------------------------------------------------------
+
+fn dec_push_cp(out List<int>, cp int) void {
+    if cp <= 65535 {
+        out.push(cp)
+    } else {
+        var v = cp - 65536
+        out.push(55296 + (v / 1024))
+        out.push(56320 + (v % 1024))
+    }
+}
+
+fn dec_new() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("pending", JsVal.of_array())
+    return d
+}
+
+fn dec_decode_bytes(dec JsVal, bytes JsVal, stream bool) Str {
+    var buf = JsVal.of_array()
+    var pend = bt_gp(dec.share(), "pending")
+    var i = 0
+    while i < pend.arr_len() {
+        buf.arr_push(pend.arr_get(i))
+        i = i + 1
+    }
+    if !is_nullable(bytes.share()) {
+        var bl = bytes.arr_len()
+        i = 0
+        while i < bl {
+            buf.arr_push(bytes.arr_get(i))
+            i = i + 1
+        }
+    }
+    var n = buf.arr_len()
+    var out = List<int>.new()
+    var rem = JsVal.of_array()
+    i = 0
+    while i < n {
+        var b0 = bt_to_i32(buf.arr_get(i)) & 255
+        if b0 < 128 {
+            out.push(b0)
+            i = i + 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= n {
+                if stream {
+                    var j = i
+                    while j < n { rem.arr_push(buf.arr_get(j)); j = j + 1 }
+                } else {
+                    out.push(65533)
+                }
+                i = n
+            } else {
+                var b1 = bt_to_i32(buf.arr_get(i + 1)) & 255
+                if (b1 & 192) == 128 {
+                    dec_push_cp(out, ((b0 & 31) * 64) | (b1 & 63))
+                    i = i + 2
+                } else {
+                    out.push(65533)
+                    i = i + 1
+                }
+            }
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= n {
+                if stream {
+                    if i + 1 < n {
+                        var tb1 = bt_to_i32(buf.arr_get(i + 1)) & 255
+                        if (tb1 & 192) != 128 || (b0 == 224 && tb1 < 160) || (b0 == 237 && tb1 >= 160) {
+                            out.push(65533)
+                            i = i + 1
+                            continue
+                        }
+                    }
+                    var j = i
+                    while j < n { rem.arr_push(buf.arr_get(j)); j = j + 1 }
+                } else {
+                    out.push(65533)
+                }
+                i = n
+            } else {
+                var b1 = bt_to_i32(buf.arr_get(i + 1)) & 255
+                var b2 = bt_to_i32(buf.arr_get(i + 2)) & 255
+                var valid3 = (b1 & 192) == 128 && (b2 & 192) == 128
+                if b0 == 224 && b1 < 160 { valid3 = false }
+                if b0 == 237 && b1 >= 160 { valid3 = false }
+                if valid3 {
+                    var cp = ((b0 & 15) * 4096) | ((b1 & 63) * 64) | (b2 & 63)
+                    dec_push_cp(out, cp)
+                    i = i + 3
+                } else {
+                    out.push(65533)
+                    i = i + 1
+                }
+            }
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= n {
+                if stream {
+                    var ok_pref = true
+                    if i + 1 < n {
+                        var fb1 = bt_to_i32(buf.arr_get(i + 1)) & 255
+                        if (fb1 & 192) != 128 || (b0 == 240 && fb1 < 144) || (b0 == 244 && fb1 >= 144) {
+                            ok_pref = false
+                        }
+                    }
+                    if ok_pref && i + 2 < n {
+                        var fb2 = bt_to_i32(buf.arr_get(i + 2)) & 255
+                        if (fb2 & 192) != 128 { ok_pref = false }
+                    }
+                    if !ok_pref {
+                        out.push(65533)
+                        i = i + 1
+                        continue
+                    }
+                    var j = i
+                    while j < n { rem.arr_push(buf.arr_get(j)); j = j + 1 }
+                } else {
+                    out.push(65533)
+                }
+                i = n
+            } else {
+                var b1 = bt_to_i32(buf.arr_get(i + 1)) & 255
+                var b2 = bt_to_i32(buf.arr_get(i + 2)) & 255
+                var b3 = bt_to_i32(buf.arr_get(i + 3)) & 255
+                var valid4 = (b1 & 192) == 128 && (b2 & 192) == 128 && (b3 & 192) == 128
+                if b0 == 240 && b1 < 144 { valid4 = false }
+                if b0 == 244 && b1 >= 144 { valid4 = false }
+                if valid4 {
+                    var cp = ((b0 & 7) * 262144) | ((b1 & 63) * 4096) | ((b2 & 63) * 64) | (b3 & 63)
+                    dec_push_cp(out, cp)
+                    i = i + 4
+                } else {
+                    out.push(65533)
+                    i = i + 1
+                }
+            }
+        } else {
+            out.push(65533)
+            i = i + 1
+        }
+    }
+    dec.set_str("pending", rem)
+    return utf16_to_str(out)
+}
+
+fn dec_chunk(dec JsVal, chunk JsVal) Str {
+    if chunk.tag() == TAG_STR {
+        return chunk.as_str()
+    }
+    return dec_decode_bytes(dec, chunk, true)
+}
+
+fn dec_flush(dec JsVal) Str {
+    return dec_decode_bytes(dec, JsVal.of_undefined(), false)
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Auto Headless VT Screen Emulator (replaces @xterm/headless + serialize)
+// ---------------------------------------------------------------------------
+
+fn vt_is_ws(u int) bool {
+    return u == 32 || u == 9 || u == 10 || u == 11 || u == 12 || u == 13 || u == 160 || u == 12288
+}
+
+fn vt_trim_end(s Str) Str {
+    var u = str_to_utf16(s)
+    var end = u.len()
+    while end > 0 && vt_is_ws(u.get(end - 1)) {
+        end = end - 1
+    }
+    if end == u.len() {
+        return s
+    }
+    var out = List<int>.new()
+    var i = 0
+    while i < end {
+        out.push(u.get(i))
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn vt_new_row(text Str, wrapped bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("text", JsVal.of_str(text))
+    r.set_str("wrapped", JsVal.of_bool(wrapped))
+    return r
+}
+
+fn vt_new_buffer(kind Str, rows int) JsVal {
+    var lines = JsVal.of_array()
+    var i = 0
+    while i < rows {
+        lines.arr_push(vt_new_row("", false))
+        i = i + 1
+    }
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str(kind))
+    b.set_str("lines", lines)
+    b.set_str("baseY", JsVal.of_int(0))
+    b.set_str("cursorY", JsVal.of_int(0))
+    b.set_str("cursorX", JsVal.of_int(0))
+    return b
+}
+
+fn vt_active_buf(vt JsVal) JsVal {
+    if bt_to_bool(bt_gp(vt.share(), "isAlt")) {
+        return bt_gp(vt, "altBuf")
+    }
+    return bt_gp(vt, "normalBuf")
+}
+
+fn vt_trim_scrollback(vt JsVal, buf JsVal) void {
+    var rows = bt_to_i32(bt_gp(vt.share(), "rows"))
+    var scrollback = bt_to_i32(bt_gp(vt.share(), "scrollback"))
+    var max_lines = rows
+    if !bt_to_bool(bt_gp(vt.share(), "isAlt")) {
+        max_lines = rows + scrollback
+    }
+    var lines = bt_gp(buf.share(), "lines")
+    var drop = lines.arr_len() - max_lines
+    if drop <= 0 {
+        return
+    }
+    var i = 0
+    while i < drop {
+        lines.arr_splice_remove_one(0)
+        i = i + 1
+    }
+    var base_y = bt_to_i32(bt_gp(buf.share(), "baseY")) - drop
+    if base_y < 0 { base_y = 0 }
+    buf.set_str("baseY", JsVal.of_int(base_y))
+    if !bt_to_bool(bt_gp(vt.share(), "isAlt")) {
+        var markers = bt_gp(vt, "markers")
+        i = 0
+        while i < markers.arr_len() {
+            var m = markers.arr_get(i)
+            if !bt_to_bool(bt_gp(m.share(), "isDisposed")) {
+                var nl = bt_to_i32(bt_gp(m.share(), "line")) - drop
+                if nl < 0 {
+                    m.set_str("isDisposed", JsVal.of_bool(true))
+                    m.set_str("line", JsVal.of_int(-1))
+                } else {
+                    m.set_str("line", JsVal.of_int(nl))
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn vt_ensure_row(vt JsVal, buf JsVal, abs_row int) void {
+    var lines = bt_gp(buf.share(), "lines")
+    while lines.arr_len() <= abs_row {
+        lines.arr_push(vt_new_row("", false))
+    }
+    var rows = bt_to_i32(bt_gp(vt.share(), "rows"))
+    var base_y = bt_to_i32(bt_gp(buf.share(), "baseY"))
+    if abs_row >= base_y + rows {
+        buf.set_str("baseY", JsVal.of_int(abs_row - rows + 1))
+        vt_trim_scrollback(vt, buf)
+    }
+}
+
+fn vt_put_unit(vt JsVal, u int) void {
+    // Match @xterm/headless: U+FEFF (BOM) is preserved in the output stream but not placed in screen cells.
+    if u == 65279 {
+        return
+    }
+    var buf = vt_active_buf(vt.share())
+    var cols = bt_to_i32(bt_gp(vt.share(), "cols"))
+    var rows = bt_to_i32(bt_gp(vt.share(), "rows"))
+    var base_y = bt_to_i32(bt_gp(buf.share(), "baseY"))
+    var cy = bt_to_i32(bt_gp(buf.share(), "cursorY"))
+    var cx = bt_to_i32(bt_gp(buf.share(), "cursorX"))
+    if cx >= cols {
+        var next_abs = base_y + cy + 1
+        if cy + 1 >= rows {
+            base_y = base_y + 1
+            buf.set_str("baseY", JsVal.of_int(base_y))
+            vt_ensure_row(vt.share(), buf.share(), base_y + rows - 1)
+            cy = rows - 1
+            next_abs = bt_to_i32(bt_gp(buf.share(), "baseY")) + cy
+        } else {
+            cy = cy + 1
+            vt_ensure_row(vt.share(), buf.share(), next_abs)
+            next_abs = bt_to_i32(bt_gp(buf.share(), "baseY")) + cy
+        }
+        var lines_w = bt_gp(buf.share(), "lines")
+        if next_abs < lines_w.arr_len() {
+            lines_w.arr_get(next_abs).set_str("wrapped", JsVal.of_bool(true))
+        }
+        cx = 0
+        buf.set_str("cursorY", JsVal.of_int(cy))
+        buf.set_str("cursorX", JsVal.of_int(0))
+    }
+    var abs_r = bt_to_i32(bt_gp(buf.share(), "baseY")) + bt_to_i32(bt_gp(buf.share(), "cursorY"))
+    vt_ensure_row(vt, buf.share(), abs_r)
+    abs_r = bt_to_i32(bt_gp(buf.share(), "baseY")) + bt_to_i32(bt_gp(buf.share(), "cursorY"))
+    var row_obj = bt_gp(buf.share(), "lines").arr_get(abs_r)
+    var cur_txt = bt_to_str(bt_gp(row_obj.share(), "text"))
+    var units = str_to_utf16(cur_txt)
+    while units.len() < cx {
+        units.push(32)
+    }
+    if cx < units.len() {
+        units.set(cx, u)
+    } else {
+        units.push(u)
+    }
+    row_obj.set_str("text", JsVal.of_str(utf16_to_str(units)))
+    buf.set_str("cursorX", JsVal.of_int(cx + 1))
+}
+
+fn vt_parse_num(s Str, def_val int) int {
+    if s.len() == 0 {
+        return def_val
+    }
+    var acc = 0
+    var i = 0
+    while i < s.len() {
+        var ch = str_to_utf16(s.sub(i, i + 1)).get(0)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+        }
+        i = i + 1
+    }
+    if acc == 0 {
+        return def_val
+    }
+    return acc
+}
+
+fn vt_handle_csi(vt JsVal, params Str, final_u int) void {
+    var rows = bt_to_i32(bt_gp(vt.share(), "rows"))
+    var cols = bt_to_i32(bt_gp(vt.share(), "cols"))
+    if final_u == 104 && params == "?1049" {
+        vt.set_str("isAlt", JsVal.of_bool(true))
+        vt.set_str("altBuf", vt_new_buffer("alternate", rows))
+        return
+    }
+    if final_u == 108 && params == "?1049" {
+        vt.set_str("isAlt", JsVal.of_bool(false))
+        return
+    }
+    var buf = vt_active_buf(vt.share())
+    if final_u == 72 || final_u == 102 {
+        var r_str = params
+        var c_str = ""
+        var semi = -1
+        var i = 0
+        while i < params.len() {
+            if params.sub(i, i + 1) == ";" {
+                semi = i
+                break
+            }
+            i = i + 1
+        }
+        if semi >= 0 {
+            r_str = params.sub(0, semi)
+            c_str = params.sub(semi + 1, params.len())
+        }
+        var ry = vt_parse_num(r_str, 1) - 1
+        var cx = vt_parse_num(c_str, 1) - 1
+        if ry < 0 { ry = 0 }
+        if ry >= rows { ry = rows - 1 }
+        if cx < 0 { cx = 0 }
+        if cx >= cols { cx = cols - 1 }
+        buf.set_str("cursorY", JsVal.of_int(ry))
+        buf.set_str("cursorX", JsVal.of_int(cx))
+        vt_ensure_row(vt, buf.share(), bt_to_i32(bt_gp(buf.share(), "baseY")) + ry)
+        return
+    }
+    if final_u == 74 {
+        var mode = 0
+        if params.len() > 0 { mode = vt_parse_num(params, 0) }
+        var lines = bt_gp(buf.share(), "lines")
+        var base_y = bt_to_i32(bt_gp(buf.share(), "baseY"))
+        var abs_r = base_y + bt_to_i32(bt_gp(buf.share(), "cursorY"))
+        if mode == 2 || mode == 3 {
+            var i = base_y
+            while i < lines.arr_len() {
+                lines.arr_get(i).set_str("text", JsVal.of_str(""))
+                lines.arr_get(i).set_str("wrapped", JsVal.of_bool(false))
+                i = i + 1
+            }
+        } else if mode == 0 {
+            var i = abs_r
+            while i < lines.arr_len() {
+                lines.arr_get(i).set_str("text", JsVal.of_str(""))
+                lines.arr_get(i).set_str("wrapped", JsVal.of_bool(false))
+                i = i + 1
+            }
+        }
+        return
+    }
+    if final_u == 75 {
+        var mode = 0
+        if params.len() > 0 { mode = vt_parse_num(params, 0) }
+        var abs_r = bt_to_i32(bt_gp(buf.share(), "baseY")) + bt_to_i32(bt_gp(buf.share(), "cursorY"))
+        var lines = bt_gp(buf.share(), "lines")
+        if abs_r < lines.arr_len() {
+            var row_obj = lines.arr_get(abs_r)
+            if mode == 2 {
+                row_obj.set_str("text", JsVal.of_str(""))
+            } else if mode == 0 {
+                var cx = bt_to_i32(bt_gp(buf.share(), "cursorX"))
+                var units = str_to_utf16(bt_to_str(bt_gp(row_obj.share(), "text")))
+                var trimmed = List<int>.new()
+                var k = 0
+                while k < cx && k < units.len() {
+                    trimmed.push(units.get(k))
+                    k = k + 1
+                }
+                row_obj.set_str("text", JsVal.of_str(utf16_to_str(trimmed)))
+            }
+        }
+        return
+    }
+}
+
+fn vt_write(vt JsVal, data Str) void {
+    var units = str_to_utf16(data)
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u == 27 && i + 1 < n {
+            var nx = units.get(i + 1)
+            if nx == 91 {
+                var p_units = List<int>.new()
+                i = i + 2
+                var found_final = false
+                while i < n && !found_final {
+                    var cu = units.get(i)
+                    if cu >= 64 && cu <= 126 {
+                        vt_handle_csi(vt.share(), utf16_to_str(p_units), cu)
+                        found_final = true
+                    } else {
+                        p_units.push(cu)
+                    }
+                    i = i + 1
+                }
+            } else if nx == 93 {
+                i = i + 2
+                var ended = false
+                while i < n && !ended {
+                    var ou = units.get(i)
+                    if ou == 7 {
+                        ended = true
+                        i = i + 1
+                    } else if ou == 27 && i + 1 < n && units.get(i + 1) == 92 {
+                        ended = true
+                        i = i + 2
+                    } else {
+                        i = i + 1
+                    }
+                }
+            } else {
+                i = i + 2
+            }
+        } else if u == 13 {
+            var buf = vt_active_buf(vt.share())
+            buf.set_str("cursorX", JsVal.of_int(0))
+            i = i + 1
+        } else if u == 10 {
+            var buf = vt_active_buf(vt.share())
+            var rows = bt_to_i32(bt_gp(vt.share(), "rows"))
+            var cy = bt_to_i32(bt_gp(buf.share(), "cursorY"))
+            if cy + 1 >= rows {
+                var base_y = bt_to_i32(bt_gp(buf.share(), "baseY")) + 1
+                buf.set_str("baseY", JsVal.of_int(base_y))
+                vt_ensure_row(vt.share(), buf.share(), base_y + rows - 1)
+            } else {
+                cy = cy + 1
+                buf.set_str("cursorY", JsVal.of_int(cy))
+                vt_ensure_row(vt.share(), buf.share(), bt_to_i32(bt_gp(buf.share(), "baseY")) + cy)
+            }
+            buf.set_str("cursorX", JsVal.of_int(0))
+            i = i + 1
+        } else if u == 8 {
+            var buf = vt_active_buf(vt.share())
+            var cx = bt_to_i32(bt_gp(buf.share(), "cursorX"))
+            if cx > 0 { buf.set_str("cursorX", JsVal.of_int(cx - 1)) }
+            i = i + 1
+        } else {
+            vt_put_unit(vt.share(), u)
+            i = i + 1
+        }
+    }
+}
+
+fn vt_make_active_view(vt JsVal) JsVal {
+    var buf = vt_active_buf(vt)
+    var lines = bt_gp(buf.share(), "lines")
+    var v = JsVal.of_object()
+    v.set_str("type", bt_gp(buf.share(), "type"))
+    v.set_str("baseY", bt_gp(buf.share(), "baseY"))
+    v.set_str("cursorY", bt_gp(buf.share(), "cursorY"))
+    v.set_str("length", JsVal.of_int(lines.arr_len()))
+    v.set_str("getLine", bt_mk_cb("vt_get_line", lines))
+    return v
+}
+
+fn vt_serialize(vt JsVal) Str {
+    var view_buf = vt_make_active_view(vt)
+    var end_r = last_content_row(view_buf.share()) + 1
+    var lines = render_lines(view_buf, 0, end_r)
+    var out = ""
+    var i = 0
+    while i < lines.arr_len() {
+        if i > 0 { out = out + "\n" }
+        out = out + bt_to_str(lines.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn vt_create(cols int, rows int, scrollback int) JsVal {
+    var vt = JsVal.of_object()
+    vt.set_str("cols", JsVal.of_int(cols))
+    vt.set_str("rows", JsVal.of_int(rows))
+    vt.set_str("scrollback", JsVal.of_int(scrollback))
+    vt.set_str("isAlt", JsVal.of_bool(false))
+    vt.set_str("normalBuf", vt_new_buffer("normal", rows))
+    vt.set_str("altBuf", vt_new_buffer("alternate", rows))
+    vt.set_str("markers", JsVal.of_array())
+    vt.set_str("disposed", JsVal.of_bool(false))
+    return vt
+}
+
+// ---------------------------------------------------------------------------
+// BrowserTerminal
+// ---------------------------------------------------------------------------
+
+fn bt_writable(raw JsVal, follower_raw JsVal) bool {
+    if bt_to_bool(bt_gp(raw.share(), "exited")) { return false }
+    if bt_gp(raw.share(), "closing").tag() != TAG_UNDEF { return false }
+    var state_v = bt_gp(bt_gp(raw.share(), "info"), "state")
+    if state_v.tag() != TAG_STR || state_v.as_str() != "running" { return false }
+    return bt_gp(raw, "controller").same_ref(follower_raw)
+}
+
+fn bt_advance(raw JsVal) void {
+    var ch = bt_to_i32(bt_gp(raw.share(), "changes")) + 1
+    raw.set_str("changes", JsVal.of_int(ch))
+    var waiters = bt_gp(raw.share(), "waiters")
+    var snap = bt_snapshot_arr(waiters.share())
+    while waiters.arr_len() > 0 {
+        waiters.arr_splice_remove_one(0)
+    }
+    var i = 0
+    while i < snap.arr_len() {
+        var _w = bt_call_0(snap.arr_get(i), JsVal.of_undefined())
+        i = i + 1
+    }
+}
+
+fn bt_broadcast(raw JsVal, frame JsVal) void {
+    var followers = bt_gp(raw, "followers")
+    var i = 0
+    while i < followers.arr_len() {
+        var f = TerminalFollower { raw: followers.arr_get(i) }
+        f.push(frame.share())
+        i = i + 1
+    }
+}
+
+fn bt_broadcast_state(raw JsVal) void {
+    var followers = bt_gp(raw.share(), "followers")
+    var info = bt_gp(raw.share(), "info")
+    var i = 0
+    while i < followers.arr_len() {
+        var fr = followers.arr_get(i)
+        var frame = JsVal.of_object()
+        frame.set_str("type", JsVal.of_str("state"))
+        frame.set_str("info", info.share())
+        frame.set_str("writable", JsVal.of_bool(bt_writable(raw.share(), fr.share())))
+        var f = TerminalFollower { raw: fr }
+        f.push(frame)
+        i = i + 1
+    }
+    bt_advance(raw.share())
+    var listener = bt_gp(raw, "stateListener")
+    if listener.tag() == TAG_FUNC {
+        var _l = bt_call_0(listener, JsVal.of_undefined())
+    }
+}
+
+fn bt_enqueue(raw JsVal, op_cb JsVal) JsVal {
+    var prev = bt_gp(raw.share(), "operations")
+    var pending = promise_then(prev, op_cb, JsVal.of_undefined())
+    var next_ops = promise_then(pending.share(), bt_mk_cb("noop", JsVal.of_undefined()), bt_mk_cb("noop", JsVal.of_undefined()))
+    raw.set_str("operations", next_ops)
+    return pending
+}
+
+fn bt_require_screen(raw JsVal) void {
+    if bt_to_bool(bt_gp(raw, "screenDisposed")) {
+        throw_js_val(agent_terminal_error_create("unavailable", "The terminal was closed"))
+    }
+}
+
+fn bt_require_agent_control(raw JsVal) void {
+    var state_v = bt_gp(bt_gp(raw.share(), "info"), "state")
+    if bt_to_bool(bt_gp(raw.share(), "exited")) || bt_gp(raw.share(), "closing").tag() != TAG_UNDEF || state_v.tag() != TAG_STR || state_v.as_str() != "running" {
+        throw_js_val(agent_terminal_error_create("not-running", "The terminal is not running"))
+    }
+    var ctrl = bt_gp(bt_gp(raw, "info"), "control")
+    if ctrl.tag() != TAG_STR || ctrl.as_str() != "agent" {
+        throw_js_val(agent_terminal_error_create("user-control", "The user has taken over this terminal"))
+    }
+}
+
+fn bt_require_controller(raw JsVal, follower_raw JsVal) void {
+    var state_v = bt_gp(bt_gp(raw.share(), "info"), "state")
+    if bt_to_bool(bt_gp(raw.share(), "exited")) || bt_gp(raw.share(), "closing").tag() != TAG_UNDEF || state_v.tag() != TAG_STR || state_v.as_str() != "running" {
+        var det = JsVal.of_object()
+        det.set_str("reason", JsVal.of_str("not-running"))
+        throw_js_val(remote_error_create("terminal/control-unavailable", "Terminal is not running", det, JsVal.of_undefined()))
+    }
+    var f = TerminalFollower { raw: follower_raw.share() }
+    if !(bt_gp(raw, "controller").same_ref(follower_raw)) || !f.active() {
+        var det2 = JsVal.of_object()
+        det2.set_str("reason", JsVal.of_str("read-only"))
+        throw_js_val(remote_error_create("terminal/control-unavailable", "Terminal input is controlled by another attachment", det2, JsVal.of_undefined()))
+    }
+}
+
+fn bt_close_process(raw JsVal) JsVal {
+    var existing = bt_gp(raw.share(), "closing")
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    var handle = bt_gp(raw.share(), "handle")
+    var tp = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        tp = bt_call_0(bt_gp(handle.share(), "terminate"), handle)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        tp = promise_reject(err)
+    }
+    var p1 = promise_then(promise_resolve(tp), bt_mk_cb("cp_drained", raw.share()), JsVal.of_undefined())
+    var p2 = promise_then(p1, bt_mk_cb("cp_release", raw.share()), JsVal.of_undefined())
+    var p3 = promise_then(p2, bt_mk_cb("cp_finish", raw.share()), JsVal.of_undefined())
+    var cp = promise_then(p3, bt_mk_cb("id", JsVal.of_undefined()), bt_mk_cb("cp_catch", raw.share()))
+    raw.set_str("closing", cp.share())
+    return cp
+}
+
+fn bt_output(raw JsVal, data Str) JsVal {
+    if data.len() == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var ost = JsVal.of_object()
+    ost.set_str("raw", raw.share())
+    ost.set_str("data", JsVal.of_str(data))
+    return bt_enqueue(raw, bt_mk_cb("out_apply", ost))
+}
+
+fn bt_consume_pump(cst JsVal) JsVal {
+    var it = bt_gp(cst.share(), "iter")
+    var np = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        np = bt_call_0(bt_gp(it.share(), "next"), it)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    return promise_then(promise_resolve(np), bt_mk_cb("cons_step", cst), JsVal.of_undefined())
+}
+
+fn bt_input_pump(ist JsVal) JsVal {
+    var uplink = bt_gp(ist.share(), "uplink")
+    var np = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        np = bt_call_0(bt_gp(uplink.share(), "next"), uplink)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    return promise_then(promise_resolve(np), bt_mk_cb("inp_step", ist), JsVal.of_undefined())
+}
+
+fn bt_changed_step(wst JsVal) JsVal {
+    var raw = bt_gp(wst.share(), "raw")
+    var after = bt_to_i32(bt_gp(wst.share(), "after"))
+    var cur = bt_to_i32(bt_gp(raw.share(), "changes"))
+    if cur > after {
+        return promise_resolve(JsVal.of_int(cur))
+    }
+    var sig = bt_gp(wst.share(), "signal")
+    if bt_is_aborted(sig.share()) {
+        return promise_reject(bt_abort_reason(sig))
+    }
+    var pwr = promise_with_resolvers()
+    var wbox = JsVal.of_object()
+    wbox.set_str("raw", raw.share())
+    wbox.set_str("signal", sig.share())
+    wbox.set_str("resolve", bt_gp(pwr.share(), "resolve"))
+    var wake = bt_mk_cb("chg_wake", wbox.share())
+    wbox.set_str("wake", wake.share())
+    bt_gp(raw, "waiters").arr_push(wake.share())
+    var add_fn = bt_gp(sig.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("once", JsVal.of_bool(true))
+        var _a = bt_call_3(add_fn, sig, JsVal.of_str("abort"), wake, opts)
+    }
+    return promise_then(bt_gp(pwr, "promise"), bt_mk_cb("chg_retry", wst), JsVal.of_undefined())
+}
+
+fn bt_attach_cleanup(ast JsVal, val JsVal, is_err bool) JsVal {
+    if bt_to_bool(bt_gp(ast.share(), "cleaned")) {
+        if is_err { return promise_reject(val) }
+        return promise_resolve(val)
+    }
+    ast.set_str("cleaned", JsVal.of_bool(true))
+    var raw = bt_gp(ast.share(), "raw")
+    var f_raw = bt_gp(ast.share(), "follower")
+    bt_remove_ref(bt_gp(raw.share(), "followers"), f_raw.share())
+    var f = TerminalFollower { raw: f_raw.share() }
+    f.close()
+    if bt_gp(raw.share(), "controller").same_ref(f_raw) {
+        raw.set_str("controller", JsVal.of_undefined())
+        bt_broadcast_state(raw)
+    }
+    var uplink = bt_gp(ast.share(), "uplink")
+    var ret_p = promise_resolve(JsVal.of_undefined())
+    if !is_nullable(uplink.share()) {
+        var rf = bt_gp(uplink.share(), "return")
+        if rf.tag() == TAG_FUNC {
+            var r_threw = false
+            var r_err = JsVal.of_undefined()
+            var r_res = JsVal.of_undefined()
+            try {
+                r_res = bt_call_0(rf, uplink)
+            } catch m {
+                r_err = take_thrown_val(m)
+                r_threw = true
+            }
+            if r_threw { ret_p = promise_reject(r_err) } else { ret_p = promise_resolve(r_res) }
+        }
+    }
+    var fst = JsVal.of_object()
+    fst.set_str("commands", bt_gp(ast, "commands"))
+    fst.set_str("val", val)
+    fst.set_str("isErr", JsVal.of_bool(is_err))
+    return promise_then(ret_p, bt_mk_cb("att_wait_cmds", fst.share()), bt_mk_cb("att_wait_cmds", fst))
+}
+
+fn bt_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" { return this_arg }
+    if op == "id" { return bt_arg(args, 0) }
+    if op == "noop" { return JsVal.of_undefined() }
+    if op == "vt_get_line" {
+        var idx = bt_to_i32(bt_arg(args, 0))
+        if idx < 0 || idx >= st.arr_len() { return JsVal.of_undefined() }
+        var row = st.arr_get(idx)
+        var line = JsVal.of_object()
+        line.set_str("isWrapped", bt_gp(row.share(), "wrapped"))
+        line.set_str("translateToString", bt_mk_cb("vt_line_str", bt_gp(row, "text")))
+        return line
+    }
+    if op == "vt_line_str" {
+        var s = bt_to_str(st)
+        if bt_to_bool(bt_arg(args, 0)) {
+            return JsVal.of_str(vt_trim_end(s))
+        }
+        return JsVal.of_str(s)
+    }
+    if op == "mon_inspect" {
+        var h = bt_gp(st, "handle")
+        return bt_call_0(bt_gp(h.share(), "inspectActivity"), h)
+    }
+    if op == "mon_terminate" {
+        var raw = bt_gp(st.share(), "raw")
+        var _c = bt_call_0(bt_gp(st.share(), "closing"), JsVal.of_undefined())
+        return promise_then(bt_close_process(raw), bt_mk_cb("mon_closed", st), JsVal.of_undefined())
+    }
+    if op == "mon_closed" {
+        var _cl = bt_call_0(bt_gp(st, "closed"), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "cp_drained" {
+        return bt_gp(st, "drained")
+    }
+    if op == "cp_release" {
+        var rel = bt_gp(st, "release")
+        if rel.tag() == TAG_FUNC {
+            return bt_call_0(rel, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "cp_finish" {
+        var followers = bt_gp(st.share(), "followers")
+        var i = 0
+        while i < followers.arr_len() {
+            var f = TerminalFollower { raw: followers.arr_get(i) }
+            f.finish()
+            i = i + 1
+        }
+        while followers.arr_len() > 0 {
+            followers.arr_splice_remove_one(0)
+        }
+        st.set_str("screenDisposed", JsVal.of_bool(true))
+        bt_gp(st, "screen").set_str("disposed", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "cp_catch" {
+        st.set_str("closing", JsVal.of_undefined())
+        return promise_reject(bt_arg(args, 0))
+    }
+    if op == "out_apply" {
+        var raw = bt_gp(st.share(), "raw")
+        var data = bt_to_str(bt_gp(st, "data"))
+        vt_write(bt_gp(raw.share(), "screen"), data.clone())
+        var seq = bt_to_i32(bt_gp(raw.share(), "sequence")) + 1
+        raw.set_str("sequence", JsVal.of_int(seq))
+        var frame = JsVal.of_object()
+        frame.set_str("type", JsVal.of_str("output"))
+        frame.set_str("sequence", JsVal.of_int(seq))
+        frame.set_str("data", JsVal.of_str(data))
+        bt_broadcast(raw.share(), frame)
+        bt_advance(raw)
+        return JsVal.of_undefined()
+    }
+    if op == "cons_done_ok" {
+        st.set_str("exited", JsVal.of_bool(true))
+        var w = JsVal.of_object()
+        w.set_str("ok", JsVal.of_bool(true))
+        w.set_str("value", bt_arg(args, 0))
+        return w
+    }
+    if op == "cons_done_err" {
+        var w = JsVal.of_object()
+        w.set_str("ok", JsVal.of_bool(false))
+        w.set_str("error", bt_arg(args, 0))
+        return w
+    }
+    if op == "cons_step" {
+        var res = bt_arg(args, 0)
+        var raw = bt_gp(st.share(), "raw")
+        if bt_to_bool(bt_gp(res.share(), "done")) {
+            var tail = dec_flush(bt_gp(st.share(), "decoder"))
+            var p_tail = bt_output(raw, tail)
+            return promise_then(p_tail, bt_mk_cb("cons_after_tail", st), JsVal.of_undefined())
+        }
+        var data = dec_chunk(bt_gp(st.share(), "decoder"), bt_gp(res, "value"))
+        return promise_then(bt_output(raw, data), bt_mk_cb("cons_next", st), JsVal.of_undefined())
+    }
+    if op == "cons_next" {
+        return bt_consume_pump(st)
+    }
+    if op == "cons_after_tail" {
+        return promise_then(bt_gp(st.share(), "outcome"), bt_mk_cb("cons_finish", st), JsVal.of_undefined())
+    }
+    if op == "cons_finish" {
+        var out = bt_arg(args, 0)
+        var raw = bt_gp(st, "raw")
+        if bt_to_bool(bt_gp(out.share(), "ok")) {
+            var val = bt_gp(out, "value")
+            var info = bt_clone_with_kv(bt_gp(raw.share(), "info"), "state", JsVal.of_str("exited"))
+            info.set_str("exitCode", bt_gp(val, "exitCode"))
+            raw.set_str("info", info)
+        } else {
+            var info2 = bt_clone_with_kv(bt_gp(raw.share(), "info"), "state", JsVal.of_str("failed"))
+            info2.set_str("error", JsVal.of_str(bt_error_msg(bt_gp(out, "error"))))
+            raw.set_str("info", info2)
+        }
+        bt_broadcast_state(raw)
+        return JsVal.of_undefined()
+    }
+    if op == "cons_catch" {
+        var info = bt_clone_with_kv(bt_gp(st.share(), "info"), "state", JsVal.of_str("failed"))
+        info.set_str("error", JsVal.of_str(bt_error_msg(bt_arg(args, 0))))
+        st.set_str("info", info)
+        bt_broadcast_state(st)
+        return JsVal.of_undefined()
+    }
+    if op == "att_iter" {
+        var ast = JsVal.of_object()
+        ast.set_str("raw", bt_gp(st.share(), "raw"))
+        ast.set_str("input", bt_gp(st.share(), "input"))
+        ast.set_str("limits", bt_gp(st.share(), "limits"))
+        ast.set_str("signal", bt_gp(st.share(), "signal"))
+        ast.set_str("inputWindow", bt_gp(st, "inputWindow"))
+        ast.set_str("step", JsVal.of_int(0))
+        ast.set_str("cleaned", JsVal.of_bool(false))
+        ast.set_str("follower", JsVal.of_undefined())
+        ast.set_str("fIter", JsVal.of_undefined())
+        ast.set_str("uplink", JsVal.of_undefined())
+        ast.set_str("commands", promise_resolve(JsVal.of_undefined()))
+        var it = JsVal.of_object()
+        it.set_str("next", bt_mk_cb("att_next", ast.share()))
+        it.set_str("return", bt_mk_cb("att_return", ast.share()))
+        it.set_str("throw", bt_mk_cb("att_throw", ast))
+        it.set_prop(JsKey.sym(sym_async_iterator()), bt_mk_cb("self_iter", JsVal.of_undefined()))
+        return it
+    }
+    if op == "att_next" {
+        var step = bt_to_i32(bt_gp(st.share(), "step"))
+        if step == 0 {
+            st.set_str("step", JsVal.of_int(1))
+            var sig = bt_gp(st.share(), "signal")
+            if bt_is_aborted(sig.share()) {
+                st.set_str("step", JsVal.of_int(3))
+                return promise_reject(bt_abort_reason(sig))
+            }
+            var raw = bt_gp(st.share(), "raw")
+            var f = TerminalFollower.create(bt_to_i32(bt_gp(raw.share(), "maxBufferedBytes")))
+            st.set_str("follower", f.raw.share())
+            var bst = JsVal.of_object()
+            bst.set_str("raw", raw.share())
+            bst.set_str("follower", f.raw)
+            bst.set_str("signal", sig)
+            bst.set_str("inputWindow", bt_gp(st.share(), "inputWindow"))
+            var bp = bt_enqueue(raw, bt_mk_cb("att_baseline", bst))
+            return promise_then(bp, bt_mk_cb("att_yield_base", st), JsVal.of_undefined())
+        }
+        if step == 2 {
+            var f_it = bt_gp(st.share(), "fIter")
+            return promise_then(
+                promise_resolve(bt_call_0(bt_gp(f_it.share(), "next"), f_it)),
+                bt_mk_cb("att_f_step", st.share()),
+                bt_mk_cb("att_f_err", st),
+            )
+        }
+        return promise_resolve(bt_make_res(JsVal.of_undefined(), true))
+    }
+    if op == "att_baseline" {
+        var sig = bt_gp(st.share(), "signal")
+        bt_throw_if_aborted(sig)
+        var raw = bt_gp(st.share(), "raw")
+        var f_raw = bt_gp(st.share(), "follower")
+        raw.set_str("controller", f_raw.share())
+        bt_broadcast_state(raw.share())
+        var snap = JsVal.of_object()
+        snap.set_str("type", JsVal.of_str("snapshot"))
+        snap.set_str("sequence", bt_gp(raw.share(), "sequence"))
+        snap.set_str("screen", JsVal.of_str(vt_serialize(bt_gp(raw.share(), "screen"))))
+        snap.set_str("info", bt_gp(raw.share(), "info"))
+        snap.set_str("writable", JsVal.of_bool(bt_writable(raw.share(), f_raw.share())))
+        var iw = bt_gp(st, "inputWindow")
+        if iw.tag() != TAG_UNDEF {
+            snap.set_str("inputWindow", iw)
+        }
+        bt_gp(raw, "followers").arr_push(f_raw)
+        return snap
+    }
+    if op == "att_yield_base" {
+        var baseline = bt_arg(args, 0)
+        var input = bt_gp(st.share(), "input")
+        var af = proxy_get(input.share(), JsKey.sym(sym_async_iterator()), input.share())
+        var uplink = input.share()
+        if af.tag() == TAG_FUNC {
+            uplink = bt_call_0(af, input)
+        }
+        st.set_str("uplink", uplink.share())
+        var ist = JsVal.of_object()
+        ist.set_str("raw", bt_gp(st.share(), "raw"))
+        ist.set_str("uplink", uplink)
+        ist.set_str("follower", bt_gp(st.share(), "follower"))
+        ist.set_str("limits", bt_gp(st.share(), "limits"))
+        ist.set_str("signal", bt_gp(st.share(), "signal"))
+        ist.set_str("seq", JsVal.of_int(0))
+        var cmds = promise_then(bt_input_pump(ist), bt_mk_cb("noop", JsVal.of_undefined()), bt_mk_cb("att_inp_fail", bt_gp(st.share(), "follower")))
+        st.set_str("commands", cmds)
+        var f = TerminalFollower { raw: bt_gp(st.share(), "follower") }
+        var f_iter_obj = f.read(bt_gp(st.share(), "signal"))
+        var f_it = bt_call_0(proxy_get(f_iter_obj.share(), JsKey.sym(sym_async_iterator()), f_iter_obj.share()), f_iter_obj)
+        st.set_str("fIter", f_it)
+        st.set_str("step", JsVal.of_int(2))
+        return bt_make_res(baseline, false)
+    }
+    if op == "att_inp_fail" {
+        var err = bt_arg(args, 0)
+        var f = TerminalFollower { raw: st }
+        if !is_nullable(err.share()) && bt_gp(err.share(), "message").tag() == TAG_STR {
+            f.fail(err)
+        } else {
+            f.fail(new_error_with_stack(bt_error_msg(err), ""))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "att_f_step" {
+        var r = bt_arg(args, 0)
+        if bt_to_bool(bt_gp(r.share(), "done")) {
+            st.set_str("step", JsVal.of_int(3))
+            return bt_attach_cleanup(st, r, false)
+        }
+        return r
+    }
+    if op == "att_f_err" {
+        st.set_str("step", JsVal.of_int(3))
+        return bt_attach_cleanup(st, bt_arg(args, 0), true)
+    }
+    if op == "att_return" {
+        st.set_str("step", JsVal.of_int(3))
+        if bt_gp(st.share(), "follower").tag() == TAG_UNDEF {
+            return promise_resolve(bt_make_res(bt_arg(args, 0), true))
+        }
+        return bt_attach_cleanup(st, bt_make_res(bt_arg(args, 0), true), false)
+    }
+    if op == "att_throw" {
+        st.set_str("step", JsVal.of_int(3))
+        if bt_gp(st.share(), "follower").tag() == TAG_UNDEF {
+            return promise_reject(bt_arg(args, 0))
+        }
+        return bt_attach_cleanup(st, bt_arg(args, 0), true)
+    }
+    if op == "att_wait_cmds" {
+        var cmds = bt_gp(st.share(), "commands")
+        var v = bt_gp(st.share(), "val")
+        var is_err = bt_to_bool(bt_gp(st, "isErr"))
+        var fst2 = JsVal.of_object()
+        fst2.set_str("val", v)
+        fst2.set_str("isErr", JsVal.of_bool(is_err))
+        return promise_then(cmds, bt_mk_cb("att_fin", fst2.share()), bt_mk_cb("att_fin", fst2))
+    }
+    if op == "att_fin" {
+        if bt_to_bool(bt_gp(st.share(), "isErr")) {
+            return promise_reject(bt_gp(st, "val"))
+        }
+        return promise_resolve(bt_gp(st, "val"))
+    }
+    if op == "inp_step" {
+        var next = bt_arg(args, 0)
+        var sig = bt_gp(st.share(), "signal")
+        var f = TerminalFollower { raw: bt_gp(st.share(), "follower") }
+        if bt_to_bool(bt_gp(next.share(), "done")) || bt_is_aborted(sig) || !f.active() {
+            return JsVal.of_undefined()
+        }
+        var cmd = bt_gp(next, "value")
+        var seq_v = bt_gp(cmd.share(), "sequence")
+        var next_seq = bt_to_i32(bt_gp(st.share(), "seq")) + 1
+        if !bt_is_safe_int(seq_v.share()) || bt_to_i32(seq_v) != next_seq {
+            return promise_reject(new_error_with_stack("Terminal input sequence has a gap", ""))
+        }
+        st.set_str("seq", JsVal.of_int(next_seq))
+        var raw = bt_gp(st.share(), "raw")
+        var cst = JsVal.of_object()
+        cst.set_str("raw", raw.share())
+        cst.set_str("follower", bt_gp(st.share(), "follower"))
+        cst.set_str("limits", bt_gp(st.share(), "limits"))
+        cst.set_str("signal", bt_gp(st.share(), "signal"))
+        cst.set_str("command", cmd)
+        var op_p = bt_enqueue(raw, bt_mk_cb("inp_apply", cst))
+        var ack_st = JsVal.of_object()
+        ack_st.set_str("ist", st)
+        ack_st.set_str("seq", JsVal.of_int(next_seq))
+        return promise_then(op_p, bt_mk_cb("inp_ack_ok", ack_st.share()), bt_mk_cb("inp_ack_err", ack_st))
+    }
+    if op == "inp_apply" {
+        var raw = bt_gp(st.share(), "raw")
+        var f_raw = bt_gp(st.share(), "follower")
+        var sig = bt_gp(st.share(), "signal")
+        var limits = bt_gp(st.share(), "limits")
+        var cmd = bt_gp(st, "command")
+        bt_throw_if_aborted(sig)
+        bt_require_controller(raw.share(), f_raw)
+        var ctype = bt_to_str(bt_gp(cmd.share(), "type"))
+        if ctype == "write" {
+            var data = bt_to_str(bt_gp(cmd.share(), "data"))
+            if bt_utf8_byte_len(data.clone()) > bt_to_i32(bt_gp(limits, "maxInputBytes")) {
+                throw_js_val(new_error_with_stack("Terminal input exceeds the configured limit", ""))
+            }
+            var typed = bt_to_bool(bt_gp(cmd, "typed"))
+            var cur_ctrl = bt_to_str(bt_gp(bt_gp(raw.share(), "info"), "control"))
+            if typed && cur_ctrl == "agent" {
+                raw.set_str("info", bt_clone_with_kv(bt_gp(raw.share(), "info"), "control", JsVal.of_str("user")))
+                bt_broadcast_state(raw.share())
+            }
+            var ret_v = bt_gp(raw.share(), "retention")
+            if ret_v.tag() != TAG_UNDEF {
+                var r = TerminalRetention { raw: ret_v }
+                r.invalidate()
+            }
+            var h = bt_gp(raw, "handle")
+            return bt_call_1(bt_gp(h.share(), "write"), h, JsVal.of_str(data))
+        }
+        if ctype == "resize" {
+            var cols_v = bt_gp(cmd.share(), "cols")
+            var rows_v = bt_gp(cmd, "rows")
+            var cols = bt_to_i32(cols_v.share())
+            var rows = bt_to_i32(rows_v.share())
+            var max_c = bt_to_i32(bt_gp(limits.share(), "maxCols"))
+            var max_r = bt_to_i32(bt_gp(limits, "maxRows"))
+            if !bt_is_safe_int(cols_v) || cols < 2 || cols > max_c || !bt_is_safe_int(rows_v) || rows < 1 || rows > max_r {
+                throw_js_val(new_error_with_stack("Terminal dimensions exceed the configured limits", ""))
+            }
+            var h2 = bt_gp(raw.share(), "handle")
+            var rst = JsVal.of_object()
+            rst.set_str("raw", raw)
+            rst.set_str("cols", JsVal.of_int(cols))
+            rst.set_str("rows", JsVal.of_int(rows))
+            return promise_then(
+                promise_resolve(bt_call_2(bt_gp(h2.share(), "resize"), h2, JsVal.of_int(cols), JsVal.of_int(rows))),
+                bt_mk_cb("inp_resize_done", rst),
+                JsVal.of_undefined(),
+            )
+        }
+        throw_js_val(new_error_with_stack("Unexpected terminal input type: " + ctype, ""))
+        return JsVal.of_undefined()
+    }
+    if op == "inp_resize_done" {
+        var raw = bt_gp(st.share(), "raw")
+        var cols = bt_to_i32(bt_gp(st.share(), "cols"))
+        var rows = bt_to_i32(bt_gp(st, "rows"))
+        var scr = bt_gp(raw.share(), "screen")
+        scr.set_str("cols", JsVal.of_int(cols))
+        scr.set_str("rows", JsVal.of_int(rows))
+        var info = bt_clone_with_kv(bt_gp(raw.share(), "info"), "cols", JsVal.of_int(cols))
+        info.set_str("rows", JsVal.of_int(rows))
+        raw.set_str("info", info)
+        bt_broadcast_state(raw)
+        return JsVal.of_undefined()
+    }
+    if op == "inp_ack_ok" {
+        var ist = bt_gp(st.share(), "ist")
+        var ack = JsVal.of_object()
+        ack.set_str("type", JsVal.of_str("ack"))
+        ack.set_str("sequence", bt_gp(st, "seq"))
+        var f = TerminalFollower { raw: bt_gp(ist.share(), "follower") }
+        f.push(ack)
+        return bt_input_pump(ist)
+    }
+    if op == "inp_ack_err" {
+        var err = bt_arg(args, 0)
+        var ist = bt_gp(st.share(), "ist")
+        var seq = bt_gp(st, "seq")
+        var rem_err = remote_error_of(err.share())
+        var f = TerminalFollower { raw: bt_gp(ist.share(), "follower") }
+        if !is_nullable(rem_err.share()) && bt_to_str(bt_gp(rem_err.share(), "code")) == "terminal/control-unavailable" {
+            var ack = JsVal.of_object()
+            ack.set_str("type", JsVal.of_str("ack"))
+            ack.set_str("sequence", seq)
+            ack.set_str("refusal", bt_gp(bt_gp(rem_err, "details"), "reason"))
+            f.push(ack)
+            return bt_input_pump(ist)
+        }
+        if bt_to_bool(bt_gp(bt_gp(ist.share(), "raw"), "exited")) {
+            var ack2 = JsVal.of_object()
+            ack2.set_str("type", JsVal.of_str("ack"))
+            ack2.set_str("sequence", seq)
+            ack2.set_str("refusal", JsVal.of_str("not-running"))
+            f.push(ack2)
+            return bt_input_pump(ist)
+        }
+        return promise_reject(err)
+    }
+    if op == "chg_wake" {
+        var sig = bt_gp(st.share(), "signal")
+        var rm = bt_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = bt_call_2(rm, sig, JsVal.of_str("abort"), bt_gp(st.share(), "wake"))
+        }
+        bt_remove_ref(bt_gp(bt_gp(st.share(), "raw"), "waiters"), bt_gp(st.share(), "wake"))
+        var _res = bt_call_1(bt_gp(st, "resolve"), JsVal.of_undefined(), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "chg_retry" {
+        return bt_changed_step(st)
+    }
+    if op == "ag_write" {
+        bt_require_agent_control(st.share())
+        var ret_v = bt_gp(st.share(), "retention")
+        if ret_v.tag() != TAG_UNDEF {
+            var r = TerminalRetention { raw: ret_v }
+            r.invalidate()
+        }
+        var h = bt_gp(st.share(), "handle")
+        return bt_call_1(bt_gp(h.share(), "write"), h, bt_gp(st, "data"))
+    }
+    if op == "ag_signal" {
+        bt_require_agent_control(st.share())
+        var ret_v = bt_gp(st.share(), "retention")
+        if ret_v.tag() != TAG_UNDEF {
+            var r = TerminalRetention { raw: ret_v }
+            r.invalidate()
+        }
+        var h = bt_gp(st.share(), "handle")
+        return bt_call_1(bt_gp(h.share(), "signalForeground"), h, bt_gp(st, "sig"))
+    }
+    if op == "mark_lines" {
+        var raw = bt_gp(st.share(), "raw")
+        bt_require_screen(raw.share())
+        var active = vt_make_active_view(bt_gp(raw, "screen"))
+        var end_r = last_content_row(active.share()) + 1
+        var marked_type = bt_to_str(bt_gp(st.share(), "markedType"))
+        var marker = bt_gp(st, "marker")
+        var out = JsVal.of_object()
+        if bt_to_str(bt_gp(active.share(), "type")) != marked_type {
+            out.set_str("lines", render_lines(active, 0, end_r))
+            out.set_str("truncated", JsVal.of_bool(false))
+            return out
+        }
+        if bt_to_bool(bt_gp(marker.share(), "isDisposed")) {
+            out.set_str("lines", render_lines(active, 0, end_r))
+            out.set_str("truncated", JsVal.of_bool(true))
+            return out
+        }
+        var ml = bt_to_i32(bt_gp(marker, "line"))
+        out.set_str("lines", render_lines(active, ml, end_r))
+        out.set_str("truncated", JsVal.of_bool(false))
+        return out
+    }
+    if op == "mark_dispose" {
+        var m = bt_gp(st.share(), "marker")
+        m.set_str("isDisposed", JsVal.of_bool(true))
+        bt_remove_ref(bt_gp(bt_gp(st, "screen"), "markers"), m)
+        return JsVal.of_undefined()
+    }
+    if op == "act_state" {
+        return bt_gp(bt_arg(args, 0), "state")
+    }
+    if op == "js_changed" {
+        var wst = JsVal.of_object()
+        wst.set_str("raw", st)
+        wst.set_str("after", bt_arg(args, 0))
+        wst.set_str("signal", bt_arg(args, 1))
+        return bt_changed_step(wst)
+    }
+    if op == "js_agent_write" {
+        var t = BrowserTerminal { raw: st }
+        return t.agent_write(bt_to_str(bt_arg(args, 0)))
+    }
+    if op == "js_agent_signal" {
+        var t = BrowserTerminal { raw: st }
+        return t.agent_signal(bt_to_str(bt_arg(args, 0)))
+    }
+    if op == "js_drain" {
+        var t = BrowserTerminal { raw: st }
+        return t.drain()
+    }
+    if op == "js_read_screen" {
+        var t = BrowserTerminal { raw: st }
+        return t.read_screen(bt_arg(args, 0))
+    }
+    if op == "js_mark_screen" {
+        var t = BrowserTerminal { raw: st }
+        return t.mark_screen()
+    }
+    if op == "js_inspect_fg" {
+        var t = BrowserTerminal { raw: st }
+        return t.inspect_foreground()
+    }
+    return JsVal.of_undefined()
+}
+
+type BtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return bt_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Process lifetime independent of follower and component lifetimes (`BrowserTerminal`).
+pub type BrowserTerminal {
+    pub raw JsVal
+
+    static fn create(handle JsVal, info JsVal, scrollback int, max_buffered_bytes int, release JsVal) BrowserTerminal {
+        var cols = bt_to_i32(bt_gp(info.share(), "cols"))
+        var rows = bt_to_i32(bt_gp(info.share(), "rows"))
+        var scr = vt_create(cols, rows, scrollback)
+        var raw = JsVal.of_object()
+        raw.set_str("handle", handle.share())
+        raw.set_str("info", info)
+        raw.set_str("screen", scr)
+        raw.set_str("maxBufferedBytes", JsVal.of_int(max_buffered_bytes))
+        raw.set_str("release", release)
+        raw.set_str("followers", JsVal.of_array())
+        raw.set_str("sequence", JsVal.of_int(0))
+        raw.set_str("operations", promise_resolve(JsVal.of_undefined()))
+        raw.set_str("exited", JsVal.of_bool(false))
+        raw.set_str("closing", JsVal.of_undefined())
+        raw.set_str("screenDisposed", JsVal.of_bool(false))
+        raw.set_str("retention", JsVal.of_undefined())
+        raw.set_str("controller", JsVal.of_undefined())
+        raw.set_str("changes", JsVal.of_int(0))
+        raw.set_str("waiters", JsVal.of_array())
+        raw.set_str("stateListener", JsVal.of_undefined())
+        raw.set_str("pid", bt_gp(handle.share(), "pid"))
+        raw.set_str("revision", JsVal.of_int(0))
+        raw.set_str("changed", bt_mk_cb("js_changed", raw.share()))
+        raw.set_str("agentWrite", bt_mk_cb("js_agent_write", raw.share()))
+        raw.set_str("agentSignal", bt_mk_cb("js_agent_signal", raw.share()))
+        raw.set_str("drain", bt_mk_cb("js_drain", raw.share()))
+        raw.set_str("readScreen", bt_mk_cb("js_read_screen", raw.share()))
+        raw.set_str("markScreen", bt_mk_cb("js_mark_screen", raw.share()))
+        raw.set_str("inspectForeground", bt_mk_cb("js_inspect_fg", raw.share()))
+
+        // Start output consumption pump
+        var done_p = bt_gp(handle.share(), "done")
+        var outcome = promise_then(promise_resolve(done_p), bt_mk_cb("cons_done_ok", raw.share()), bt_mk_cb("cons_done_err", JsVal.of_undefined()))
+        var output = bt_gp(handle, "output")
+        var af = proxy_get(output.share(), JsKey.sym(sym_async_iterator()), output.share())
+        var out_it = output.share()
+        if af.tag() == TAG_FUNC {
+            out_it = bt_call_0(af, output)
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("raw", raw.share())
+        cst.set_str("iter", out_it)
+        cst.set_str("decoder", dec_new())
+        cst.set_str("outcome", outcome)
+        var drained = promise_then(bt_consume_pump(cst), bt_mk_cb("noop", JsVal.of_undefined()), bt_mk_cb("cons_catch", raw.share()))
+        raw.set_str("drained", drained)
+        return BrowserTerminal { raw: raw }
+    }
+
+    fn info() JsVal {
+        return bt_gp(.raw.share(), "info")
+    }
+
+    fn pid() int {
+        return bt_to_i32(bt_gp(bt_gp(.raw.share(), "handle"), "pid"))
+    }
+
+    fn revision() int {
+        return bt_to_i32(bt_gp(.raw.share(), "changes"))
+    }
+
+    fn screen_released() bool {
+        return bt_to_bool(bt_gp(.raw.share(), "screenDisposed"))
+    }
+
+    fn set_state_listener(listener JsVal) void {
+        .raw.set_str("stateListener", listener)
+    }
+
+    fn monitor(policy JsVal, closing_cb JsVal, closed_cb JsVal, failed_cb JsVal) void {
+        var mst = JsVal.of_object()
+        mst.set_str("raw", .raw.share())
+        mst.set_str("handle", bt_gp(.raw.share(), "handle"))
+        mst.set_str("closing", closing_cb)
+        mst.set_str("closed", closed_cb)
+        var ret = TerminalRetention.create(
+            policy,
+            bt_mk_cb("mon_inspect", mst.share()),
+            bt_mk_cb("mon_terminate", mst),
+            failed_cb,
+        )
+        .raw.set_str("retention", ret.raw)
+    }
+
+    fn retain(signal JsVal) JsVal {
+        var ret_v = bt_gp(.raw.share(), "retention")
+        if ret_v.tag() == TAG_UNDEF {
+            throw_js_val(new_error_with_stack("Terminal has not been committed", ""))
+        }
+        var r = TerminalRetention { raw: ret_v }
+        return r.retain(signal)
+    }
+
+    fn attach(input JsVal, limits JsVal, signal JsVal, input_window JsVal) JsVal {
+        var ost = JsVal.of_object()
+        ost.set_str("raw", .raw.share())
+        ost.set_str("input", input)
+        ost.set_str("limits", limits)
+        ost.set_str("signal", signal)
+        ost.set_str("inputWindow", input_window)
+        var iterable = JsVal.of_object()
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), bt_mk_cb("att_iter", ost))
+        return iterable
+    }
+
+    fn inspect_activity() JsVal {
+        var h = bt_gp(.raw.share(), "handle")
+        return promise_then(
+            promise_resolve(bt_call_0(bt_gp(h.share(), "inspectActivity"), h)),
+            bt_mk_cb("act_state", JsVal.of_undefined()),
+            JsVal.of_undefined(),
+        )
+    }
+
+    fn changed(after JsVal, signal JsVal) JsVal {
+        var wst = JsVal.of_object()
+        wst.set_str("raw", .raw.share())
+        wst.set_str("after", after)
+        wst.set_str("signal", signal)
+        return bt_changed_step(wst)
+    }
+
+    fn agent_write(data Str) JsVal {
+        var wst = JsVal.of_object()
+        wst.set_str("raw", .raw.share())
+        wst.set_str("handle", bt_gp(.raw.share(), "handle"))
+        wst.set_str("retention", bt_gp(.raw.share(), "retention"))
+        wst.set_str("exited", bt_gp(.raw.share(), "exited"))
+        wst.set_str("closing", bt_gp(.raw.share(), "closing"))
+        wst.set_str("info", bt_gp(.raw.share(), "info"))
+        wst.set_str("data", JsVal.of_str(data))
+        return bt_enqueue(.raw.share(), bt_mk_cb("ag_write", wst))
+    }
+
+    fn agent_signal(sig Str) JsVal {
+        var wst = JsVal.of_object()
+        wst.set_str("raw", .raw.share())
+        wst.set_str("handle", bt_gp(.raw.share(), "handle"))
+        wst.set_str("retention", bt_gp(.raw.share(), "retention"))
+        wst.set_str("exited", bt_gp(.raw.share(), "exited"))
+        wst.set_str("closing", bt_gp(.raw.share(), "closing"))
+        wst.set_str("info", bt_gp(.raw.share(), "info"))
+        wst.set_str("sig", JsVal.of_str(sig))
+        return bt_enqueue(.raw.share(), bt_mk_cb("ag_signal", wst))
+    }
+
+    fn inspect_foreground() JsVal {
+        var h = bt_gp(.raw.share(), "handle")
+        return bt_call_0(bt_gp(h.share(), "inspectForeground"), h)
+    }
+
+    fn drain() JsVal {
+        return bt_enqueue(.raw.share(), bt_mk_cb("noop", JsVal.of_undefined()))
+    }
+
+    fn read_screen(request JsVal) JsVal {
+        bt_require_screen(.raw.share())
+        var active = vt_make_active_view(bt_gp(.raw.share(), "screen"))
+        var end_r = last_content_row(active.share()) + 1
+        return page_lines(render_lines(active, 0, end_r), request)
+    }
+
+    fn mark_screen() JsVal {
+        bt_require_screen(.raw.share())
+        var scr = bt_gp(.raw.share(), "screen")
+        var active = vt_make_active_view(scr.share())
+        var start_r = cursor_line_start(active.share())
+        var marker = JsVal.of_object()
+        marker.set_str("line", JsVal.of_int(start_r))
+        marker.set_str("isDisposed", JsVal.of_bool(false))
+        bt_gp(scr.share(), "markers").arr_push(marker.share())
+        var mst = JsVal.of_object()
+        mst.set_str("raw", .raw.share())
+        mst.set_str("screen", scr)
+        mst.set_str("markedType", bt_gp(active, "type"))
+        mst.set_str("marker", marker)
+        var out = JsVal.of_object()
+        out.set_str("lines", bt_mk_cb("mark_lines", mst.share()))
+        out.set_str("dispose", bt_mk_cb("mark_dispose", mst))
+        return out
+    }
+
+    fn rename(title Str) void {
+        var info = bt_clone_with_kv(bt_gp(.raw.share(), "info"), "title", JsVal.of_str(title))
+        .raw.set_str("info", info)
+        bt_broadcast_state(.raw.share())
+    }
+
+    fn close() JsVal {
+        var ret_v = bt_gp(.raw.share(), "retention")
+        if ret_v.tag() != TAG_UNDEF {
+            var r = TerminalRetention { raw: ret_v }
+            return r.close()
+        }
+        return bt_close_process(.raw.share())
+    }
+
+    fn dispose() JsVal {
+        var ret_v = bt_gp(.raw.share(), "retention")
+        if ret_v.tag() != TAG_UNDEF {
+            var r = TerminalRetention { raw: ret_v }
+            return r.dispose()
+        }
+        return bt_close_process(.raw.share())
+    }
+}
