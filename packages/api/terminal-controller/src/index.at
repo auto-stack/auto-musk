@@ -790,7 +790,10 @@ fn tc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var agent = tc_arg(args, 0)
         var req = tc_arg(args, 1)
         var sig = tc_arg(args, 2)
-        tc_throw_if_aborted(tc_gp(tc_gp(this_arg.share(), "_lifetime"), "signal"))
+        var lt_sig = tc_gp(tc_gp(this_arg.share(), "_lifetime"), "signal")
+        if tc_is_aborted(lt_sig.share()) {
+            return promise_reject(tc_abort_reason(lt_sig))
+        }
         var id = tc_to_str(tc_gp(req.share(), "id"))
         if !tc_valid_id(id.clone()) {
             return promise_reject(new_error_with_stack("Invalid terminal identity", ""))
@@ -802,7 +805,7 @@ fn tc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         } catch m { derr = take_thrown_val(m); dt = true }
         if dt { return promise_reject(derr) }
         var owner = tc_owner(this_arg.share(), agent.share())
-        if tc_is_aborted(tc_gp(owner.share(), "lifetime").share()) {
+        if tc_is_aborted(tc_gp(tc_gp(owner.share(), "lifetime"), "signal")) {
             return promise_reject(tc_abort_reason(tc_gp(tc_gp(owner, "lifetime"), "signal")))
         }
         var ot = false
@@ -845,7 +848,10 @@ fn tc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var agent = tc_arg(args, 0)
         var req = tc_arg(args, 1)
         var sig = tc_arg(args, 2)
-        tc_throw_if_aborted(tc_gp(tc_gp(this_arg.share(), "_lifetime"), "signal"))
+        var lt_sig = tc_gp(tc_gp(this_arg.share(), "_lifetime"), "signal")
+        if tc_is_aborted(lt_sig.share()) {
+            return promise_reject(tc_abort_reason(lt_sig))
+        }
         var title = ""
         var tt = false
         var terr = JsVal.of_undefined()
@@ -1498,9 +1504,28 @@ fn tc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     if op == "rm_hist_done" {
         var res = tc_arg(args, 0)
         var ec = tc_gp(res.share(), "exitCode")
-        if ec.tag() != TAG_INT || ec.as_int() != 0 {
+        var ok = (ec.tag() == TAG_INT && ec.as_int() == 0) || (ec.tag() != TAG_INT && ec.is_finite_number() && ec.as_f64() == 0.0d)
+        if !ok {
+            var reason = ""
+            var sig = tc_gp(res, "signal")
+            if !is_nullable(ec.share()) {
+                if ec.tag() == TAG_INT {
+                    reason = ec.as_int().to(Str)
+                } else if ec.is_finite_number() {
+                    reason = ec.as_f64().to(Str)
+                } else if ec.tag() == TAG_STR {
+                    reason = ec.as_str()
+                } else {
+                    reason = "unknown"
+                }
+            } else if sig.tag() == TAG_STR {
+                reason = sig.as_str()
+            } else {
+                reason = "null"
+            }
             var det = JsVal.of_object()
             det.set_str("path", tc_gp(st.share(), "path"))
+            det.set_str("error", new_error_with_stack("rm ended with " + reason, ""))
             tc_log_warn(tc_gp(st, "inst"), "Agent terminal history cleanup failed", det)
         }
         return JsVal.of_undefined()

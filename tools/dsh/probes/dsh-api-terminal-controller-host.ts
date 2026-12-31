@@ -298,12 +298,17 @@ async function case4(): Promise<void> {
   }
   await h.write('ls\n')
   const sigPg = await h.signal('SIGINT')
+  const r0 = h.revision
+  spawned[0].out.push(new TextEncoder().encode('ok\r\n'))
+  await h.changed(r0, new AbortController().signal)
+  const revAdvanced = h.revision > r0
   emit(cid, 1, 'agent_open_limit_and_ops', {
     title: h.info.title,
     sandboxMode: h.info.sandboxMode,
     limitCode,
     sigPg,
     wroteLs: spawned[0].writes[0] === 'ls\n',
+    revAdvanced,
   })
 
   // Simulate user takeover via typed input, then agent write/close must refuse with user-control
