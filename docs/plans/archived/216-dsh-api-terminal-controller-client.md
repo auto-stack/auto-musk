@@ -1,6 +1,6 @@
 # PLAN-216 · `@deepseek-ai/dsh-api-terminal-controller` Client（第 3/3 片，8/16 文件，整包闭合 16/16）
 
-> 状态：实施中（2026-12-31） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-31，Round 2 `VERDICT: PASS`，`blocking_findings: 0`） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-api-terminal-controller`（Client 全部 8 份 `src/client/*.ts`，`scc_deferred_sources = []`，闭合整包 **16/16**）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-163~199` 物理隔离）
 
