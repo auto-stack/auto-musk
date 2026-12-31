@@ -1,0 +1,281 @@
+// Behavioral parity spec for PLAN-199 (`@deepseek-ai/dsh-sandbox-local`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_sandbox.index.SANDBOX_UNAVAILABLE
+use dsh_sandbox.index.sandbox_fs_reset
+use dsh_sandbox_local.profiles.bwrap_profile_args
+use dsh_sandbox_local.profiles.landlock_profile_args
+use dsh_sandbox_local.profiles.seatbelt_profile_args
+use dsh_sandbox_local.index.local_sandbox_provider_create
+use dsh_sandbox_local.index.sandbox_local_reset_host
+use dsh_sandbox_local.index.sandbox_local_set_host
+
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn json_esc(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 34 {
+            out = out + "\\\""
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_val(v JsVal) Str {
+    var t = v.tag()
+    if t == 0 { return "null" }
+    if t == 1 { return "null" }
+    if t == 2 {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 3 { return v.as_int().to(Str) }
+    if t == 4 { return "\"" + json_esc(v.as_str()) + "\"" }
+    if t == 5 {
+        var s = "["
+        var i = 0
+        while i < v.arr_len() {
+            if i > 0 { s = s + "," }
+            s = s + json_val(v.arr_get(i))
+            i = i + 1
+        }
+        return s + "]"
+    }
+    if t == 6 { return json_stringify_obj(v) }
+    return "null"
+}
+
+fn json_stringify_obj(obj JsVal) Str {
+    var keys = obj.own_enumerable_string_keys()
+    var s = "{"
+    var i = 0
+    while i < keys.len() {
+        if i > 0 { s = s + "," }
+        var k = keys.get(i).clone()
+        s = s + "\"" + json_esc(k.clone()) + "\":" + json_val(gp(obj.share(), k))
+        i = i + 1
+    }
+    return s + "}"
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + json_stringify_obj(fields))
+}
+
+fn dispatch(op Str, _st JsVal, _args List<JsVal>) JsVal {
+    if op == "probe_false" {
+        return JsVal.of_bool(false)
+    }
+    if op == "probe_partial" {
+        return JsVal.of_str("partial")
+    }
+    return JsVal.of_undefined()
+}
+
+type SlSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SlSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SlSpecCb { op: op, st: st })
+}
+
+fn try_create(cfg JsVal) bool {
+    var threw = false
+    try {
+        var _p = local_sandbox_provider_create(JsVal.of_object(), cfg)
+    } catch m {
+        var _e = take_thrown_val(m)
+        threw = true
+    }
+    return threw
+}
+
+fn make_cfg(rc JsVal, sigs JsVal, pt int) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("runnerCommand", rc)
+    c.set_str("runnerFailureSignatures", sigs)
+    c.set_str("probeTimeoutMs", JsVal.of_int(pt))
+    return c
+}
+
+fn case_1_profiles() void {
+    var c = "case_1_profiles"
+    sandbox_fs_reset(false, "/tmp")
+    var ro = JsVal.of_object()
+    ro.set_str("mode", JsVal.of_str("read-only"))
+    ro.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    var ww = JsVal.of_object()
+    ww.set_str("mode", JsVal.of_str("workspace-write"))
+    ww.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    var esc = JsVal.of_object()
+    esc.set_str("mode", JsVal.of_str("read-only"))
+    esc.set_str("workspaceRoot", JsVal.of_str("/a\"b\\c"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("bwrapRo", bwrap_profile_args(ro.share()))
+    f1.set_str("bwrapWw", bwrap_profile_args(ww.share()))
+    f1.set_str("landlockRo", landlock_profile_args(ro.share()))
+    f1.set_str("landlockWw", landlock_profile_args(ww))
+    emit(c, 1, "bwrap_and_landlock", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("seatbeltRo", seatbelt_profile_args(ro))
+    f2.set_str("seatbeltEscaped", seatbelt_profile_args(esc))
+    emit(c, 2, "seatbelt", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_config_and_override() void {
+    var c = "case_2_config_and_override"
+    var host = JsVal.of_object()
+    host.set_str("platform", JsVal.of_str("linux"))
+    sandbox_local_set_host(host)
+
+    var s1 = JsVal.of_array()
+    s1.arr_push(JsVal.of_str("err:"))
+    var sig_without_cmd = try_create(make_cfg(JsVal.of_array(), s1, 5000))
+
+    var rc2 = JsVal.of_array()
+    rc2.arr_push(JsVal.of_str("fake"))
+    var cmd_without_sig = try_create(make_cfg(rc2.share(), JsVal.of_array(), 5000))
+
+    var s3 = JsVal.of_array()
+    s3.arr_push(JsVal.of_str("bad\nsig"))
+    var multiline_sig = try_create(make_cfg(rc2, s3, 5000))
+
+    var zero_timeout = try_create(make_cfg(JsVal.of_array(), JsVal.of_array(), 0))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("sigWithoutCmd", JsVal.of_bool(sig_without_cmd))
+    f1.set_str("cmdWithoutSig", JsVal.of_bool(cmd_without_sig))
+    f1.set_str("multilineSig", JsVal.of_bool(multiline_sig))
+    f1.set_str("zeroTimeout", JsVal.of_bool(zero_timeout))
+    emit(c, 1, "config_validation", f1)
+
+    var rco = JsVal.of_array()
+    rco.arr_push(JsVal.of_str("custom-run"))
+    var sigo = JsVal.of_array()
+    sigo.arr_push(JsVal.of_str("custom-fail: "))
+    var prov = local_sandbox_provider_create(JsVal.of_object(), make_cfg(rco, sigo, 1000))
+
+    var argv = JsVal.of_array()
+    argv.arr_push(JsVal.of_str("echo"))
+    argv.arr_push(JsVal.of_str("hi"))
+    var ro = JsVal.of_object()
+    ro.set_str("mode", JsVal.of_str("read-only"))
+    ro.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    var ca = List<JsVal>.new()
+    ca.push(argv)
+    ca.push(ro)
+    var p = proxy_apply(gp(prov.share(), "confine"), prov, ca)
+    drain_microtasks()
+    var res = promise_value(p)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("argv", gp(res.share(), "argv"))
+    f2.set_str("enforcement", gp(res.share(), "enforcement"))
+    f2.set_str("denialSignatures", gp(res.share(), "denialSignatures"))
+    f2.set_str("runnerFailureRules", gp(res, "runnerFailureRules"))
+    emit(c, 2, "runner_override", f2)
+    sandbox_local_reset_host()
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_chain_and_fail_closed() void {
+    var c = "case_3_chain_and_fail_closed"
+    var ro = JsVal.of_object()
+    ro.set_str("mode", JsVal.of_str("read-only"))
+    ro.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    var argv = JsVal.of_array()
+    argv.arr_push(JsVal.of_str("ls"))
+
+    var pl = local_sandbox_provider_create(JsVal.of_object(), make_cfg(JsVal.of_array(), JsVal.of_array(), 1000))
+    var il = JsVal.of_object()
+    il.set_str("platform", JsVal.of_str("linux"))
+    il.set_str("probeBwrap", mk_cb("probe_false", JsVal.of_object()))
+    il.set_str("probeLandlock", mk_cb("probe_partial", JsVal.of_object()))
+    il.set_str("landlockLauncher", JsVal.of_str("/bin/landlock-run"))
+    pl.set_str("internals", il)
+    var ca1 = List<JsVal>.new()
+    ca1.push(argv.share())
+    ca1.push(ro.share())
+    var pr1 = proxy_apply(gp(pl.share(), "confine"), pl, ca1)
+    drain_microtasks()
+    var r1 = promise_value(pr1)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("argv", gp(r1.share(), "argv"))
+    f1.set_str("enforcement", gp(r1.share(), "enforcement"))
+    f1.set_str("denialSignatures", gp(r1, "denialSignatures"))
+    emit(c, 1, "linux_fallback_landlock", f1)
+
+    var pn = local_sandbox_provider_create(JsVal.of_object(), make_cfg(JsVal.of_array(), JsVal.of_array(), 1000))
+    var in_none = JsVal.of_object()
+    in_none.set_str("platform", JsVal.of_str("freebsd"))
+    pn.set_str("internals", in_none)
+    var ca2 = List<JsVal>.new()
+    ca2.push(argv)
+    ca2.push(ro)
+    var pr2 = proxy_apply(gp(pn.share(), "confine"), pn, ca2)
+    drain_microtasks()
+    var rejected = promise_state(pr2.share()) == 2
+    var code_matched = false
+    if rejected {
+        var err = promise_reason(pr2)
+        var cv = gp(err, "code")
+        code_matched = cv.tag() == TAG_STR && cv.as_str() == SANDBOX_UNAVAILABLE
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("isUnavailErr", JsVal.of_bool(rejected))
+    f2.set_str("codeMatched", JsVal.of_bool(code_matched))
+    emit(c, 2, "unavailable_fail_closed", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_profiles()
+    case_2_config_and_override()
+    case_3_chain_and_fail_closed()
+    print("ALL_SPEC_PASS|3")
+}

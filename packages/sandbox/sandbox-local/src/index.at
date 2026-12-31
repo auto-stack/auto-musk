@@ -1,0 +1,949 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-local` provider mirrored from
+// `packages/sandbox/sandbox-local/src/index.ts`
+// (blob af8dae004f3639134b8182075783a54f11cc241e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:child_process`, `node:fs`, `node:os`, `node:url`, and `process.platform` /
+// `process.execPath` are abstracted through an injectable pure-Auto host seam
+// (`sandbox_local_set_host` / `sandbox_local_reset_host`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.schema_array
+use schemastery.index.schema_natural
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_sandbox.index.canonical_path
+use dsh_sandbox.index.sandbox_preparation_error_create
+use dsh_sandbox.index.sandbox_unavailable_error_create
+use dsh_sandbox_windows_acl.index.acl_write_grant_create
+use dsh_sandbox_windows_acl.index.is_temp_root_inside_workspace
+use dsh_sandbox_windows_acl.index.register_acl_diagnosis_skill
+use dsh_sandbox_windows_acl.index.temp_write_sid
+use dsh_sandbox_windows_acl.index.workspace_write_sid
+use node_addon_system.index.LAUNCHER_BIN
+use node_addon_system.index.LAUNCHER_FAILURE_EXIT
+use node_addon_system.index.launcher_path
+use node_addon_system.index.probe
+use profiles.bwrap_profile_args
+use profiles.landlock_profile_args
+use profiles.seatbelt_profile_args
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+const WINDOWS_ACL_RUNNER_FAILURE_EXIT int = 127
+
+var _sl_host_box List<JsVal> = List<JsVal>.new()
+var _sl_config_box List<JsVal> = List<JsVal>.new()
+
+/// Type marker for plugin `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Type marker for `SandboxInternals`.
+pub type SandboxInternals {
+    pub raw JsVal
+}
+
+/// Type marker for `LocalSandboxProvider`.
+pub type LocalSandboxProvider {
+    pub js_val JsVal
+}
+
+/// Override host callbacks (`platform`, `tmpdir`, `execPath`, `sep`, `existsSync`, `mkdtempSync`, `rmSync`, `spawnSync`, `builtRunnerEntry`, `sourceRunnerEntry`, `sourceConfig`, `tsxApiUrl`).
+pub fn sandbox_local_set_host(host JsVal) void {
+    _sl_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _sl_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto `sandbox-local` host seam.
+pub fn sandbox_local_reset_host() void {
+    _sl_host_box = List<JsVal>.new()
+}
+
+/// Static plugin Config schema (`LocalSandboxProvider.Config`).
+pub fn local_sandbox_config_schema() JsVal {
+    if _sl_config_box.len() == 0 {
+        var dict = JsVal.of_object()
+        var rc_s = schema_array(schema_string().raw).default_val(JsVal.of_array())
+        var sig_s = schema_array(schema_string().raw).default_val(JsVal.of_array())
+        var pt_s = schema_natural().default_val(JsVal.of_int(5000))
+        dict.set_str("runnerCommand", rc_s.raw)
+        dict.set_str("runnerFailureSignatures", sig_s.raw)
+        dict.set_str("probeTimeoutMs", pt_s.raw)
+        _sl_config_box.push(schema_object(dict).raw)
+    }
+    return _sl_config_box.get(0).share()
+}
+
+fn sl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sl_host() JsVal {
+    if _sl_host_box.len() > 0 {
+        return _sl_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn sl_host_str(key Str, fallback Str) Str {
+    var v = sl_gp(sl_host(), key)
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn sl_tmpdir() Str {
+    var h = sl_host()
+    var fn_v = sl_gp(h.share(), "tmpdir")
+    if fn_v.tag() == TAG_FUNC {
+        var r = proxy_apply(fn_v, h, List<JsVal>.new())
+        if r.tag() == TAG_STR { return r.as_str() }
+    }
+    return "/tmp"
+}
+
+fn sl_exists(p Str) bool {
+    var h = sl_host()
+    var fn_v = sl_gp(h.share(), "existsSync")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(p))
+        var r = proxy_apply(fn_v, h, a)
+        return r.tag() == TAG_BOOL && r.as_bool()
+    }
+    return false
+}
+
+fn sl_mkdtemp(prefix Str) Str {
+    var h = sl_host()
+    var fn_v = sl_gp(h.share(), "mkdtempSync")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(prefix.clone()))
+        var r = proxy_apply(fn_v, h, a)
+        if r.tag() == TAG_STR { return r.as_str() }
+    }
+    return prefix + "1"
+}
+
+fn sl_join(a Str, b Str) Str {
+    var sep = sl_host_str("sep", "/")
+    if a.len() == 0 { return b }
+    var last = a.char_at(a.len() - 1).to_codepoint()
+    if last == 47 || last == 92 {
+        return a + b
+    }
+    return a + sep + b
+}
+
+fn sl_err_to_str(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var nm = sl_gp(err.share(), "name")
+        var mg = sl_gp(err, "message")
+        var ns = "Error"
+        if nm.tag() == TAG_STR { ns = nm.as_str() }
+        if mg.tag() == TAG_STR { return ns + ": " + mg.as_str() }
+        return ns
+    }
+    return "Error"
+}
+
+fn sl_make_agg(errors JsVal, msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("AggregateError"))
+    e.set_str("message", JsVal.of_str(msg))
+    e.set_str("errors", errors)
+    return e
+}
+
+fn sl_acl_prep_failure(step Str, err JsVal, cleanups JsVal) JsVal {
+    var failed = step + " failed"
+    if cleanups.arr_len() > 0 {
+        failed = step + " failed and its cleanup also failed"
+    }
+    var msg = "sandbox-local: windows-acl " + failed + ": " + sl_err_to_str(err.share()) + ". The command did not run; check that the current user can change permissions on the workspace and temp directories, or run with danger-full-access."
+    var cause = err.share()
+    if cleanups.arr_len() > 0 {
+        var all = JsVal.of_array()
+        all.arr_push(err)
+        var i = 0
+        while i < cleanups.arr_len() {
+            all.arr_push(cleanups.arr_get(i))
+            i = i + 1
+        }
+        cause = sl_make_agg(all, "sandbox-local windows-acl " + failed)
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause)
+    return sandbox_preparation_error_create(msg, "SANDBOX_PREPARATION_FAILED", opts)
+}
+
+fn sl_is_blank_or_multiline(s Str) bool {
+    var has_non_ws = false
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 10 || cp == 13 {
+            return true
+        }
+        if cp != 32 && cp != 9 {
+            has_non_ws = true
+        }
+        i = i + 1
+    }
+    return !has_non_ws
+}
+
+fn sl_assert_positive_finite(name Str, val JsVal) int {
+    var float_tag = JsVal.of_float(0.0d).tag()
+    if val.tag() == TAG_INT {
+        var iv = val.as_int()
+        if iv > 0 { return iv }
+    } else if val.tag() == float_tag {
+        var fv = val.as_f64()
+        if fv > 0.0d && fv - fv == 0.0d {
+            return fv.to(i64).to(int)
+        }
+    }
+    throw_plain_error("Error", "sandbox-local: " + name + " must be a positive finite number")
+    return 0
+}
+
+fn sl_arr_clone(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    if arr.tag() == TAG_ARRAY {
+        var i = 0
+        while i < arr.arr_len() {
+            out.arr_push(arr.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn sl_arr_append_all(dst JsVal, src JsVal) void {
+    if src.tag() == TAG_ARRAY {
+        var i = 0
+        while i < src.arr_len() {
+            dst.arr_push(src.arr_get(i))
+            i = i + 1
+        }
+    }
+}
+
+fn sl_arr_slice(src JsVal, start int) JsVal {
+    var out = JsVal.of_array()
+    if src.tag() == TAG_ARRAY {
+        var i = start
+        while i < src.arr_len() {
+            out.arr_push(src.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn sl_platform_chain(platform Str) JsVal {
+    var out = JsVal.of_array()
+    if platform == "linux" {
+        out.arr_push(JsVal.of_str("bwrap"))
+        out.arr_push(JsVal.of_str("landlock"))
+    } else if platform == "darwin" {
+        out.arr_push(JsVal.of_str("seatbelt"))
+    } else if platform == "win32" {
+        out.arr_push(JsVal.of_str("windows-acl"))
+    }
+    return out
+}
+
+fn sl_static_enforcement(runner Str) Str {
+    if runner == "windows-acl" {
+        return "partial"
+    }
+    return "full"
+}
+
+fn sl_denial_signatures(runner Str) JsVal {
+    var out = JsVal.of_array()
+    if runner == "bwrap" {
+        out.arr_push(JsVal.of_str("read-only file system"))
+    } else if runner == "landlock" {
+        out.arr_push(JsVal.of_str("permission denied"))
+    } else if runner == "seatbelt" {
+        out.arr_push(JsVal.of_str("operation not permitted"))
+    } else if runner == "windows-acl" {
+        out.arr_push(JsVal.of_str("access is denied"))
+        out.arr_push(JsVal.of_str("access to the path"))
+        out.arr_push(JsVal.of_str("permission denied"))
+        out.arr_push(JsVal.of_str("operation not permitted"))
+    } else {
+        out.arr_push(JsVal.of_str("read-only file system"))
+        out.arr_push(JsVal.of_str("permission denied"))
+    }
+    return out
+}
+
+fn sl_failure_rules(runner Str) JsVal {
+    var rules = JsVal.of_array()
+    var rule = JsVal.of_object()
+    var sigs = JsVal.of_array()
+    if runner == "bwrap" {
+        sigs.arr_push(JsVal.of_str("bwrap: "))
+        rule.set_str("fatalSignatures", sigs)
+    } else if runner == "landlock" {
+        var codes = JsVal.of_array()
+        codes.arr_push(JsVal.of_int(LAUNCHER_FAILURE_EXIT))
+        sigs.arr_push(JsVal.of_str(LAUNCHER_BIN + ": "))
+        var info = JsVal.of_array()
+        info.arr_push(JsVal.of_str(LAUNCHER_BIN + ": partial enforcement (older Landlock ABI)"))
+        rule.set_str("allowedExitCodes", codes)
+        rule.set_str("fatalSignatures", sigs)
+        rule.set_str("informationalLines", info)
+    } else if runner == "seatbelt" {
+        sigs.arr_push(JsVal.of_str("sandbox-exec: "))
+        rule.set_str("fatalSignatures", sigs)
+    } else if runner == "windows-acl" {
+        var codes2 = JsVal.of_array()
+        codes2.arr_push(JsVal.of_int(WINDOWS_ACL_RUNNER_FAILURE_EXIT))
+        sigs.arr_push(JsVal.of_str("windows-acl-run: "))
+        rule.set_str("allowedExitCodes", codes2)
+        rule.set_str("fatalSignatures", sigs)
+    }
+    rules.arr_push(rule)
+    return rules
+}
+
+fn sl_default_spawn_ok(program Str, argv JsVal, timeout_ms int) bool {
+    var h = sl_host()
+    var sp_fn = sl_gp(h.share(), "spawnSync")
+    if sp_fn.tag() != TAG_FUNC {
+        return false
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("timeout", JsVal.of_int(timeout_ms))
+    opts.set_str("stdio", JsVal.of_str("ignore"))
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(program))
+    a.push(argv)
+    a.push(opts)
+    var res = proxy_apply(sp_fn, h, a)
+    if res.tag() != TAG_OBJECT {
+        return false
+    }
+    var st_v = sl_gp(res, "status")
+    return st_v.tag() == TAG_INT && st_v.as_int() == 0
+}
+
+fn sl_win_acl_invocation(internals JsVal) JsVal {
+    var ov = sl_gp(internals.share(), "windowsAclRunnerArgs")
+    if ov.tag() == TAG_ARRAY {
+        return ov
+    }
+    var exec_path = sl_host_str("execPath", "node")
+    var built_v = sl_gp(internals, "windowsAclRunnerEntry")
+    var built = ""
+    if built_v.tag() == TAG_STR {
+        built = built_v.as_str()
+    } else {
+        built = sl_host_str("builtRunnerEntry", "")
+    }
+    var out = JsVal.of_array()
+    if built.len() > 0 && sl_exists(built.clone()) {
+        out.arr_push(JsVal.of_str(exec_path))
+        out.arr_push(JsVal.of_str(built))
+        return out
+    }
+    var src_entry = sl_host_str("sourceRunnerEntry", "runner.ts")
+    var src_cfg = sl_host_str("sourceConfig", "tsconfig.base.json")
+    var reg = "import { register } from \"tsx/esm/api\"; register({ tsconfig: \"" + src_cfg + "\" });"
+    out.arr_push(JsVal.of_str(exec_path))
+    out.arr_push(JsVal.of_str("--import"))
+    out.arr_push(JsVal.of_str("data:text/javascript," + reg))
+    out.arr_push(JsVal.of_str(src_entry))
+    return out
+}
+
+fn sl_probe_runner(runner Str, internals JsVal, timeout_ms int) Str {
+    if runner == "bwrap" {
+        var pb = sl_gp(internals, "probeBwrap")
+        if pb.tag() == TAG_FUNC {
+            var r = proxy_apply(pb, JsVal.of_undefined(), List<JsVal>.new())
+            if r.tag() == TAG_BOOL && r.as_bool() { return "full" }
+            return "unusable"
+        }
+        var ro = JsVal.of_object()
+        ro.set_str("mode", JsVal.of_str("read-only"))
+        ro.set_str("workspaceRoot", JsVal.of_str("/"))
+        var av = bwrap_profile_args(ro)
+        av.arr_push(JsVal.of_str("--"))
+        av.arr_push(JsVal.of_str("true"))
+        if sl_default_spawn_ok("bwrap", av, timeout_ms) { return "full" }
+        return "unusable"
+    }
+    if runner == "landlock" {
+        var ll_v = sl_gp(internals.share(), "landlockLauncher")
+        var launcher = ""
+        if ll_v.tag() == TAG_STR {
+            launcher = ll_v.as_str()
+        } else {
+            launcher = launcher_path(JsVal.of_undefined())
+        }
+        var pl = sl_gp(internals, "probeLandlock")
+        if pl.tag() == TAG_FUNC {
+            var la = List<JsVal>.new()
+            la.push(JsVal.of_str(launcher))
+            var lr = proxy_apply(pl, JsVal.of_undefined(), la)
+            if lr.tag() == TAG_STR { return lr.as_str() }
+            return "unusable"
+        }
+        var popts = JsVal.of_object()
+        popts.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+        return probe(launcher, popts)
+    }
+    if runner == "seatbelt" {
+        var se_v = sl_gp(internals.share(), "seatbeltExec")
+        var exec_s = "sandbox-exec"
+        if se_v.tag() == TAG_STR { exec_s = se_v.as_str() }
+        var ps = sl_gp(internals, "probeSeatbelt")
+        if ps.tag() == TAG_FUNC {
+            var sa = List<JsVal>.new()
+            sa.push(JsVal.of_str(exec_s))
+            var sr = proxy_apply(ps, JsVal.of_undefined(), sa)
+            if sr.tag() == TAG_BOOL && sr.as_bool() { return "full" }
+            return "unusable"
+        }
+        var sro = JsVal.of_object()
+        sro.set_str("mode", JsVal.of_str("read-only"))
+        sro.set_str("workspaceRoot", JsVal.of_str("/"))
+        var sav = seatbelt_profile_args(sro)
+        sav.arr_push(JsVal.of_str("--"))
+        sav.arr_push(JsVal.of_str("true"))
+        if sl_default_spawn_ok(exec_s, sav, timeout_ms) { return "full" }
+        return "unusable"
+    }
+    if runner == "windows-acl" {
+        var pw = sl_gp(internals.share(), "probeWindowsAcl")
+        if pw.tag() == TAG_FUNC {
+            var wr = proxy_apply(pw, JsVal.of_undefined(), List<JsVal>.new())
+            if wr.tag() == TAG_BOOL && wr.as_bool() { return "partial" }
+            return "unusable"
+        }
+        var inv = sl_win_acl_invocation(internals)
+        if inv.arr_len() == 0 { return "unusable" }
+        var prog_v = inv.arr_get(0)
+        if prog_v.tag() != TAG_STR { return "unusable" }
+        var wav = sl_arr_slice(inv, 1)
+        wav.arr_push(JsVal.of_str("--workspace"))
+        wav.arr_push(JsVal.of_str(sl_tmpdir()))
+        wav.arr_push(JsVal.of_str("--temp"))
+        wav.arr_push(JsVal.of_str(sl_tmpdir()))
+        wav.arr_push(JsVal.of_str("--mode"))
+        wav.arr_push(JsVal.of_str("read-only"))
+        wav.arr_push(JsVal.of_str("--"))
+        wav.arr_push(JsVal.of_str("cmd"))
+        wav.arr_push(JsVal.of_str("/c"))
+        wav.arr_push(JsVal.of_str("exit"))
+        wav.arr_push(JsVal.of_str("0"))
+        if sl_default_spawn_ok(prog_v.as_str(), wav, timeout_ms) { return "partial" }
+        return "unusable"
+    }
+    return "unusable"
+}
+
+fn sl_select_runner(st JsVal, inst JsVal, mode Str) JsVal {
+    var cached = sl_gp(st.share(), "selectedRunner")
+    if cached.tag() == TAG_UNDEF {
+        var internals = sl_gp(inst, "internals")
+        if internals.tag() != TAG_OBJECT { internals = JsVal.of_object() }
+        var chain = sl_gp(internals.share(), "chain")
+        if chain.tag() != TAG_ARRAY {
+            var plat_v = sl_gp(internals.share(), "platform")
+            var plat = sl_host_str("platform", "win32")
+            if plat_v.tag() == TAG_STR { plat = plat_v.as_str() }
+            chain = sl_platform_chain(plat)
+        }
+        var clen = chain.arr_len()
+        if clen == 0 {
+            cached = JsVal.of_str("unavailable")
+        } else if clen == 1 {
+            var sole = chain.arr_get(0).as_str()
+            var sel1 = JsVal.of_object()
+            sel1.set_str("runner", JsVal.of_str(sole.clone()))
+            sel1.set_str("enforcement", JsVal.of_str(sl_static_enforcement(sole)))
+            cached = sel1
+        } else {
+            var timeout_ms = sl_gp(st.share(), "probeTimeoutMs").as_int()
+            var found = false
+            var i = 0
+            while i < clen {
+                var rname = chain.arr_get(i).as_str()
+                var enf = sl_probe_runner(rname.clone(), internals.share(), timeout_ms)
+                if enf != "unusable" {
+                    var sel2 = JsVal.of_object()
+                    sel2.set_str("runner", JsVal.of_str(rname))
+                    sel2.set_str("enforcement", JsVal.of_str(enf))
+                    cached = sel2
+                    found = true
+                    break
+                }
+                i = i + 1
+            }
+            if !found {
+                cached = JsVal.of_str("unavailable")
+            }
+        }
+        st.set_str("selectedRunner", cached.share())
+    }
+    if cached.tag() == TAG_STR && cached.as_str() == "unavailable" {
+        throw_js_val(sandbox_unavailable_error_create(mode, JsVal.of_undefined()))
+    }
+    return cached
+}
+
+fn sl_remove_temp_dir(inst JsVal, dir Str) void {
+    var internals = sl_gp(inst, "internals")
+    var rm_fn = sl_gp(internals.share(), "rmTempDir")
+    if rm_fn.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(dir))
+        var _r = proxy_apply(rm_fn, JsVal.of_undefined(), a)
+        return
+    }
+    var h = sl_host()
+    var hrm = sl_gp(h.share(), "rmSync")
+    if hrm.tag() == TAG_FUNC {
+        var ha = List<JsVal>.new()
+        ha.push(JsVal.of_str(dir))
+        var opts = JsVal.of_object()
+        opts.set_str("recursive", JsVal.of_bool(true))
+        opts.set_str("force", JsVal.of_bool(true))
+        ha.push(opts)
+        var _hr = proxy_apply(hrm, h, ha)
+    }
+}
+
+fn sl_materialize_acl_grant(st JsVal, inst JsVal, session_id Str, ws_root Str) JsVal {
+    var temp_root = sl_tmpdir()
+    var inside = false
+    var threw_in = false
+    var err_in = JsVal.of_undefined()
+    try {
+        inside = is_temp_root_inside_workspace(ws_root.clone(), temp_root.clone())
+    } catch m {
+        threw_in = true
+        err_in = take_thrown_val(m)
+    }
+    if threw_in {
+        throw_js_val(sl_acl_prep_failure("workspace and temp directory resolution", err_in, JsVal.of_array()))
+    }
+    if inside {
+        var msg = "sandbox-local: windows-acl temp root must be outside the workspace: workspace=" + ws_root + "; temp=" + temp_root + ". A private temp directory there would inherit the workspace grant, so the command did not run. Set TEMP and TMP to a directory outside the workspace, or open a workspace that does not contain the temp directory."
+        throw_js_val(sandbox_preparation_error_create(msg, "SANDBOX_INVALID_TEMP_ROOT", JsVal.of_undefined()))
+    }
+    var ws_grants = sl_gp(st.share(), "workspaceGrants")
+    var w_sid = workspace_write_sid(ws_root.clone())
+    if sl_gp(ws_grants.share(), ws_root.clone()).tag() == TAG_UNDEF {
+        var wg = JsVal.of_undefined()
+        var threw_wc = false
+        var err_wc = JsVal.of_undefined()
+        try {
+            wg = acl_write_grant_create(w_sid, JsVal.of_undefined())
+        } catch m {
+            threw_wc = true
+            err_wc = take_thrown_val(m)
+        }
+        if threw_wc {
+            throw_js_val(sl_acl_prep_failure("workspace grant", err_wc, JsVal.of_array()))
+        }
+        var threw_wa = false
+        var err_wa = JsVal.of_undefined()
+        try {
+            var add_args = List<JsVal>.new()
+            add_args.push(JsVal.of_str(ws_root.clone()))
+            add_args.push(JsVal.of_bool(true))
+            var _wa = proxy_apply(sl_gp(wg.share(), "add"), wg.share(), add_args)
+        } catch m {
+            threw_wa = true
+            err_wa = take_thrown_val(m)
+        }
+        if threw_wa {
+            var w_clean = JsVal.of_array()
+            try {
+                var _wd = proxy_apply(sl_gp(wg.share(), "dispose"), wg, List<JsVal>.new())
+            } catch m2 {
+                w_clean.arr_push(take_thrown_val(m2))
+            }
+            throw_js_val(sl_acl_prep_failure("workspace grant", err_wa, w_clean))
+        }
+        ws_grants.set_str(ws_root.clone(), wg)
+    }
+    var cap_key = session_id + "\u0000" + ws_root
+    var temp_caps = sl_gp(st, "tempCapabilities")
+    var existing = sl_gp(temp_caps.share(), cap_key.clone())
+    if existing.tag() == TAG_OBJECT {
+        return existing
+    }
+    var temp_dir = ""
+    var threw_td = false
+    var err_td = JsVal.of_undefined()
+    try {
+        temp_dir = sl_mkdtemp(sl_join(temp_root, "dsh-"))
+    } catch m {
+        threw_td = true
+        err_td = take_thrown_val(m)
+    }
+    if threw_td {
+        throw_js_val(sl_acl_prep_failure("private temp directory creation", err_td, JsVal.of_array()))
+    }
+    var t_sid = temp_write_sid(temp_dir.clone())
+    var tg = JsVal.of_undefined()
+    var threw_tg = false
+    var err_tg = JsVal.of_undefined()
+    try {
+        tg = acl_write_grant_create(t_sid.clone(), JsVal.of_undefined())
+        var t_args = List<JsVal>.new()
+        t_args.push(JsVal.of_str(temp_dir.clone()))
+        var _ta = proxy_apply(sl_gp(tg.share(), "add"), tg.share(), t_args)
+    } catch m {
+        threw_tg = true
+        err_tg = take_thrown_val(m)
+    }
+    if threw_tg {
+        var t_clean = JsVal.of_array()
+        if tg.tag() == TAG_OBJECT {
+            try {
+                var _td = proxy_apply(sl_gp(tg.share(), "dispose"), tg, List<JsVal>.new())
+            } catch m2 {
+                t_clean.arr_push(take_thrown_val(m2))
+            }
+        }
+        try {
+            sl_remove_temp_dir(inst, temp_dir)
+        } catch m3 {
+            t_clean.arr_push(take_thrown_val(m3))
+        }
+        throw_js_val(sl_acl_prep_failure("private temp grant", err_tg, t_clean))
+    }
+    var cap = JsVal.of_object()
+    cap.set_str("dir", JsVal.of_str(temp_dir))
+    cap.set_str("writeSid", JsVal.of_str(t_sid))
+    cap.set_str("grant", tg)
+    temp_caps.set_str(cap_key, cap.share())
+    return cap
+}
+
+fn sl_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "revoke_acl_grants" {
+        var ws_grants = sl_gp(st.share(), "workspaceGrants")
+        var temp_caps = sl_gp(st.share(), "tempCapabilities")
+        var wkeys = ws_grants.own_enumerable_string_keys()
+        var tkeys = temp_caps.own_enumerable_string_keys()
+        if wkeys.len() == 0 && tkeys.len() == 0 {
+            return JsVal.of_undefined()
+        }
+        var inst = sl_gp(st.share(), "inst")
+        var failures = JsVal.of_array()
+        var wi = 0
+        while wi < wkeys.len() {
+            var wk = wkeys.get(wi).clone()
+            var wg = sl_gp(ws_grants.share(), wk)
+            try {
+                var _d = proxy_apply(sl_gp(wg.share(), "dispose"), wg, List<JsVal>.new())
+            } catch m {
+                failures.arr_push(take_thrown_val(m))
+            }
+            wi = wi + 1
+        }
+        var ti = 0
+        while ti < tkeys.len() {
+            var tk = tkeys.get(ti).clone()
+            var cap = sl_gp(temp_caps.share(), tk)
+            var tg = sl_gp(cap, "grant")
+            try {
+                var _d2 = proxy_apply(sl_gp(tg.share(), "dispose"), tg, List<JsVal>.new())
+            } catch m {
+                failures.arr_push(take_thrown_val(m))
+            }
+            ti = ti + 1
+        }
+        var ti2 = 0
+        while ti2 < tkeys.len() {
+            var tk2 = tkeys.get(ti2).clone()
+            var cap2 = sl_gp(temp_caps.share(), tk2)
+            var dir_v = sl_gp(cap2, "dir")
+            if dir_v.tag() == TAG_STR {
+                try {
+                    sl_remove_temp_dir(inst.share(), dir_v.as_str())
+                } catch m {
+                    failures.arr_push(take_thrown_val(m))
+                }
+            }
+            ti2 = ti2 + 1
+        }
+        st.set_str("workspaceGrants", JsVal.of_object())
+        st.set_str("tempCapabilities", JsVal.of_object())
+        if failures.arr_len() > 0 {
+            var ctx = sl_gp(st, "ctx")
+            var logger = sl_gp(ctx, "logger")
+            var warn_fn = sl_gp(logger.share(), "warn")
+            if warn_fn.tag() == TAG_FUNC {
+                var cnt = failures.arr_len()
+                var wa = List<JsVal>.new()
+                wa.push(JsVal.of_str("sandbox-local: windows-acl grant cleanup completed with " + cnt.to(Str) + " failure(s)"))
+                var _w0 = proxy_apply(warn_fn.share(), logger.share(), wa)
+                var fi = 0
+                while fi < failures.arr_len() {
+                    var fa = List<JsVal>.new()
+                    fa.push(failures.arr_get(fi))
+                    var _wf = proxy_apply(warn_fn.share(), logger.share(), fa)
+                    fi = fi + 1
+                }
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        return sl_mk_cb("revoke_acl_grants", st)
+    }
+    if op == "inject_skills" {
+        if args.len() > 0 {
+            register_acl_diagnosis_skill(args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "confine" {
+        var threw_c = false
+        var err_c = JsVal.of_undefined()
+        var out_c = JsVal.of_undefined()
+        try {
+            var argv = JsVal.of_array()
+            if args.len() > 0 { argv = args.get(0).share() }
+            var policy_in = JsVal.of_object()
+            if args.len() > 1 { policy_in = args.get(1).share() }
+            if args.len() > 2 {
+                var sig = args.get(2).share()
+                var tfn = sl_gp(sig.share(), "throwIfAborted")
+                if tfn.tag() == TAG_FUNC {
+                    var _ab = proxy_apply(tfn, sig, List<JsVal>.new())
+                }
+            }
+            var mode_v = sl_gp(policy_in.share(), "mode")
+            var mode = "read-only"
+            if mode_v.tag() == TAG_STR { mode = mode_v.as_str() }
+            var ws_in = sl_gp(policy_in.share(), "workspaceRoot")
+            var ws_s = "/"
+            if ws_in.tag() == TAG_STR { ws_s = ws_in.as_str() }
+            var ws_canon = canonical_path(ws_s)
+            var policy = JsVal.of_object()
+            var pkeys = policy_in.own_enumerable_string_keys()
+            var pi = 0
+            while pi < pkeys.len() {
+                var pk = pkeys.get(pi).clone()
+                policy.set_str(pk.clone(), sl_gp(policy_in.share(), pk))
+                pi = pi + 1
+            }
+            policy.set_str("workspaceRoot", JsVal.of_str(ws_canon.clone()))
+            policy.set_str("mode", JsVal.of_str(mode.clone()))
+
+            var rc = sl_gp(st.share(), "runnerCommand")
+            if rc.tag() == TAG_ARRAY {
+                var wrapped = sl_arr_clone(rc)
+                sl_arr_append_all(wrapped.share(), bwrap_profile_args(policy))
+                wrapped.arr_push(JsVal.of_str("--"))
+                sl_arr_append_all(wrapped.share(), argv)
+                var rule_o = JsVal.of_object()
+                rule_o.set_str("fatalSignatures", sl_gp(st, "configuredRunnerFailureSignatures"))
+                var rules_a = JsVal.of_array()
+                rules_a.arr_push(rule_o)
+                var res_rc = JsVal.of_object()
+                res_rc.set_str("argv", wrapped)
+                res_rc.set_str("enforcement", JsVal.of_str("full"))
+                res_rc.set_str("denialSignatures", sl_denial_signatures("runnerCommand"))
+                res_rc.set_str("runnerFailureRules", rules_a)
+                out_c = res_rc
+            } else {
+                var inst = sl_gp(st.share(), "inst")
+                var selected = sl_select_runner(st.share(), inst.share(), mode.clone())
+                var rname = sl_gp(selected.share(), "runner").as_str()
+                var enf = sl_gp(selected, "enforcement").as_str()
+                var internals = sl_gp(inst.share(), "internals")
+                if internals.tag() != TAG_OBJECT { internals = JsVal.of_object() }
+                var runner_argv = JsVal.of_array()
+                if rname == "bwrap" {
+                    runner_argv.arr_push(JsVal.of_str("bwrap"))
+                    sl_arr_append_all(runner_argv.share(), bwrap_profile_args(policy))
+                } else if rname == "landlock" {
+                    var ll_v = sl_gp(internals, "landlockLauncher")
+                    var launcher = ""
+                    if ll_v.tag() == TAG_STR {
+                        launcher = ll_v.as_str()
+                    } else {
+                        launcher = launcher_path(JsVal.of_undefined())
+                    }
+                    runner_argv.arr_push(JsVal.of_str(launcher))
+                    sl_arr_append_all(runner_argv.share(), landlock_profile_args(policy))
+                } else if rname == "seatbelt" {
+                    var se_v = sl_gp(internals, "seatbeltExec")
+                    var sexec = "sandbox-exec"
+                    if se_v.tag() == TAG_STR { sexec = se_v.as_str() }
+                    runner_argv.arr_push(JsVal.of_str(sexec))
+                    sl_arr_append_all(runner_argv.share(), seatbelt_profile_args(policy))
+                } else if rname == "windows-acl" {
+                    sl_arr_append_all(runner_argv.share(), sl_win_acl_invocation(internals))
+                    var sid_v = sl_gp(policy.share(), "sessionId")
+                    if sid_v.tag() == TAG_UNDEF || mode == "read-only" {
+                        runner_argv.arr_push(JsVal.of_str("--workspace"))
+                        runner_argv.arr_push(JsVal.of_str(ws_canon))
+                        runner_argv.arr_push(JsVal.of_str("--temp"))
+                        runner_argv.arr_push(JsVal.of_str(sl_tmpdir()))
+                        runner_argv.arr_push(JsVal.of_str("--mode"))
+                        runner_argv.arr_push(JsVal.of_str(mode))
+                    } else {
+                        var sid_s = ""
+                        if sid_v.tag() == TAG_STR { sid_s = sid_v.as_str() }
+                        var cap = sl_materialize_acl_grant(st, inst, sid_s, ws_canon.clone())
+                        runner_argv.arr_push(JsVal.of_str("--workspace"))
+                        runner_argv.arr_push(JsVal.of_str(ws_canon.clone()))
+                        runner_argv.arr_push(JsVal.of_str("--temp"))
+                        runner_argv.arr_push(sl_gp(cap.share(), "dir"))
+                        runner_argv.arr_push(JsVal.of_str("--mode"))
+                        runner_argv.arr_push(JsVal.of_str(mode))
+                        runner_argv.arr_push(JsVal.of_str("--write-sid"))
+                        runner_argv.arr_push(JsVal.of_str(workspace_write_sid(ws_canon)))
+                        runner_argv.arr_push(JsVal.of_str("--temp-write-sid"))
+                        runner_argv.arr_push(sl_gp(cap, "writeSid"))
+                    }
+                }
+                runner_argv.arr_push(JsVal.of_str("--"))
+                sl_arr_append_all(runner_argv.share(), argv)
+                var res_sel = JsVal.of_object()
+                res_sel.set_str("argv", runner_argv)
+                res_sel.set_str("enforcement", JsVal.of_str(enf))
+                res_sel.set_str("denialSignatures", sl_denial_signatures(rname.clone()))
+                res_sel.set_str("runnerFailureRules", sl_failure_rules(rname))
+                out_c = res_sel
+            }
+        } catch m {
+            threw_c = true
+            err_c = take_thrown_val(m)
+        }
+        if threw_c {
+            return promise_reject(err_c)
+        }
+        return promise_resolve(out_c)
+    }
+    return JsVal.of_undefined()
+}
+
+type SlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sl_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SlCb { op: op, st: st })
+}
+
+/// Construct and register `LocalSandboxProvider` on `ctx` (`new LocalSandboxProvider(ctx, config)`).
+pub fn local_sandbox_provider_create(ctx JsVal, config JsVal) JsVal {
+    var rc_in = sl_gp(config.share(), "runnerCommand")
+    var rc = JsVal.of_array()
+    if rc_in.tag() == TAG_ARRAY { rc = rc_in }
+    var sigs_in = sl_gp(config.share(), "runnerFailureSignatures")
+    var sigs = JsVal.of_array()
+    if sigs_in.tag() == TAG_ARRAY { sigs = sigs_in }
+
+    if rc.arr_len() == 0 && sigs.arr_len() > 0 {
+        throw_plain_error("Error", "sandbox-local: runnerFailureSignatures requires runnerCommand")
+    }
+    if rc.arr_len() > 0 && sigs.arr_len() == 0 {
+        throw_plain_error("Error", "sandbox-local: runnerCommand requires at least one runnerFailureSignatures entry")
+    }
+    var si = 0
+    while si < sigs.arr_len() {
+        var sv = sigs.arr_get(si)
+        if sv.tag() != TAG_STR || sl_is_blank_or_multiline(sv.as_str()) {
+            throw_plain_error("Error", "sandbox-local: runnerFailureSignatures entries must be non-empty single-line strings")
+        }
+        si = si + 1
+    }
+    var pt_v = sl_gp(config, "probeTimeoutMs")
+    var pt = 5000
+    if pt_v.tag() != TAG_UNDEF {
+        pt = sl_assert_positive_finite("probeTimeoutMs", pt_v)
+    }
+
+    var inst = JsVal.of_object()
+    var ctx_obj = ctx.share()
+    inst.set_str("internals", JsVal.of_object())
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_obj.share())
+    st.set_str("inst", inst.share())
+    if rc.arr_len() > 0 {
+        st.set_str("runnerCommand", rc.share())
+    } else {
+        st.set_str("runnerCommand", JsVal.of_undefined())
+    }
+    st.set_str("configuredRunnerFailureSignatures", sigs)
+    st.set_str("probeTimeoutMs", JsVal.of_int(pt))
+    st.set_str("selectedRunner", JsVal.of_undefined())
+    st.set_str("workspaceGrants", JsVal.of_object())
+    st.set_str("tempCapabilities", JsVal.of_object())
+
+    inst.set_str("confine", sl_mk_cb("confine", st.share()))
+
+    var ef_fn = sl_gp(ctx_obj.share(), "effect")
+    if ef_fn.tag() == TAG_FUNC {
+        var ea = List<JsVal>.new()
+        ea.push(sl_mk_cb("effect_setup", st.share()))
+        var _e = proxy_apply(ef_fn, ctx_obj.share(), ea)
+    }
+    if sl_host_str("platform", "win32") == "win32" && rc.arr_len() == 0 {
+        var inj_fn = sl_gp(ctx_obj.share(), "inject")
+        if inj_fn.tag() == TAG_FUNC {
+            var deps = JsVal.of_array()
+            deps.arr_push(JsVal.of_str("skills"))
+            var ia = List<JsVal>.new()
+            ia.push(deps)
+            ia.push(sl_mk_cb("inject_skills", st))
+            var _i = proxy_apply(inj_fn, ctx_obj, ia)
+        }
+    }
+    return inst
+}

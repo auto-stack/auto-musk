@@ -1,0 +1,117 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-local/profiles` mirrored from
+// `packages/sandbox/sandbox-local/src/profiles.ts`
+// (blob 214c7ee5e91cdfe652f946c4305afd777898016d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use dsh_sandbox.index.workspace_writable_roots
+use dsh_sandbox.index.writable_roots
+use node_addon_system.index.grant_args
+
+const TAG_STR int = 4
+
+fn pf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pf_mode(policy JsVal) Str {
+    var m = pf_gp(policy, "mode")
+    if m.tag() == TAG_STR {
+        return m.as_str()
+    }
+    return "read-only"
+}
+
+fn sbpl_string(path Str) Str {
+    var out = "\""
+    var i = 0
+    while i < path.len() {
+        var cp = path.char_at(i).to_codepoint()
+        if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 34 {
+            out = out + "\\\""
+        } else {
+            out = out + path.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+/// Build the bwrap profile arguments for one file-effect policy (`bwrapProfileArgs`).
+pub fn bwrap_profile_args(policy JsVal) JsVal {
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("--ro-bind"))
+    args.arr_push(JsVal.of_str("/"))
+    args.arr_push(JsVal.of_str("/"))
+    args.arr_push(JsVal.of_str("--dev"))
+    args.arr_push(JsVal.of_str("/dev"))
+    args.arr_push(JsVal.of_str("--unshare-pid"))
+    args.arr_push(JsVal.of_str("--proc"))
+    args.arr_push(JsVal.of_str("/proc"))
+    args.arr_push(JsVal.of_str("--die-with-parent"))
+    if pf_mode(policy.share()) == "workspace-write" {
+        args.arr_push(JsVal.of_str("--tmpfs"))
+        args.arr_push(JsVal.of_str("/tmp"))
+        var roots = workspace_writable_roots(policy)
+        var i = 0
+        while i < roots.arr_len() {
+            var r = roots.arr_get(i)
+            args.arr_push(JsVal.of_str("--bind"))
+            args.arr_push(r.share())
+            args.arr_push(r)
+            i = i + 1
+        }
+    }
+    return args
+}
+
+/// Build the Landlock launcher grants for one file-effect policy (`landlockProfileArgs`).
+pub fn landlock_profile_args(policy JsVal) JsVal {
+    var rw = JsVal.of_array()
+    rw.arr_push(JsVal.of_str("/dev/null"))
+    if pf_mode(policy.share()) == "workspace-write" {
+        rw.arr_push(JsVal.of_str("/tmp"))
+        var roots = workspace_writable_roots(policy)
+        var i = 0
+        while i < roots.arr_len() {
+            rw.arr_push(roots.arr_get(i))
+            i = i + 1
+        }
+    }
+    var ro = JsVal.of_array()
+    ro.arr_push(JsVal.of_str("/"))
+    var grants = JsVal.of_object()
+    grants.set_str("readOnly", ro)
+    grants.set_str("readWrite", rw)
+    return grant_args(grants)
+}
+
+/// Build the sandbox-exec arguments and SBPL profile for one policy (`seatbeltProfileArgs`).
+pub fn seatbelt_profile_args(policy JsVal) JsVal {
+    var profile = "(version 1) (allow default) (deny file-write*) (allow file-write* (literal " + sbpl_string("/dev/null") + "))"
+    var roots = writable_roots(policy)
+    if roots.arr_len() > 0 {
+        var subpaths = ""
+        var i = 0
+        while i < roots.arr_len() {
+            if i > 0 { subpaths = subpaths + " " }
+            var rv = roots.arr_get(i)
+            var rs = ""
+            if rv.tag() == TAG_STR { rs = rv.as_str() }
+            subpaths = subpaths + "(subpath " + sbpl_string(rs) + ")"
+            i = i + 1
+        }
+        profile = profile + " (allow file-write* " + subpaths + ")"
+    }
+    var args = JsVal.of_array()
+    args.arr_push(JsVal.of_str("-p"))
+    args.arr_push(JsVal.of_str(profile))
+    return args
+}
