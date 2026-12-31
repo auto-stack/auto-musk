@@ -120,7 +120,7 @@ class Plan197SandboxWindowsAclTest(unittest.TestCase):
                 "drop_runner_missing_ws_check",
                 "packages/sandbox/sandbox-windows-acl/src/runner.at",
                 'if workspace.tag() == TAG_UNDEF { rn_fail("missing --workspace") }',
-                'if false { rn_fail("missing --workspace") }',
+                'if workspace.tag() == TAG_UNDEF { rn_fail("wrong --workspace") }',
             ),
         ]
 
