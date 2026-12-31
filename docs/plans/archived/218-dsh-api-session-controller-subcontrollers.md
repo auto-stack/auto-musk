@@ -1,6 +1,6 @@
 # PLAN-218 · `@deepseek-ai/dsh-api-session-controller` Host 子控制器批次（第 2 批，6/40，累计 16/40）
 
-- **状态**: `executing`
+- **状态**: `archived`
 - **工作树**: `D:/autostack/.wt/musk-218/auto-musk`（分支 `plan-218-dev`）
 - **上游锚点**: `D:/github/deepseek-harness @ 9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **包**: `@deepseek-ai/dsh-api-session-controller`（manifest blob `66a868209fb7e4ea973fc9852d7bfe4df80837c0`）
