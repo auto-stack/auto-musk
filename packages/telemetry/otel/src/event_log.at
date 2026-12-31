@@ -8,9 +8,12 @@ use cosmokit.index.is_nullable
 use cordis.index.JsCallable
 use cordis.index.promise_resolve
 use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
 use event_transport.create_event_log_exporter
 use transport.otel_get_host
 
@@ -63,12 +66,98 @@ fn el_now() JsVal {
 
 fn el_severity_text(n int) Str {
     if n == 1 { return "TRACE" }
+    if n == 2 { return "TRACE2" }
+    if n == 3 { return "TRACE3" }
+    if n == 4 { return "TRACE4" }
     if n == 5 { return "DEBUG" }
+    if n == 6 { return "DEBUG2" }
+    if n == 7 { return "DEBUG3" }
+    if n == 8 { return "DEBUG4" }
     if n == 9 { return "INFO" }
+    if n == 10 { return "INFO2" }
+    if n == 11 { return "INFO3" }
+    if n == 12 { return "INFO4" }
     if n == 13 { return "WARN" }
+    if n == 14 { return "WARN2" }
+    if n == 15 { return "WARN3" }
+    if n == 16 { return "WARN4" }
     if n == 17 { return "ERROR" }
+    if n == 18 { return "ERROR2" }
+    if n == 19 { return "ERROR3" }
+    if n == 20 { return "ERROR4" }
     if n == 21 { return "FATAL" }
+    if n == 22 { return "FATAL2" }
+    if n == 23 { return "FATAL3" }
+    if n == 24 { return "FATAL4" }
     return "INFO"
+}
+
+fn el_detach_listener(outer JsVal, listener JsVal) void {
+    if is_nullable(outer.share()) || listener.tag() != TAG_FUNC {
+        return
+    }
+    var rem = el_gp(outer.share(), "removeEventListener")
+    if rem.tag() == TAG_FUNC {
+        var ra = List<JsVal>.new()
+        ra.push(JsVal.of_str("abort"))
+        ra.push(listener)
+        var _r = proxy_apply(rem, outer, ra)
+    }
+}
+
+fn el_settle_once(xst JsVal, is_err bool, val JsVal) void {
+    var sv = el_gp(xst.share(), "settled")
+    var already = sv.tag() == TAG_BOOL && sv.as_bool()
+    if already {
+        return
+    }
+    xst.set_str("settled", JsVal.of_bool(true))
+    el_detach_listener(el_gp(xst.share(), "outerSignal"), el_gp(xst.share(), "abortListener"))
+    if is_err {
+        var rej = el_gp(xst, "reject")
+        if rej.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(val)
+            var _r = proxy_apply(rej, JsVal.of_undefined(), a)
+        }
+        return
+    }
+    var res = el_gp(xst, "resolve")
+    if res.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(val)
+        var _r = proxy_apply(res, JsVal.of_undefined(), a)
+    }
+}
+
+fn el_finish_with_shutdown(xst JsVal, exp_failed bool, exp_err JsVal) void {
+    var base_st = el_gp(xst.share(), "st")
+    var exp = el_gp(base_st, "exporter")
+    var sd_threw = false
+    var sd_err = JsVal.of_undefined()
+    var sd_p = promise_resolve(JsVal.of_undefined())
+    try {
+        var sdf = el_gp(exp.share(), "shutdown")
+        if sdf.tag() == TAG_FUNC {
+            sd_p = proxy_apply(sdf, exp, List<JsVal>.new())
+        }
+    } catch m {
+        sd_threw = true
+        sd_err = take_thrown_val(m)
+    }
+    if sd_threw {
+        el_settle_once(xst, true, sd_err)
+        return
+    }
+    var fst = JsVal.of_object()
+    fst.set_str("xst", xst.share())
+    fst.set_str("expFailed", JsVal.of_bool(exp_failed))
+    fst.set_str("expErr", exp_err)
+    var _pt = promise_then(
+        sd_p,
+        el_mk_cb("shutdown_done_ok", fst.share()),
+        el_mk_cb("shutdown_done_err", fst)
+    )
 }
 
 fn el_make_signal() JsVal {
@@ -86,12 +175,23 @@ fn el_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
             var r = JsVal.of_object()
             r.set_str("name", JsVal.of_str("AbortError"))
             r.set_str("message", JsVal.of_str("The operation was aborted"))
-            cordis_throw(r)
+            throw_js_val(r)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_outer_abort" {
+        var outer = el_gp(st.share(), "outerSignal")
+        var cancel = el_gp(st, "cancellation")
+        cancel.set_str("aborted", JsVal.of_bool(true))
+        if !is_nullable(outer.share()) {
+            cancel.set_str("reason", el_gp(outer, "reason"))
         }
         return JsVal.of_undefined()
     }
     if op == "emit" {
-        if el_gp(st.share(), "stopped").as_bool() {
+        var stp = el_gp(st.share(), "stopped")
+        var is_stopped = stp.tag() == TAG_BOOL && stp.as_bool()
+        if is_stopped {
             return JsVal.of_undefined()
         }
         var rec = JsVal.of_object()
@@ -114,53 +214,119 @@ fn el_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "export_cb" {
+        var cb_done = el_gp(st.share(), "cbDone")
+        var already_cb = cb_done.tag() == TAG_BOOL && cb_done.as_bool()
+        if already_cb {
+            return JsVal.of_undefined()
+        }
+        st.set_str("cbDone", JsVal.of_bool(true))
+        var base_st = el_gp(st.share(), "st")
         var res = JsVal.of_object()
         if args.len() > 0 { res = args.get(0).share() }
         var code_v = el_gp(res.share(), "code")
         var is_ok = code_v.tag() == TAG_INT && code_v.as_int() == 0
+        var exp_err = JsVal.of_undefined()
         if !is_ok {
-            var on_fail = el_gp(st.share(), "onFailure")
+            exp_err = el_gp(res, "error")
+            var on_fail = el_gp(base_st, "onFailure")
             if on_fail.tag() == TAG_FUNC {
                 var fa = List<JsVal>.new()
                 fa.push(JsVal.of_str("Product telemetry export failed"))
-                fa.push(el_gp(res, "error"))
+                fa.push(exp_err.share())
                 var _r = proxy_apply(on_fail, JsVal.of_undefined(), fa)
             }
         }
-        var exp = el_gp(st, "exporter")
-        return proxy_apply(el_gp(exp.share(), "shutdown"), exp, List<JsVal>.new())
+        el_finish_with_shutdown(st, false, JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "shutdown_done_ok" {
+        var xst = el_gp(st.share(), "xst")
+        var ef = el_gp(st.share(), "expFailed")
+        var failed = ef.tag() == TAG_BOOL && ef.as_bool()
+        if failed {
+            el_settle_once(xst, true, el_gp(st, "expErr"))
+        } else {
+            el_settle_once(xst, false, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "shutdown_done_err" {
+        var xst = el_gp(st, "xst")
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        el_settle_once(xst, true, err)
+        return JsVal.of_undefined()
     }
     if op == "shutdown" {
+        var existing = el_gp(st.share(), "shutdownPromise")
+        if existing.tag() != TAG_UNDEF {
+            return existing
+        }
+        var outer = JsVal.of_undefined()
         if args.len() > 0 {
-            var outer = args.get(0).share()
-            if !is_nullable(outer.share()) {
-                var ab = el_gp(outer.share(), "aborted")
-                if ab.tag() == TAG_BOOL && ab.as_bool() {
-                    var cancel = el_gp(st.share(), "cancellation")
-                    cancel.set_str("aborted", JsVal.of_bool(true))
-                    cancel.set_str("reason", el_gp(outer, "reason"))
+            outer = args.get(0).share()
+        }
+        var cancel = el_gp(st.share(), "cancellation")
+        var abort_listener = JsVal.of_undefined()
+        if !is_nullable(outer.share()) {
+            var ab = el_gp(outer.share(), "aborted")
+            var is_ab = ab.tag() == TAG_BOOL && ab.as_bool()
+            if is_ab {
+                cancel.set_str("aborted", JsVal.of_bool(true))
+                cancel.set_str("reason", el_gp(outer.share(), "reason"))
+            } else {
+                var add_fn = el_gp(outer.share(), "addEventListener")
+                if add_fn.tag() == TAG_FUNC {
+                    var ast = JsVal.of_object()
+                    ast.set_str("outerSignal", outer.share())
+                    ast.set_str("cancellation", cancel.share())
+                    abort_listener = el_mk_cb("on_outer_abort", ast)
+                    var aa = List<JsVal>.new()
+                    aa.push(JsVal.of_str("abort"))
+                    aa.push(abort_listener.share())
+                    var _ad = proxy_apply(add_fn, outer.share(), aa)
                 }
             }
         }
         st.set_str("stopped", JsVal.of_bool(true))
         var q = el_gp(st.share(), "queue")
+        var pwr = promise_with_resolvers()
+        var out_p = el_gp(pwr.share(), "promise")
+        st.set_str("shutdownPromise", out_p.share())
+
+        var xst = JsVal.of_object()
+        xst.set_str("st", st.share())
+        xst.set_str("outerSignal", outer)
+        xst.set_str("abortListener", abort_listener)
+        xst.set_str("resolve", el_gp(pwr.share(), "resolve"))
+        xst.set_str("reject", el_gp(pwr, "reject"))
+        xst.set_str("settled", JsVal.of_bool(false))
+        xst.set_str("cbDone", JsVal.of_bool(false))
+
         if q.arr_len() == 0 {
-            var exp0 = el_gp(st, "exporter")
-            return proxy_apply(el_gp(exp0.share(), "shutdown"), exp0, List<JsVal>.new())
+            el_finish_with_shutdown(xst, false, JsVal.of_undefined())
+            return out_p
         }
         st.set_str("queue", JsVal.of_array())
         var exp = el_gp(st.share(), "exporter")
-        var ea = List<JsVal>.new()
-        ea.push(q)
-        ea.push(el_mk_cb("export_cb", st.share()))
-        var _e = proxy_apply(el_gp(exp.share(), "export"), exp.share(), ea)
-        return promise_then(proxy_apply(el_gp(exp.share(), "shutdown"), exp, List<JsVal>.new()), el_mk_cb("noop", JsVal.of_object()), JsVal.of_undefined())
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            var ea = List<JsVal>.new()
+            ea.push(q)
+            ea.push(el_mk_cb("export_cb", xst.share()))
+            var exp_fn = el_gp(exp.share(), "export")
+            var _e = proxy_apply(exp_fn, exp, ea)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            el_finish_with_shutdown(xst, true, err_v)
+        }
+        return out_p
     }
     return JsVal.of_undefined()
-}
-
-fn cordis_throw(val JsVal) void {
-    cordis.index.throw_js_val(val)
 }
 
 type ElCb as JsCallable {
