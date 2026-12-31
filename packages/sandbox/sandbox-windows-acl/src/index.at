@@ -1,0 +1,600 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` entrypoint mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/index.ts`
+// (blob 2af0d2d6c7e03f874a893964a8a8c0a1117daae2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:fs` (`existsSync`, `statSync`), `node:path` (`resolve`), and `process.cwd`
+// are abstracted through an injectable pure-Auto host seam (`acl_sandbox_set_host`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_win32_process.index.make_win32_error_js
+use acl.grant_write
+use acl.revoke_write
+use ffi.alloc_ptr_slot
+use ffi.decode_ptr
+use ffi.is_null_ptr
+use ffi.throw_last_error
+use ffi.win32
+use path_boundary.assert_private_temp_disjoint
+use acl_spawn.drain_pipe
+use acl_spawn.spawn_sandboxed
+use acl_spawn.spawn_sandboxed_inherited
+use acl_spawn.wait_for_exit
+use token.create_restricted_token
+use token.find_logon_sid
+use token.make_well_known_sid
+use token.open_current_process_token
+use token.restrict_token_integrity
+use token.set_token_default_dacl_grant
+use win32_abi.WinLowLabelSid
+use win32_abi.WinWorldSid
+
+pub use grant.AclWriteGrant
+pub use grant.acl_write_grant_create
+pub use path_boundary.assert_temp_root_outside_workspace
+pub use path_boundary.is_temp_root_inside_workspace
+pub use workspace_sid.temp_write_sid
+pub use workspace_sid.workspace_write_sid
+pub use acl_skill.ACL_DIAGNOSIS_SKILL
+pub use acl_skill.register_acl_diagnosis_skill
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _idx_host_box List<JsVal> = List<JsVal>.new()
+
+/// Override `isDir`, `resolve`, `cwd` in the pure-Auto `AclSandbox` host seam.
+pub fn acl_sandbox_set_host(host JsVal) void {
+    _idx_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _idx_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto `AclSandbox` host seam.
+pub fn acl_sandbox_reset_host() void {
+    _idx_host_box = List<JsVal>.new()
+}
+
+fn ix_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ix_is_dir(p Str) bool {
+    if _idx_host_box.len() > 0 {
+        var host = _idx_host_box.get(0).share()
+        var fn_v = ix_gp(host.share(), "isDir")
+        if fn_v.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(p))
+            var r = proxy_apply(fn_v, host, a)
+            return r.tag() == TAG_BOOL && r.as_bool()
+        }
+    }
+    return true
+}
+
+fn ix_resolve(p Str) Str {
+    if _idx_host_box.len() > 0 {
+        var host = _idx_host_box.get(0).share()
+        var fn_v = ix_gp(host.share(), "resolve")
+        if fn_v.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(p.clone()))
+            var r = proxy_apply(fn_v, host, a)
+            if r.tag() == TAG_STR { return r.as_str() }
+        }
+    }
+    return p
+}
+
+fn ix_cwd() Str {
+    if _idx_host_box.len() > 0 {
+        var host = _idx_host_box.get(0).share()
+        var fn_v = ix_gp(host.share(), "cwd")
+        if fn_v.tag() == TAG_FUNC {
+            var r = proxy_apply(fn_v, host, List<JsVal>.new())
+            if r.tag() == TAG_STR { return r.as_str() }
+        }
+    }
+    return "C:\\"
+}
+
+fn ix_get_last_error(api JsVal) int {
+    var fn_v = ix_gp(api.share(), "getLastError")
+    var r = proxy_apply(fn_v, api, List<JsVal>.new())
+    if r.tag() == TAG_INT { return r.as_int() }
+    return 0
+}
+
+fn ix_close_handle(api JsVal, handle JsVal) int {
+    var fn_v = ix_gp(api.share(), "closeHandle")
+    var a = List<JsVal>.new()
+    a.push(handle)
+    var r = proxy_apply(fn_v, api, a)
+    if r.tag() == TAG_INT { return r.as_int() }
+    return 0
+}
+
+fn ix_local_free(api JsVal, ptr JsVal) JsVal {
+    var fn_v = ix_gp(api.share(), "localFree")
+    var a = List<JsVal>.new()
+    a.push(ptr)
+    return proxy_apply(fn_v, api, a)
+}
+
+fn ix_make_agg_error(errors JsVal, msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("AggregateError"))
+    e.set_str("message", JsVal.of_str(msg))
+    e.set_str("errors", errors)
+    return e
+}
+
+fn ix_free_sid_best_effort(api JsVal, sid_ptr JsVal, label Str, failures JsVal) void {
+    if sid_ptr.tag() == TAG_UNDEF || is_null_ptr(sid_ptr.share()) {
+        return
+    }
+    try {
+        var freed = ix_local_free(api.share(), sid_ptr)
+        if !is_null_ptr(freed) {
+            throw_last_error(api, "LocalFree", JsVal.of_str(label))
+        }
+    } catch m {
+        failures.arr_push(take_thrown_val(m))
+    }
+}
+
+fn ix_parse_sid(api JsVal, sid Str) JsVal {
+    var slot = alloc_ptr_slot()
+    var cv = ix_gp(api.share(), "convertStringSidToSidW")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(sid.clone()))
+    a.push(slot.share())
+    var r = proxy_apply(cv, api.share(), a)
+    var ok = 0
+    if r.tag() == TAG_INT { ok = r.as_int() }
+    if ok == 0 {
+        throw_last_error(api, "ConvertStringSidToSidW", JsVal.of_str(sid))
+    }
+    var parsed = decode_ptr(slot)
+    if is_null_ptr(parsed.share()) {
+        var code = ix_get_last_error(api)
+        throw_js_val(make_win32_error_js("ConvertStringSidToSidW", code, JsVal.of_str(sid)))
+    }
+    return parsed
+}
+
+fn ix_init_with_api(st JsVal, api JsVal) void {
+    var cur_tok = open_current_process_token(api.share())
+    var cur_tok_open = true
+    var restricted_tok = JsVal.of_undefined()
+    var mode_s = ix_gp(st.share(), "mode").as_str()
+    var manage_dacls = ix_gp(st.share(), "manageDacls").as_bool()
+    var write_sid = ix_gp(st.share(), "writeSid")
+    var temp_write_sid = ix_gp(st.share(), "tempWriteSid")
+    var temp_dir_opt = ix_gp(st.share(), "tempDirOption")
+    var writable_dirs = ix_gp(st.share(), "writableDirs")
+    var sid_allocs = ix_gp(st.share(), "sidAllocations")
+    var granted = ix_gp(st.share(), "grantedPaths")
+
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    try {
+        var w_ptr = JsVal.of_undefined()
+        if write_sid.tag() == TAG_STR {
+            w_ptr = ix_parse_sid(api.share(), write_sid.as_str())
+            st.set_str("writeSidPtr", w_ptr.share())
+        }
+        var tw_ptr = JsVal.of_undefined()
+        if temp_write_sid.tag() == TAG_STR {
+            tw_ptr = ix_parse_sid(api.share(), temp_write_sid.as_str())
+            st.set_str("tempWriteSidPtr", tw_ptr.share())
+        }
+        var temp_dir = JsVal.of_null()
+        if mode_s != "read-only" && temp_dir_opt.tag() != TAG_NULL {
+            temp_dir = temp_dir_opt.share()
+        }
+        if temp_dir.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "AclSandbox workspace-write temp directory was not resolved")
+        }
+        if temp_dir.tag() == TAG_STR {
+            var td_s = temp_dir.as_str()
+            if !ix_is_dir(td_s.clone()) {
+                throw_plain_error("Error", "AclSandbox temp dir does not exist or is not a directory: " + td_s)
+            }
+            assert_private_temp_disjoint(writable_dirs.share(), td_s)
+        }
+        st.set_str("tempDirResolved", temp_dir.share())
+
+        var low_sid = make_well_known_sid(api.share(), WinLowLabelSid)
+        var world_sid = make_well_known_sid(api.share(), WinWorldSid)
+        sid_allocs.arr_push(low_sid.share())
+        sid_allocs.arr_push(world_sid.share())
+
+        if manage_dacls && w_ptr.tag() != TAG_UNDEF {
+            var wi = 0
+            while wi < writable_dirs.arr_len() {
+                var wdv = writable_dirs.arr_get(wi)
+                var wds = ""
+                if wdv.tag() == TAG_STR { wds = wdv.as_str() }
+                grant_write(api.share(), wds, w_ptr.share(), low_sid.share(), world_sid.share())
+                wi = wi + 1
+            }
+            if temp_dir.tag() == TAG_STR && tw_ptr.tag() != TAG_UNDEF {
+                var gp_entry = JsVal.of_object()
+                gp_entry.set_str("path", temp_dir.share())
+                gp_entry.set_str("sidPtr", tw_ptr.share())
+                granted.arr_push(gp_entry)
+                grant_write(api.share(), temp_dir.as_str(), tw_ptr.share(), low_sid.share(), world_sid.share())
+            }
+        }
+        var logon_sid = find_logon_sid(api.share(), cur_tok.share())
+        sid_allocs.arr_push(logon_sid.share())
+        var write_sids = JsVal.of_array()
+        if w_ptr.tag() != TAG_UNDEF { write_sids.arr_push(w_ptr.share()) }
+        if tw_ptr.tag() != TAG_UNDEF { write_sids.arr_push(tw_ptr.share()) }
+        var known = JsVal.of_object()
+        known.set_str("world", world_sid.share())
+        restricted_tok = create_restricted_token(api.share(), cur_tok.share(), logon_sid, write_sids, known, mode_s)
+        restrict_token_integrity(api.share(), restricted_tok.share(), low_sid)
+        st.set_str("token", restricted_tok.share())
+        var dacl_sid = world_sid
+        if tw_ptr.tag() != TAG_UNDEF {
+            dacl_sid = tw_ptr
+        } else if w_ptr.tag() != TAG_UNDEF {
+            dacl_sid = w_ptr
+        }
+        set_token_default_dacl_grant(api.share(), restricted_tok.share(), dacl_sid)
+        if ix_close_handle(api.share(), cur_tok.share()) == 0 {
+            throw_last_error(api.share(), "CloseHandle", JsVal.of_str("current process token"))
+        }
+        cur_tok_open = false
+        st.set_str("api", api.share())
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        var cleanup_failures = JsVal.of_array()
+        if cur_tok_open && ix_close_handle(api.share(), cur_tok) == 0 {
+            var c1 = ix_get_last_error(api.share())
+            cleanup_failures.arr_push(make_win32_error_js("CloseHandle", c1, JsVal.of_str("current process token after init failure")))
+        }
+        if restricted_tok.tag() != TAG_UNDEF && ix_close_handle(api.share(), restricted_tok) == 0 {
+            var c2 = ix_get_last_error(api.share())
+            cleanup_failures.arr_push(make_win32_error_js("CloseHandle", c2, JsVal.of_str("restricted token after init failure")))
+        }
+        var gi = 0
+        while gi < granted.arr_len() {
+            var ge = granted.arr_get(gi)
+            var gp_s = ""
+            var gv = ix_gp(ge.share(), "path")
+            if gv.tag() == TAG_STR { gp_s = gv.as_str() }
+            try {
+                var _rv = revoke_write(api.share(), gp_s, ix_gp(ge, "sidPtr"))
+            } catch m {
+                cleanup_failures.arr_push(take_thrown_val(m))
+            }
+            gi = gi + 1
+        }
+        ix_free_sid_best_effort(api.share(), ix_gp(st.share(), "writeSidPtr"), "workspace write SID", cleanup_failures.share())
+        ix_free_sid_best_effort(api.share(), ix_gp(st.share(), "tempWriteSidPtr"), "temp write SID", cleanup_failures.share())
+        var si = 0
+        while si < sid_allocs.arr_len() {
+            ix_free_sid_best_effort(api.share(), sid_allocs.arr_get(si), "init SID allocation", cleanup_failures.share())
+            si = si + 1
+        }
+        st.set_str("sidAllocations", JsVal.of_array())
+        st.set_str("token", JsVal.of_undefined())
+        st.set_str("writeSidPtr", JsVal.of_undefined())
+        st.set_str("tempWriteSidPtr", JsVal.of_undefined())
+        st.set_str("tempDirResolved", JsVal.of_undefined())
+        st.set_str("grantedPaths", JsVal.of_array())
+        if cleanup_failures.arr_len() > 0 {
+            var all_errs = JsVal.of_array()
+            all_errs.arr_push(err_v)
+            var ci = 0
+            while ci < cleanup_failures.arr_len() {
+                all_errs.arr_push(cleanup_failures.arr_get(ci))
+                ci = ci + 1
+            }
+            var cnt = cleanup_failures.arr_len()
+            throw_js_val(ix_make_agg_error(all_errs, "AclSandbox init failed and " + cnt.to(Str) + " cleanup operation(s) also failed"))
+        }
+        throw_js_val(err_v)
+    }
+}
+
+fn ix_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "init" {
+        if ix_gp(st.share(), "api").tag() != TAG_UNDEF {
+            var e = JsVal.of_object()
+            e.set_str("name", JsVal.of_str("Error"))
+            e.set_str("message", JsVal.of_str("AclSandbox is already initialized"))
+            return promise_reject(e)
+        }
+        return promise_then(win32(), ix_mk_cb("init_after_api", st), JsVal.of_undefined())
+    }
+    if op == "init_after_api" {
+        var api = JsVal.of_undefined()
+        if args.len() > 0 { api = args.get(0).share() }
+        ix_init_with_api(st, api)
+        return JsVal.of_undefined()
+    }
+    if op == "temp_dir" {
+        return ix_gp(st, "tempDirResolved")
+    }
+    if op == "spawn" {
+        var api = ix_gp(st.share(), "api")
+        var token = ix_gp(st.share(), "token")
+        if api.tag() == TAG_UNDEF || token.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "AclSandbox is not initialized: call init() first")
+        }
+        var opts = JsVal.of_object()
+        if args.len() > 0 { opts = args.get(0).share() }
+        var cfd = ix_gp(opts.share(), "controlFileDescriptor")
+        var stdio = ix_gp(opts.share(), "stdio")
+        var is_inherit = stdio.tag() == TAG_STR && stdio.as_str() == "inherit"
+        if cfd.tag() != TAG_UNDEF && !is_inherit {
+            throw_plain_error("Error", "control pipe requires inherited stdio")
+        }
+        var s_args = ix_gp(opts.share(), "args")
+        if s_args.tag() == TAG_UNDEF { s_args = JsVal.of_array() }
+        var cwd_v = ix_gp(opts.share(), "cwd")
+        var cwd = ix_cwd()
+        if cwd_v.tag() == TAG_STR { cwd = cwd_v.as_str() }
+        var sopts = JsVal.of_object()
+        sopts.set_str("command", ix_gp(opts, "command"))
+        sopts.set_str("args", s_args)
+        sopts.set_str("cwd", JsVal.of_str(cwd))
+        if is_inherit {
+            if cfd.tag() != TAG_UNDEF {
+                sopts.set_str("controlFileDescriptor", cfd)
+            }
+            var nat_i = spawn_sandboxed_inherited(api.share(), token, sopts)
+            var wst_i = JsVal.of_object()
+            wst_i.set_str("api", api)
+            wst_i.set_str("native", nat_i.share())
+            var ch_i = JsVal.of_object()
+            ch_i.set_str("pid", ix_gp(nat_i, "pid"))
+            ch_i.set_str("wait", ix_mk_cb("wait_inherit", wst_i))
+            return ch_i
+        }
+        var nat_p = spawn_sandboxed(api.share(), token, sopts)
+        var so_p = drain_pipe(api.share(), ix_gp(nat_p.share(), "stdoutRead"))
+        var se_p = drain_pipe(api.share(), ix_gp(nat_p.share(), "stderrRead"))
+        var wst_p = JsVal.of_object()
+        wst_p.set_str("api", api)
+        wst_p.set_str("native", nat_p.share())
+        wst_p.set_str("stdoutP", so_p)
+        wst_p.set_str("stderrP", se_p)
+        var ch_p = JsVal.of_object()
+        ch_p.set_str("pid", ix_gp(nat_p, "pid"))
+        ch_p.set_str("wait", ix_mk_cb("wait_pipe", wst_p))
+        return ch_p
+    }
+    if op == "wait_inherit" {
+        var cached_i = ix_gp(st.share(), "cachedExitCode")
+        var ec = JsVal.of_int(0)
+        var api = ix_gp(st.share(), "api")
+        var nat = ix_gp(st.share(), "native")
+        if cached_i.tag() != TAG_UNDEF {
+            ec = cached_i
+        } else {
+            ec = wait_for_exit(api.share(), ix_gp(nat.share(), "process"))
+            st.set_str("cachedExitCode", ec.share())
+        }
+        if ix_close_handle(api.share(), ix_gp(nat, "job")) == 0 {
+            throw_last_error(api, "CloseHandle", JsVal.of_str("kill-on-close job"))
+        }
+        var out = JsVal.of_object()
+        out.set_str("stdout", JsVal.of_str(""))
+        out.set_str("stderr", JsVal.of_str(""))
+        out.set_str("exitCode", ec)
+        return promise_resolve(out)
+    }
+    if op == "wait_pipe" {
+        return promise_then(ix_gp(st.share(), "stdoutP"), ix_mk_cb("wait_pipe_after_out", st), JsVal.of_undefined())
+    }
+    if op == "wait_pipe_after_out" {
+        var so = JsVal.of_undefined()
+        if args.len() > 0 { so = args.get(0).share() }
+        st.set_str("stdoutBuf", so)
+        return promise_then(ix_gp(st.share(), "stderrP"), ix_mk_cb("wait_pipe_after_err", st), JsVal.of_undefined())
+    }
+    if op == "wait_pipe_after_err" {
+        var se = JsVal.of_undefined()
+        if args.len() > 0 { se = args.get(0).share() }
+        var cached_p = ix_gp(st.share(), "cachedExitCode")
+        var ec = JsVal.of_int(0)
+        if cached_p.tag() != TAG_UNDEF {
+            ec = cached_p
+        } else {
+            var api = ix_gp(st.share(), "api")
+            var nat = ix_gp(st.share(), "native")
+            ec = wait_for_exit(api, ix_gp(nat, "process"))
+            st.set_str("cachedExitCode", ec.share())
+        }
+        var out = JsVal.of_object()
+        out.set_str("stdout", ix_gp(st, "stdoutBuf"))
+        out.set_str("stderr", se)
+        out.set_str("exitCode", ec)
+        return out
+    }
+    if op == "dispose" {
+        var api = ix_gp(st.share(), "api")
+        if api.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        var failures = JsVal.of_array()
+        var manage_dacls = ix_gp(st.share(), "manageDacls").as_bool()
+        if manage_dacls {
+            var granted = ix_gp(st.share(), "grantedPaths")
+            var gi = 0
+            while gi < granted.arr_len() {
+                var ge = granted.arr_get(gi)
+                var gp_s = ""
+                var gv = ix_gp(ge.share(), "path")
+                if gv.tag() == TAG_STR { gp_s = gv.as_str() }
+                try {
+                    var _rv = revoke_write(api.share(), gp_s, ix_gp(ge, "sidPtr"))
+                } catch m {
+                    failures.arr_push(take_thrown_val(m))
+                }
+                gi = gi + 1
+            }
+        }
+        ix_free_sid_best_effort(api.share(), ix_gp(st.share(), "writeSidPtr"), "workspace write SID", failures.share())
+        ix_free_sid_best_effort(api.share(), ix_gp(st.share(), "tempWriteSidPtr"), "temp write SID", failures.share())
+        var token = ix_gp(st.share(), "token")
+        if token.tag() != TAG_UNDEF {
+            try {
+                if ix_close_handle(api.share(), token) == 0 {
+                    throw_last_error(api.share(), "CloseHandle", JsVal.of_str("restricted token"))
+                }
+            } catch m {
+                failures.arr_push(take_thrown_val(m))
+            }
+        }
+        var sid_allocs = ix_gp(st.share(), "sidAllocations")
+        var si = 0
+        while si < sid_allocs.arr_len() {
+            ix_free_sid_best_effort(api.share(), sid_allocs.arr_get(si), "init SID allocation", failures.share())
+            si = si + 1
+        }
+        st.set_str("sidAllocations", JsVal.of_array())
+        st.set_str("api", JsVal.of_undefined())
+        st.set_str("token", JsVal.of_undefined())
+        st.set_str("writeSidPtr", JsVal.of_undefined())
+        st.set_str("tempWriteSidPtr", JsVal.of_undefined())
+        st.set_str("grantedPaths", JsVal.of_array())
+        if failures.arr_len() > 0 {
+            var cnt = failures.arr_len()
+            throw_js_val(ix_make_agg_error(failures, "AclSandbox dispose completed with " + cnt.to(Str) + " cleanup failure(s)"))
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type IdxCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ix_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IdxCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ix_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = IdxCb { op: op.clone(), st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Type marker for `AclSandbox`.
+pub type AclSandbox {
+    pub raw JsVal
+}
+
+/// Construct a validated `AclSandbox` instance (`new AclSandbox(options)`).
+pub fn acl_sandbox_create(options JsVal) JsVal {
+    var mode_v = ix_gp(options.share(), "mode")
+    var mode_s = "read-only"
+    if mode_v.tag() == TAG_STR { mode_s = mode_v.as_str() }
+    var manage_v = ix_gp(options.share(), "manageDacls")
+    var manage_dacls = true
+    if manage_v.tag() == TAG_BOOL { manage_dacls = manage_v.as_bool() }
+
+    var wdirs_in = ix_gp(options.share(), "writableDirs")
+    var wdirs = JsVal.of_array()
+    var wi = 0
+    while wi < wdirs_in.arr_len() {
+        var dv = wdirs_in.arr_get(wi)
+        var ds = ""
+        if dv.tag() == TAG_STR { ds = dv.as_str() }
+        var abs = ix_resolve(ds)
+        if !ix_is_dir(abs.clone()) {
+            throw_plain_error("Error", "AclSandbox writable dir does not exist or is not a directory: " + abs)
+        }
+        wdirs.arr_push(JsVal.of_str(abs))
+        wi = wi + 1
+    }
+
+    var temp_opt = ix_gp(options.share(), "tempDir")
+    var write_sid = ix_gp(options.share(), "writeSid")
+    var temp_write_sid = ix_gp(options, "tempWriteSid")
+
+    if mode_s == "workspace-write" && write_sid.tag() == TAG_UNDEF {
+        throw_plain_error("Error", "AclSandbox workspace-write requires a write SID — derive it from the workspace via workspaceWriteSid()")
+    }
+    if mode_s == "workspace-write" && temp_opt.tag() == TAG_UNDEF {
+        throw_plain_error("Error", "AclSandbox workspace-write requires an explicit private temp directory or null")
+    }
+    if mode_s == "read-only" && temp_opt.tag() != TAG_UNDEF && temp_opt.tag() != TAG_NULL {
+        throw_plain_error("Error", "AclSandbox read-only does not accept a temp directory")
+    }
+    if mode_s == "read-only" && (write_sid.tag() != TAG_UNDEF || temp_write_sid.tag() != TAG_UNDEF) {
+        throw_plain_error("Error", "AclSandbox read-only does not accept write SIDs")
+    }
+    if mode_s == "workspace-write" && temp_opt.tag() != TAG_NULL && temp_write_sid.tag() == TAG_UNDEF {
+        throw_plain_error("Error", "AclSandbox workspace-write with temp requires a temp write SID — derive it via tempWriteSid()")
+    }
+    if temp_opt.tag() == TAG_NULL && temp_write_sid.tag() != TAG_UNDEF {
+        throw_plain_error("Error", "AclSandbox temp write SID requires a temp directory")
+    }
+    if write_sid.tag() == TAG_STR && temp_write_sid.tag() == TAG_STR && write_sid.as_str() == temp_write_sid.as_str() {
+        throw_plain_error("Error", "AclSandbox workspace and temp write SIDs must be distinct")
+    }
+
+    var st = JsVal.of_object()
+    st.set_str("mode", JsVal.of_str(mode_s.clone()))
+    st.set_str("manageDacls", JsVal.of_bool(manage_dacls))
+    st.set_str("writableDirs", wdirs.share())
+    st.set_str("tempDirOption", temp_opt)
+    st.set_str("writeSid", write_sid.share())
+    st.set_str("tempWriteSid", temp_write_sid.share())
+    st.set_str("tempDirResolved", JsVal.of_undefined())
+    st.set_str("api", JsVal.of_undefined())
+    st.set_str("token", JsVal.of_undefined())
+    st.set_str("writeSidPtr", JsVal.of_undefined())
+    st.set_str("tempWriteSidPtr", JsVal.of_undefined())
+    st.set_str("sidAllocations", JsVal.of_array())
+    st.set_str("grantedPaths", JsVal.of_array())
+
+    var obj = JsVal.of_object()
+    obj.set_str("writableDirs", wdirs)
+    obj.set_str("writeSid", write_sid)
+    obj.set_str("tempWriteSid", temp_write_sid)
+    obj.set_str("mode", JsVal.of_str(mode_s))
+    obj.set_str("getTempDir", ix_mk_cb("temp_dir", st.share()))
+    obj.set_str("init", ix_mk_cb("init", st.share()))
+    obj.set_str("spawn", ix_mk_cb("spawn", st.share()))
+    obj.set_str("dispose", ix_mk_cb("dispose", st))
+    return obj
+}

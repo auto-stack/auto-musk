@@ -1,0 +1,480 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` confinement runner mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/runner.ts`
+// (blob 8c673780a22b12ea46b364728ff5f51b289f90ff) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:fs`, `process.stderr`, and `process.env` are abstracted through an
+// injectable pure-Auto host seam (`runner_set_host` / `runner_reset_host`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_subprocess.control.SUBPROCESS_CONTROL_ENV
+use dsh_subprocess.control.SUBPROCESS_CONTROL_FD
+use ffi.win32
+use index.acl_sandbox_create
+use path_boundary.assert_temp_root_outside_workspace
+use workspace_sid.temp_write_sid
+use workspace_sid.workspace_write_sid
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Runner failure signature prefix (`RUNNER_SIGNATURE`).
+pub const RUNNER_SIGNATURE Str = "windows-acl-run"
+/// Runner failure exit code (`RUNNER_FAILURE_EXIT`).
+pub const RUNNER_FAILURE_EXIT int = 127
+
+var _run_host_box List<JsVal> = List<JsVal>.new()
+
+/// Override runner host callbacks (`isDir`, `mkdtemp`, `rmDir`, `closeFd`, `writeStderr`, `controlEnv`).
+pub fn runner_set_host(host JsVal) void {
+    _run_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _run_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto runner host seam.
+pub fn runner_reset_host() void {
+    _run_host_box = List<JsVal>.new()
+}
+
+fn rn_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rn_host() JsVal {
+    if _run_host_box.len() > 0 {
+        return _run_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn rn_write_stderr(line Str) void {
+    var h = rn_host()
+    var fn_v = rn_gp(h.share(), "writeStderr")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(line))
+        var _r = proxy_apply(fn_v, h, a)
+    }
+}
+
+fn rn_fail(detail Str) void {
+    rn_write_stderr(RUNNER_SIGNATURE + ": " + detail + "\n")
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("RunnerFailure"))
+    e.set_str("message", JsVal.of_str(detail))
+    throw_js_val(e)
+}
+
+fn rn_is_dir(p Str) bool {
+    var h = rn_host()
+    var fn_v = rn_gp(h.share(), "isDir")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(p))
+        var r = proxy_apply(fn_v, h, a)
+        return r.tag() == 2 && r.as_bool()
+    }
+    return true
+}
+
+fn rn_mkdtemp(parent Str) Str {
+    var h = rn_host()
+    var fn_v = rn_gp(h.share(), "mkdtemp")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(parent.clone()))
+        var r = proxy_apply(fn_v, h, a)
+        if r.tag() == TAG_STR { return r.as_str() }
+    }
+    return parent + "\\dsh-tmp"
+}
+
+fn rn_rmdir(p Str) void {
+    var h = rn_host()
+    var fn_v = rn_gp(h.share(), "rmDir")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(p))
+        var _r = proxy_apply(fn_v, h, a)
+    }
+}
+
+fn rn_close_fd(fd int) void {
+    var h = rn_host()
+    var fn_v = rn_gp(h.share(), "closeFd")
+    if fn_v.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_int(fd))
+        var _r = proxy_apply(fn_v, h, a)
+    }
+}
+
+fn rn_is_pipe_control() bool {
+    var h = rn_host()
+    var env_v = rn_gp(h, "controlEnv")
+    if env_v.tag() == TAG_STR {
+        return env_v.as_str() == "pipe"
+    }
+    return false
+}
+
+fn rn_get_last_error(api JsVal) int {
+    var fn_v = rn_gp(api.share(), "getLastError")
+    var r = proxy_apply(fn_v, api, List<JsVal>.new())
+    if r.tag() == TAG_INT { return r.as_int() }
+    return 0
+}
+
+fn rn_set_env_w(api JsVal, k Str, v Str) int {
+    var fn_v = rn_gp(api.share(), "setEnvironmentVariableW")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(k))
+    a.push(JsVal.of_str(v))
+    var r = proxy_apply(fn_v, api, a)
+    if r.tag() == TAG_INT { return r.as_int() }
+    return 0
+}
+
+fn rn_set_ctrl_handler(api JsVal, add int) int {
+    var fn_v = rn_gp(api.share(), "setConsoleCtrlHandler")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_null())
+    a.push(JsVal.of_int(add))
+    var r = proxy_apply(fn_v, api, a)
+    if r.tag() == TAG_INT { return r.as_int() }
+    return 0
+}
+
+/// Parse runner CLI arguments (`parseArgs`).
+pub fn runner_parse_args(raw JsVal) JsVal {
+    var workspace = JsVal.of_undefined()
+    var temp = JsVal.of_undefined()
+    var mode = JsVal.of_undefined()
+    var write_sid = JsVal.of_undefined()
+    var temp_write_sid_v = JsVal.of_undefined()
+    var n = raw.arr_len()
+    var i = 0
+    while i < n {
+        var tok_v = raw.arr_get(i)
+        var tok = ""
+        if tok_v.tag() == TAG_STR { tok = tok_v.as_str() }
+        if tok == "--" {
+            i = i + 1
+            break
+        }
+        i = i + 1
+        if i >= n {
+            rn_fail("missing value after " + tok)
+        }
+        var val = raw.arr_get(i)
+        if tok == "--workspace" {
+            workspace = val
+        } else if tok == "--temp" {
+            temp = val
+        } else if tok == "--mode" {
+            mode = val
+        } else if tok == "--write-sid" {
+            write_sid = val
+        } else if tok == "--temp-write-sid" {
+            temp_write_sid_v = val
+        } else {
+            rn_fail("unknown argument: " + tok)
+        }
+        i = i + 1
+    }
+    if workspace.tag() == TAG_UNDEF { rn_fail("missing --workspace") }
+    if temp.tag() == TAG_UNDEF { rn_fail("missing --temp") }
+    var mode_s = "undefined"
+    if mode.tag() == TAG_STR { mode_s = mode.as_str() }
+    if mode_s != "read-only" && mode_s != "workspace-write" {
+        rn_fail("unknown mode: " + mode_s)
+    }
+    if i >= n { rn_fail("missing command after --") }
+    var cmd = raw.arr_get(i)
+    var cmd_args = JsVal.of_array()
+    var j = i + 1
+    while j < n {
+        cmd_args.arr_push(raw.arr_get(j))
+        j = j + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("workspace", workspace)
+    out.set_str("temp", temp)
+    out.set_str("mode", JsVal.of_str(mode_s))
+    out.set_str("writeSid", write_sid)
+    out.set_str("tempWriteSid", temp_write_sid_v)
+    out.set_str("command", cmd)
+    out.set_str("args", cmd_args)
+    return out
+}
+
+fn rn_require_dir(label Str, path Str) void {
+    if !rn_is_dir(path.clone()) {
+        rn_fail(label + " is not an existing directory: " + path)
+    }
+}
+
+fn rn_cleanup(st JsVal) void {
+    var initialized = rn_gp(st.share(), "initialized").tag() == 2 && rn_gp(st.share(), "initialized").as_bool()
+    if initialized {
+        var sb = rn_gp(st.share(), "sandbox")
+        try {
+            var _d = proxy_apply(rn_gp(sb.share(), "dispose"), sb, List<JsVal>.new())
+        } catch m {
+            var e = take_thrown_val(m)
+            var msg = rn_gp(e, "message")
+            var ms = ""
+            if msg.tag() == TAG_STR { ms = msg.as_str() }
+            rn_write_stderr(RUNNER_SIGNATURE + ": cleanup: " + ms + "\n")
+        }
+    }
+    var owned = rn_gp(st, "ownedTempDir")
+    if owned.tag() == TAG_STR {
+        try {
+            rn_rmdir(owned.as_str())
+        } catch m {
+            var e2 = take_thrown_val(m)
+            var msg2 = rn_gp(e2, "message")
+            var ms2 = ""
+            if msg2.tag() == TAG_STR { ms2 = msg2.as_str() }
+            rn_write_stderr(RUNNER_SIGNATURE + ": cleanup: " + ms2 + "\n")
+        }
+    }
+}
+
+fn rn_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "after_api" {
+        var threw_api = false
+        var err_api = JsVal.of_undefined()
+        var ret_api = JsVal.of_undefined()
+        try {
+            var api = JsVal.of_undefined()
+            if args.len() > 0 { api = args.get(0).share() }
+            if rn_set_ctrl_handler(api.share(), 1) == 0 {
+                var code = rn_get_last_error(api.share())
+                rn_fail("SetConsoleCtrlHandler failed (Win32 " + code.to(Str) + ")")
+            }
+            var parsed = rn_gp(st.share(), "parsed")
+            var mode_s = rn_gp(parsed.share(), "mode").as_str()
+            var ws = rn_gp(parsed.share(), "workspace").as_str()
+            var temp = rn_gp(parsed.share(), "temp").as_str()
+            var seam = rn_gp(st.share(), "seamManaged").as_bool()
+            var priv_temp = JsVal.of_null()
+            var w_sid = JsVal.of_undefined()
+            var t_sid = JsVal.of_undefined()
+            if mode_s == "workspace-write" {
+                var expected_w = workspace_write_sid(ws.clone())
+                w_sid = JsVal.of_str(expected_w.clone())
+                if seam {
+                    var pws = rn_gp(parsed.share(), "writeSid")
+                    if pws.tag() != TAG_STR || pws.as_str() != expected_w {
+                        rn_fail("--write-sid does not match --workspace")
+                    }
+                    priv_temp = JsVal.of_str(temp.clone())
+                    var expected_t = temp_write_sid(temp)
+                    t_sid = JsVal.of_str(expected_t.clone())
+                    var pts = rn_gp(parsed.share(), "tempWriteSid")
+                    if pts.tag() != TAG_STR || pts.as_str() != expected_t {
+                        rn_fail("--temp-write-sid does not match --temp")
+                    }
+                } else {
+                    var owned = rn_mkdtemp(temp)
+                    st.set_str("ownedTempDir", JsVal.of_str(owned.clone()))
+                    priv_temp = JsVal.of_str(owned.clone())
+                    t_sid = JsVal.of_str(temp_write_sid(owned))
+                }
+            }
+            var wdirs = JsVal.of_array()
+            if mode_s == "workspace-write" {
+                wdirs.arr_push(JsVal.of_str(ws))
+            }
+            var sb_opts = JsVal.of_object()
+            sb_opts.set_str("writableDirs", wdirs)
+            sb_opts.set_str("tempDir", priv_temp.share())
+            sb_opts.set_str("mode", JsVal.of_str(mode_s))
+            if w_sid.tag() != TAG_UNDEF { sb_opts.set_str("writeSid", w_sid) }
+            if t_sid.tag() != TAG_UNDEF { sb_opts.set_str("tempWriteSid", t_sid) }
+            sb_opts.set_str("manageDacls", JsVal.of_bool(!seam))
+            var sb = acl_sandbox_create(sb_opts)
+            st.set_str("sandbox", sb.share())
+            st.set_str("api", api)
+            st.set_str("privateTempDir", priv_temp)
+            var init_p = proxy_apply(rn_gp(sb.share(), "init"), sb, List<JsVal>.new())
+            ret_api = promise_then(init_p, rn_mk_cb("after_init", st.share()), rn_mk_cb("on_err", st.share()))
+        } catch m {
+            threw_api = true
+            err_api = take_thrown_val(m)
+        }
+        if threw_api {
+            var ea = List<JsVal>.new()
+            ea.push(err_api)
+            return rn_dispatch("on_err", st, ea)
+        }
+        return ret_api
+    }
+    if op == "after_init" {
+        var threw_init = false
+        var err_init = JsVal.of_undefined()
+        var ret_init = JsVal.of_undefined()
+        try {
+            st.set_str("initialized", JsVal.of_bool(true))
+            var api = rn_gp(st.share(), "api")
+            var priv_temp = rn_gp(st.share(), "privateTempDir")
+            if priv_temp.tag() == TAG_STR {
+                var pt = priv_temp.as_str()
+                if rn_set_env_w(api.share(), "TMP", pt.clone()) == 0 {
+                    var c1 = rn_get_last_error(api.share())
+                    rn_fail("SetEnvironmentVariableW TMP failed (Win32 " + c1.to(Str) + ")")
+                }
+                if rn_set_env_w(api.share(), "TEMP", pt) == 0 {
+                    var c2 = rn_get_last_error(api.share())
+                    rn_fail("SetEnvironmentVariableW TEMP failed (Win32 " + c2.to(Str) + ")")
+                }
+            }
+            var parsed = rn_gp(st.share(), "parsed")
+            var sp_opts = JsVal.of_object()
+            sp_opts.set_str("command", rn_gp(parsed.share(), "command"))
+            sp_opts.set_str("args", rn_gp(parsed, "args"))
+            sp_opts.set_str("stdio", JsVal.of_str("inherit"))
+            var is_pipe = rn_is_pipe_control()
+            if is_pipe {
+                sp_opts.set_str("controlFileDescriptor", JsVal.of_int(SUBPROCESS_CONTROL_FD))
+            }
+            var sb = rn_gp(st.share(), "sandbox")
+            var sa = List<JsVal>.new()
+            sa.push(sp_opts)
+            var child = proxy_apply(rn_gp(sb.share(), "spawn"), sb, sa)
+            if is_pipe {
+                rn_close_fd(SUBPROCESS_CONTROL_FD)
+            }
+            var wp = proxy_apply(rn_gp(child.share(), "wait"), child, List<JsVal>.new())
+            ret_init = promise_then(wp, rn_mk_cb("after_wait", st.share()), rn_mk_cb("on_err", st.share()))
+        } catch m {
+            threw_init = true
+            err_init = take_thrown_val(m)
+        }
+        if threw_init {
+            var ea2 = List<JsVal>.new()
+            ea2.push(err_init)
+            return rn_dispatch("on_err", st, ea2)
+        }
+        return ret_init
+    }
+    if op == "after_wait" {
+        var res = JsVal.of_object()
+        if args.len() > 0 { res = args.get(0).share() }
+        rn_cleanup(st)
+        var ec = rn_gp(res, "exitCode")
+        if ec.tag() == TAG_INT {
+            return ec
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "on_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        rn_cleanup(st)
+        var nm = rn_gp(err.share(), "name")
+        if nm.tag() != TAG_STR || nm.as_str() != "RunnerFailure" {
+            var ms = rn_gp(err, "message")
+            var ms_s = ""
+            if ms.tag() == TAG_STR { ms_s = ms.as_str() }
+            rn_write_stderr(RUNNER_SIGNATURE + ": " + ms_s + "\n")
+        }
+        return JsVal.of_int(RUNNER_FAILURE_EXIT)
+    }
+    return JsVal.of_undefined()
+}
+
+type RnCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return rn_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RnCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rn_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = RnCb { op: op.clone(), st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Run the confinement runner over `raw_args`, returning the exit code promise (`main`).
+pub fn runner_main(raw_args JsVal) JsVal {
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = runner_parse_args(raw_args)
+        var ws = rn_gp(parsed.share(), "workspace").as_str()
+        var temp = rn_gp(parsed.share(), "temp").as_str()
+        rn_require_dir("--workspace", ws.clone())
+        rn_require_dir("--temp", temp.clone())
+        var pws = rn_gp(parsed.share(), "writeSid")
+        var pts = rn_gp(parsed.share(), "tempWriteSid")
+        var seam = pws.tag() != TAG_UNDEF || pts.tag() != TAG_UNDEF
+        var mode_s = rn_gp(parsed.share(), "mode").as_str()
+        if mode_s == "read-only" && seam {
+            rn_fail("read-only does not accept --write-sid or --temp-write-sid")
+        }
+        if mode_s == "workspace-write" && (pws.tag() == TAG_UNDEF) != (pts.tag() == TAG_UNDEF) {
+            rn_fail("workspace-write requires --write-sid and --temp-write-sid together")
+        }
+        if mode_s == "workspace-write" {
+            assert_temp_root_outside_workspace(ws, temp)
+        }
+        var st = JsVal.of_object()
+        st.set_str("parsed", parsed)
+        st.set_str("seamManaged", JsVal.of_bool(seam))
+        st.set_str("initialized", JsVal.of_bool(false))
+        st.set_str("ownedTempDir", JsVal.of_undefined())
+        st.set_str("sandbox", JsVal.of_undefined())
+        st.set_str("api", JsVal.of_undefined())
+        st.set_str("privateTempDir", JsVal.of_undefined())
+        return promise_then(win32(), rn_mk_cb("after_api", st.share()), rn_mk_cb("on_err", st))
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        var nm = rn_gp(err_v.share(), "name")
+        if nm.tag() != TAG_STR || nm.as_str() != "RunnerFailure" {
+            var ms = rn_gp(err_v, "message")
+            var ms_s = ""
+            if ms.tag() == TAG_STR { ms_s = ms.as_str() }
+            rn_write_stderr(RUNNER_SIGNATURE + ": " + ms_s + "\n")
+        }
+        return promise_resolve(JsVal.of_int(RUNNER_FAILURE_EXIT))
+    }
+    return promise_resolve(JsVal.of_int(0))
+}
+
+/// Control-channel environment variable name re-exported for verification.
+pub fn runner_control_env_name() Str {
+    return SUBPROCESS_CONTROL_ENV
+}

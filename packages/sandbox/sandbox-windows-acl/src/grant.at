@@ -1,0 +1,225 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` write grant materialization mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/grant.ts`
+// (blob 7f7bcc4c574718124132521085c8d6744de675d7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use acl.grant_write
+use acl.revoke_write
+use ffi.alloc_ptr_slot
+use ffi.decode_ptr
+use ffi.is_null_ptr
+use ffi.throw_last_error
+use ffi.win32_sync
+use token.make_well_known_sid
+use win32_abi.WinLowLabelSid
+use win32_abi.WinWorldSid
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+/// Type marker for `AclWriteGrant`.
+pub type AclWriteGrant {
+    pub raw JsVal
+}
+
+fn g_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn g_local_free(api JsVal, ptr JsVal) JsVal {
+    var lf = g_gp(api.share(), "localFree")
+    var a = List<JsVal>.new()
+    a.push(ptr)
+    return proxy_apply(lf, api, a)
+}
+
+fn g_make_agg_error(errors JsVal, msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("AggregateError"))
+    e.set_str("message", JsVal.of_str(msg))
+    e.set_str("errors", errors)
+    return e
+}
+
+fn g_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "add" {
+        var path_v = JsVal.of_undefined()
+        if args.len() > 0 { path_v = args.get(0).share() }
+        var path = ""
+        if path_v.tag() == TAG_STR { path = path_v.as_str() }
+        var standing = false
+        if args.len() > 1 && args.get(1).tag() == TAG_BOOL {
+            standing = args.get(1).as_bool()
+        }
+        if standing {
+            g_gp(st.share(), "standingPaths").arr_push(JsVal.of_str(path.clone()))
+        } else {
+            g_gp(st.share(), "revocablePaths").arr_push(JsVal.of_str(path.clone()))
+        }
+        grant_write(
+            g_gp(st.share(), "api"),
+            path,
+            g_gp(st.share(), "sidPtr"),
+            g_gp(st.share(), "lowLabelSidPtr"),
+            g_gp(st, "worldSidPtr")
+        )
+        return JsVal.of_undefined()
+    }
+    if op == "paths" {
+        var out = JsVal.of_array()
+        var sp = g_gp(st.share(), "standingPaths")
+        var i = 0
+        while i < sp.arr_len() {
+            out.arr_push(sp.arr_get(i))
+            i = i + 1
+        }
+        var rp = g_gp(st, "revocablePaths")
+        var j = 0
+        while j < rp.arr_len() {
+            out.arr_push(rp.arr_get(j))
+            j = j + 1
+        }
+        return out
+    }
+    if op == "dispose" {
+        var api = g_gp(st.share(), "api")
+        var failures = JsVal.of_array()
+        var sid_ptr = g_gp(st.share(), "sidPtr")
+        var rp = g_gp(st.share(), "revocablePaths")
+        var i = 0
+        while i < rp.arr_len() {
+            var pv = rp.arr_get(i)
+            var p = ""
+            if pv.tag() == TAG_STR { p = pv.as_str() }
+            try {
+                var _rv = revoke_write(api.share(), p, sid_ptr.share())
+            } catch m {
+                failures.arr_push(take_thrown_val(m))
+            }
+            i = i + 1
+        }
+        var labels = List<Str>.new()
+        labels.push("write SID")
+        labels.push("Low label SID")
+        labels.push("world SID")
+        var ptrs = List<JsVal>.new()
+        ptrs.push(sid_ptr)
+        ptrs.push(g_gp(st.share(), "lowLabelSidPtr"))
+        ptrs.push(g_gp(st, "worldSidPtr"))
+        var k = 0
+        while k < 3 {
+            var lbl = labels.get(k).clone()
+            var ptr = ptrs.get(k).share()
+            try {
+                var freed = g_local_free(api.share(), ptr)
+                if !is_null_ptr(freed) {
+                    throw_last_error(api.share(), "LocalFree", JsVal.of_str(lbl))
+                }
+            } catch m {
+                failures.arr_push(take_thrown_val(m))
+            }
+            k = k + 1
+        }
+        if failures.arr_len() > 0 {
+            var cnt = failures.arr_len()
+            throw_js_val(g_make_agg_error(failures, "AclWriteGrant dispose completed with " + cnt.to(Str) + " cleanup failure(s)"))
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type GrantCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return g_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GrantCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn g_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = GrantCb { op: op.clone(), st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Create one write SID's provider-lifetime grant materialization (`AclWriteGrant.create`).
+pub fn acl_write_grant_create(write_sid Str, api_opt JsVal) JsVal {
+    var api = api_opt
+    if api.tag() == TAG_UNDEF {
+        api = win32_sync()
+    }
+    var sid_slot = alloc_ptr_slot()
+    var conv_fn = g_gp(api.share(), "convertStringSidToSidW")
+    var ca = List<JsVal>.new()
+    ca.push(JsVal.of_str(write_sid.clone()))
+    ca.push(sid_slot.share())
+    var ok_v = proxy_apply(conv_fn, api.share(), ca)
+    var ok = 0
+    if ok_v.tag() == 3 { ok = ok_v.as_int() }
+    if ok == 0 {
+        throw_last_error(api.share(), "ConvertStringSidToSidW", JsVal.of_str(write_sid))
+    }
+    var sid_ptr = decode_ptr(sid_slot)
+    if is_null_ptr(sid_ptr.share()) {
+        throw_last_error(api.share(), "ConvertStringSidToSidW", JsVal.of_str("null SID for " + write_sid))
+    }
+    var low_ptr = JsVal.of_null()
+    var world_ptr = JsVal.of_null()
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    try {
+        low_ptr = make_well_known_sid(api.share(), WinLowLabelSid)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        var _f1 = g_local_free(api, sid_ptr)
+        throw_js_val(err_v)
+    }
+    try {
+        world_ptr = make_well_known_sid(api.share(), WinWorldSid)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        var _f2 = g_local_free(api.share(), low_ptr)
+        var _f3 = g_local_free(api, sid_ptr)
+        throw_js_val(err_v)
+    }
+    var st = JsVal.of_object()
+    st.set_str("api", api)
+    st.set_str("sidPtr", sid_ptr)
+    st.set_str("lowLabelSidPtr", low_ptr)
+    st.set_str("worldSidPtr", world_ptr)
+    st.set_str("writeSid", JsVal.of_str(write_sid.clone()))
+    st.set_str("revocablePaths", JsVal.of_array())
+    st.set_str("standingPaths", JsVal.of_array())
+
+    var obj = JsVal.of_object()
+    obj.set_str("writeSid", JsVal.of_str(write_sid))
+    obj.set_str("add", g_mk_cb("add", st.share()))
+    obj.set_str("getPaths", g_mk_cb("paths", st.share()))
+    obj.set_str("dispose", g_mk_cb("dispose", st))
+    return obj
+}

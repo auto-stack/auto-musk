@@ -1,0 +1,417 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` diagnosis skill registration mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/acl-skill.ts`
+// (blob 67c5475ca78a711f66b70e2e0dbbf6920da70c08) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:fs`, `node:os`, `yaml`, and packaged asset reads are abstracted through
+// an injectable pure-Auto host seam (`acl_skill_set_host` / `acl_skill_reset_host`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_skill.index.BUNDLED_SKILL_RANK
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Bundled skill name (`ACL_DIAGNOSIS_SKILL`).
+pub const ACL_DIAGNOSIS_SKILL Str = "diagnose-windows-sandbox-acl"
+
+var _ask_host_box List<JsVal> = List<JsVal>.new()
+
+/// Inject host callbacks (`readAsset`, `mkdtemp`, `mkdir`, `writeFile`, `readFile`, `readFileAsync`, `rmDir`, `parseYaml`, `packagedDir`).
+pub fn acl_skill_set_host(host JsVal) void {
+    _ask_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _ask_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto ACL-skill host seam.
+pub fn acl_skill_reset_host() void {
+    _ask_host_box = List<JsVal>.new()
+}
+
+fn ask_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ask_host() JsVal {
+    if _ask_host_box.len() > 0 {
+        return _ask_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn ask_trim(s Str) Str {
+    var n = s.len()
+    var i = 0
+    var start = -1
+    var end = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        var is_ws = cp == 32 || cp == 9 || cp == 10 || cp == 13
+        if !is_ws {
+            if start < 0 { start = i }
+            end = i + 1
+        }
+        i = i + 1
+    }
+    if start < 0 { return "" }
+    return s.slice(start, end).to(Str)
+}
+
+fn ask_starts_with(s Str, pfx Str) bool {
+    var ns = s.len()
+    var np = pfx.len()
+    if np > ns { return false }
+    return s.slice(0, np).to(Str) == pfx
+}
+
+fn ask_find_frontmatter_close(s Str, start int) int {
+    var n = s.len()
+    var i = start
+    while i + 3 <= n {
+        var at_bol = i == start || s.char_at(i - 1).to_codepoint() == 10
+        if at_bol && s.slice(i, i + 3).to(Str) == "---" {
+            var after = i + 3
+            if after == n { return i }
+            var c = s.char_at(after).to_codepoint()
+            if c == 10 { return i }
+            if c == 13 && after + 1 < n && s.char_at(after + 1).to_codepoint() == 10 {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Extract YAML frontmatter `description` and body from SKILL.md (`parseSkill`).
+pub fn parse_skill_markdown(raw Str, path Str) JsVal {
+    var start = -1
+    if ask_starts_with(raw.clone(), "---\n") {
+        start = 4
+    } else if ask_starts_with(raw.clone(), "---\r\n") {
+        start = 5
+    }
+    if start < 0 {
+        throw_plain_error("Error", "dsh-sandbox-windows-acl: " + path + " has no YAML frontmatter")
+    }
+    var close_pos = ask_find_frontmatter_close(raw.clone(), start)
+    if close_pos < 0 {
+        throw_plain_error("Error", "dsh-sandbox-windows-acl: " + path + " has no YAML frontmatter")
+    }
+    var fm_end = close_pos
+    if fm_end > start && raw.char_at(fm_end - 1).to_codepoint() == 10 {
+        fm_end = fm_end - 1
+        if fm_end > start && raw.char_at(fm_end - 1).to_codepoint() == 13 {
+            fm_end = fm_end - 1
+        }
+    }
+    var end_pos = close_pos + 3
+    if end_pos < raw.len() && raw.char_at(end_pos).to_codepoint() == 13 {
+        end_pos = end_pos + 1
+    }
+    if end_pos < raw.len() && raw.char_at(end_pos).to_codepoint() == 10 {
+        end_pos = end_pos + 1
+    }
+    var fm_raw = raw.slice(start, fm_end).to(Str)
+    var host = ask_host()
+    var py_fn = ask_gp(host.share(), "parseYaml")
+    var desc = JsVal.of_undefined()
+    if py_fn.tag() == 7 {
+        var pa = List<JsVal>.new()
+        pa.push(JsVal.of_str(fm_raw))
+        var meta = proxy_apply(py_fn, host, pa)
+        if meta.tag() == TAG_OBJECT {
+            desc = ask_gp(meta, "description")
+        }
+    } else {
+        // Minimal pure-Auto YAML line scan for `description: ...` when no host parser is injected.
+        var i = 0
+        var n = fm_raw.len()
+        while i < n {
+            var line_end = i
+            while line_end < n && fm_raw.char_at(line_end).to_codepoint() != 10 {
+                line_end = line_end + 1
+            }
+            var line = ask_trim(fm_raw.slice(i, line_end).to(Str))
+            if ask_starts_with(line.clone(), "description:") {
+                var val = ask_trim(line.slice(12, line.len()).to(Str))
+                if val.len() >= 2 && ((val.char_at(0).to_codepoint() == 34 && val.char_at(val.len() - 1).to_codepoint() == 34) || (val.char_at(0).to_codepoint() == 39 && val.char_at(val.len() - 1).to_codepoint() == 39)) {
+                    val = val.slice(1, val.len() - 1).to(Str)
+                }
+                desc = JsVal.of_str(val)
+            }
+            i = line_end + 1
+        }
+    }
+    if desc.tag() != TAG_STR || desc.as_str().len() == 0 {
+        throw_plain_error("Error", "dsh-sandbox-windows-acl: " + path + " has no description")
+    }
+    var body = ask_trim(raw.slice(end_pos, raw.len()).to(Str))
+    var out = JsVal.of_object()
+    out.set_str("description", desc)
+    out.set_str("content", JsVal.of_str(body))
+    return out
+}
+
+fn ask_join(base Str, rel Str) Str {
+    if base.len() == 0 { return rel }
+    var last = base.char_at(base.len() - 1).to_codepoint()
+    if last == 47 || last == 92 {
+        return base + rel
+    }
+    return base + "/" + rel
+}
+
+fn ask_finish_get(entry JsVal, loc Str, raw Str) JsVal {
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = parse_skill_markdown(raw, loc)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_v)
+    }
+    var out = JsVal.of_object()
+    var keys = entry.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != "rank" && k != "locator" {
+            out.set_str(k.clone(), ask_gp(entry.share(), k))
+        }
+        i = i + 1
+    }
+    out.set_str("content", ask_gp(parsed, "content"))
+    return promise_resolve(out)
+}
+
+fn ask_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "provider_list" {
+        var arr = JsVal.of_array()
+        arr.arr_push(ask_gp(st, "candidate"))
+        return promise_resolve(arr)
+    }
+    if op == "provider_get" {
+        var entry = JsVal.of_object()
+        if args.len() > 0 { entry = args.get(0).share() }
+        var loc_v = ask_gp(entry.share(), "locator")
+        var loc = ""
+        if loc_v.tag() == TAG_STR { loc = loc_v.as_str() }
+        var host = ask_host()
+        var rfa = ask_gp(host.share(), "readFileAsync")
+        if rfa.tag() == TAG_FUNC {
+            var aa = List<JsVal>.new()
+            aa.push(JsVal.of_str(loc.clone()))
+            var raw_p = proxy_apply(rfa, host, aa)
+            if raw_p.tag() == TAG_OBJECT && ask_gp(raw_p.share(), "then").tag() == TAG_FUNC {
+                var gst = JsVal.of_object()
+                gst.set_str("entry", entry)
+                gst.set_str("loc", JsVal.of_str(loc))
+                return promise_then(raw_p, ask_mk_cb("provider_get_done", gst), JsVal.of_undefined())
+            }
+            var raw_a = ""
+            if raw_p.tag() == TAG_STR { raw_a = raw_p.as_str() }
+            return ask_finish_get(entry, loc, raw_a)
+        }
+        var rf = ask_gp(host.share(), "readFile")
+        var raw = ""
+        if rf.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(JsVal.of_str(loc.clone()))
+            var rv = proxy_apply(rf, host, ra)
+            if rv.tag() == TAG_STR { raw = rv.as_str() }
+        }
+        return ask_finish_get(entry, loc, raw)
+    }
+    if op == "provider_get_done" {
+        var rv = JsVal.of_undefined()
+        if args.len() > 0 { rv = args.get(0).share() }
+        var raw_d = ""
+        if rv.tag() == TAG_STR { raw_d = rv.as_str() }
+        var entry_d = ask_gp(st.share(), "entry")
+        var loc_d = ""
+        var loc_dv = ask_gp(st, "loc")
+        if loc_dv.tag() == TAG_STR { loc_d = loc_dv.as_str() }
+        return ask_finish_get(entry_d, loc_d, raw_d)
+    }
+    if op == "provider_factory" {
+        return ask_gp(st, "provider")
+    }
+    if op == "cleanup" {
+        var host = ask_host()
+        var rm_fn = ask_gp(host.share(), "rmDir")
+        if rm_fn.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(ask_gp(st, "directory"))
+            var _r = proxy_apply(rm_fn, host, ra)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_dispose" {
+        var unreg_fn = ask_gp(st.share(), "unreg")
+        if unreg_fn.tag() == TAG_FUNC {
+            var _u = proxy_apply(unreg_fn, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        var cleanup_fn = ask_gp(st, "cleanup")
+        if cleanup_fn.tag() == TAG_FUNC {
+            var _c = proxy_apply(cleanup_fn, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        var host = ask_host()
+        var mkd_fn = ask_gp(host.share(), "mkdtemp")
+        var dir = "tmp/dsh-acl-skill-default"
+        if mkd_fn.tag() == TAG_FUNC {
+            var ma = List<JsVal>.new()
+            ma.push(JsVal.of_str("dsh-acl-skill-"))
+            var dv = proxy_apply(mkd_fn, host.share(), ma)
+            if dv.tag() == TAG_STR { dir = dv.as_str() }
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("directory", JsVal.of_str(dir.clone()))
+        var cleanup_cb = ask_mk_cb("cleanup", cst)
+        var unreg = JsVal.of_undefined()
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            var pkg_dir = ""
+            var pd_v = ask_gp(host.share(), "packagedDir")
+            if pd_v.tag() == TAG_STR { pkg_dir = pd_v.as_str() }
+            var mkdir_fn = ask_gp(host.share(), "mkdir")
+            if mkdir_fn.tag() == TAG_FUNC {
+                var mda = List<JsVal>.new()
+                mda.push(JsVal.of_str(ask_join(dir.clone(), "scripts")))
+                var _m = proxy_apply(mkdir_fn, host.share(), mda)
+            }
+            var wf_fn = ask_gp(host.share(), "writeFile")
+            var rf_fn = ask_gp(host.share(), "readFile")
+            var files = List<Str>.new()
+            files.push("SKILL.md")
+            files.push("scripts/diagnose-windows-sandbox-acl.ps1")
+            var fi = 0
+            while fi < files.len() {
+                var rel = files.get(fi).clone()
+                var content = ""
+                if rf_fn.tag() == TAG_FUNC {
+                    var rfa = List<JsVal>.new()
+                    rfa.push(JsVal.of_str(ask_join(pkg_dir.clone(), rel.clone())))
+                    var cv = proxy_apply(rf_fn.share(), host.share(), rfa)
+                    if cv.tag() == TAG_STR { content = cv.as_str() }
+                }
+                if wf_fn.tag() == TAG_FUNC {
+                    var wfa = List<JsVal>.new()
+                    wfa.push(JsVal.of_str(ask_join(dir.clone(), rel)))
+                    wfa.push(JsVal.of_str(content))
+                    var _w = proxy_apply(wf_fn.share(), host.share(), wfa)
+                }
+                fi = fi + 1
+            }
+            var locator = ask_join(dir.clone(), "SKILL.md")
+            var md_raw = ""
+            if rf_fn.tag() == TAG_FUNC {
+                var lra = List<JsVal>.new()
+                lra.push(JsVal.of_str(locator.clone()))
+                var lv = proxy_apply(rf_fn, host, lra)
+                if lv.tag() == TAG_STR { md_raw = lv.as_str() }
+            }
+            var parsed = parse_skill_markdown(md_raw, locator.clone())
+            var inv = JsVal.of_object()
+            inv.set_str("modelInvocable", JsVal.of_bool(true))
+            inv.set_str("userInvocable", JsVal.of_bool(true))
+            var rb = JsVal.of_object()
+            rb.set_str("kind", JsVal.of_str("directory"))
+            rb.set_str("path", JsVal.of_str(dir))
+            var cand = JsVal.of_object()
+            cand.set_str("name", JsVal.of_str(ACL_DIAGNOSIS_SKILL))
+            cand.set_str("description", ask_gp(parsed, "description"))
+            cand.set_str("invocation", inv)
+            cand.set_str("provider", JsVal.of_str("dsh-windows-acl"))
+            cand.set_str("source", JsVal.of_str("bundled"))
+            cand.set_str("rank", JsVal.of_int(BUNDLED_SKILL_RANK))
+            cand.set_str("resourceBase", rb)
+            cand.set_str("locator", JsVal.of_str(locator))
+
+            var pst = JsVal.of_object()
+            pst.set_str("candidate", cand)
+            var provider = JsVal.of_object()
+            provider.set_str("name", JsVal.of_str("dsh-windows-acl"))
+            provider.set_str("list", ask_mk_cb("provider_list", pst.share()))
+            provider.set_str("get", ask_mk_cb("provider_get", pst))
+
+            var ctx = ask_gp(st, "ctx")
+            var skills = ask_gp(ctx, "skills")
+            var reg_fn = ask_gp(skills.share(), "registerProvider")
+            var fst = JsVal.of_object()
+            fst.set_str("provider", provider)
+            var fa = List<JsVal>.new()
+            fa.push(ask_mk_cb("provider_factory", fst))
+            unreg = proxy_apply(reg_fn, skills, fa)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            var _cd = proxy_apply(cleanup_cb, JsVal.of_undefined(), List<JsVal>.new())
+            throw_js_val(err_v)
+        }
+        var disp = JsVal.of_object()
+        disp.set_str("unreg", unreg)
+        disp.set_str("cleanup", cleanup_cb)
+        return ask_mk_cb("effect_dispose", disp)
+    }
+    return JsVal.of_undefined()
+}
+
+type AskCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ask_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AskCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ask_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = AskCb { op: op.clone(), st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Register the bundled Windows ACL diagnosis skill (`registerAclDiagnosisSkill`).
+pub fn register_acl_diagnosis_skill(ctx JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    var ef_fn = ask_gp(ctx.share(), "effect")
+    var ea = List<JsVal>.new()
+    ea.push(ask_mk_cb("effect_setup", st))
+    ea.push(JsVal.of_str("Windows ACL diagnosis skill resources"))
+    var _e = proxy_apply(ef_fn, ctx, ea)
+}

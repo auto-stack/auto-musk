@@ -1,0 +1,882 @@
+// Behavioral parity spec for PLAN-197 (`@deepseek-ai/dsh-sandbox-windows-acl` Slice 2/2).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use dsh_skill.index.SkillRegistry
+use dsh_sandbox_windows_acl.win32_abi.DACL_SECURITY_INFORMATION
+use dsh_sandbox_windows_acl.win32_abi.SE_GROUP_LOGON_ID
+use dsh_sandbox_windows_acl.win32_abi.SID_AND_ATTRIBUTES_SIZE
+use dsh_sandbox_windows_acl.win32_abi.TOKEN_GROUPS_OFFSET
+use dsh_sandbox_windows_acl.ffi.alloc_bytes
+use dsh_sandbox_windows_acl.ffi.encode_uint32
+use dsh_sandbox_windows_acl.ffi.write_ptr_le
+use dsh_sandbox_windows_acl.ffi.write_uint16_le
+use dsh_sandbox_windows_acl.ffi.write_uint32_le_f64
+use dsh_sandbox_windows_acl.ffi.write_uint8_at
+use dsh_sandbox_windows_acl.ffi.win32_acl_set_cached_bindings
+use dsh_sandbox_windows_acl.ffi.win32_acl_ffi_reset_cache
+use dsh_sandbox_windows_acl.acl.acl_reset_host
+use dsh_sandbox_windows_acl.path_boundary.pb_reset_host
+use dsh_sandbox_windows_acl.acl_skill.acl_skill_reset_host
+use dsh_sandbox_windows_acl.acl_skill.acl_skill_set_host
+use dsh_sandbox_windows_acl.index.ACL_DIAGNOSIS_SKILL
+use dsh_sandbox_windows_acl.index.acl_sandbox_create
+use dsh_sandbox_windows_acl.index.acl_sandbox_reset_host
+use dsh_sandbox_windows_acl.index.acl_sandbox_set_host
+use dsh_sandbox_windows_acl.index.acl_write_grant_create
+use dsh_sandbox_windows_acl.index.register_acl_diagnosis_skill
+use dsh_sandbox_windows_acl.runner.runner_main
+use dsh_sandbox_windows_acl.runner.runner_reset_host
+use dsh_sandbox_windows_acl.runner.runner_set_host
+use dsh_sandbox_windows_acl.acl_spawn.spawn_sandboxed
+use dsh_sandbox_windows_acl.acl_spawn.spawn_sandboxed_inherited
+use dsh_sandbox_windows_acl.acl_spawn.wait_for_exit
+use dsh_win32_process.index.process_information_type
+use dsh_win32_process.index.require_koffi
+use dsh_win32_process.index.win32_ptr
+use dsh_win32_process.index.win32_ptr_dec
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn settle() void {
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+}
+
+fn await_val(p JsVal) JsVal {
+    settle()
+    if promise_state(p.share()) == 2 {
+        throw_js_val(promise_reason(p))
+        return JsVal.of_undefined()
+    }
+    if promise_state(p.share()) == 1 {
+        return promise_value(p)
+    }
+    return p
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn write_utf16_ascii(buf JsVal, s Str) void {
+    var i = 0
+    while i < s.len() {
+        write_uint16_le(buf.share(), i * 2, s.char_at(i).to_codepoint())
+        i = i + 1
+    }
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e.share(), "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn is_agg(e JsVal) bool {
+    if e.tag() == TAG_OBJECT {
+        var n = gp(e, "name")
+        return n.tag() == TAG_STR && n.as_str() == "AggregateError"
+    }
+    return false
+}
+
+fn encode_pi(slot JsVal, h_proc Str, h_thread Str, pid int, tid int) void {
+    var kf = require_koffi()
+    var enc_fn = gp(kf, "encode")
+    var vals = JsVal.of_object()
+    vals.set_str("hProcess", win32_ptr(h_proc))
+    vals.set_str("hThread", win32_ptr(h_thread))
+    vals.set_str("dwProcessId", JsVal.of_int(pid))
+    vals.set_str("dwThreadId", JsVal.of_int(tid))
+    var a = List<JsVal>.new()
+    a.push(slot)
+    a.push(process_information_type())
+    a.push(vals)
+    var _r = proxy_apply(enc_fn, JsVal.of_undefined(), a)
+}
+
+fn encode_ptr_slot(slot JsVal, addr Str) void {
+    var kf = require_koffi()
+    var ptr_fn = gp(kf.share(), "pointer")
+    var enc_fn = gp(kf, "encode")
+    var pa = List<JsVal>.new()
+    pa.push(JsVal.of_str("void"))
+    var pvoid = proxy_apply(ptr_fn, JsVal.of_undefined(), pa)
+    var ea = List<JsVal>.new()
+    ea.push(slot)
+    ea.push(pvoid)
+    ea.push(win32_ptr(addr))
+    var _r = proxy_apply(enc_fn, JsVal.of_undefined(), ea)
+}
+
+fn encode_u32_slot(slot JsVal, val int) void {
+    var kf = require_koffi()
+    var enc_fn = gp(kf, "encode")
+    var a = List<JsVal>.new()
+    a.push(slot)
+    a.push(JsVal.of_str("uint32"))
+    a.push(JsVal.of_int(val))
+    var _r = proxy_apply(enc_fn, JsVal.of_undefined(), a)
+}
+
+fn dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "conv_ok" {
+        var slot = arg(args, 1)
+        slot.set_str("ptr_val", JsVal.of_str("42"))
+        return JsVal.of_int(1)
+    }
+    if op == "conv_fail" {
+        return JsVal.of_int(0)
+    }
+    if op == "conv_null" {
+        var slot = arg(args, 1)
+        slot.set_str("ptr_val", JsVal.of_str("0"))
+        return JsVal.of_int(1)
+    }
+    if op == "wk_fail" {
+        return JsVal.of_int(0)
+    }
+    if op == "wk_once" {
+        var c = gp(st.share(), "wkCalls").as_int() + 1
+        st.set_str("wkCalls", JsVal.of_int(c))
+        if c == 1 { return JsVal.of_int(1) }
+        return JsVal.of_int(0)
+    }
+    if op == "wk_ok" {
+        return JsVal.of_int(1)
+    }
+    if op == "lf_count" {
+        var c = gp(st.share(), "freeCount").as_int() + 1
+        st.set_str("freeCount", JsVal.of_int(c))
+        return win32_ptr("0")
+    }
+    if op == "lf_toggle" {
+        var fail_f = gp(st, "failLocalFree")
+        if fail_f.tag() == TAG_BOOL && fail_f.as_bool() {
+            return win32_ptr("1")
+        }
+        return win32_ptr("0")
+    }
+    if op == "err_87" {
+        return JsVal.of_int(87)
+    }
+    if op == "fmt_zero" {
+        return JsVal.of_int(0)
+    }
+    if op == "getTempPathW" {
+        var buf = arg(args, 1)
+        write_utf16_ascii(buf, "C:\\TEMP\\")
+        return JsVal.of_int(8)
+    }
+    if op == "createFileW" {
+        return win32_ptr("7")
+    }
+    if op == "ret_1" {
+        return JsVal.of_int(1)
+    }
+    if op == "ret_0" {
+        return JsVal.of_int(0)
+    }
+    if op == "getLengthSid" {
+        return JsVal.of_int(12)
+    }
+    if op == "localAlloc" {
+        var sz = arg(args, 1).as_int()
+        return alloc_bytes(sz)
+    }
+    if op == "getNamedSecurityInfoW" {
+        var fail_r = gp(st, "failReads")
+        if fail_r.tag() == TAG_BOOL && fail_r.as_bool() {
+            return JsVal.of_int(2)
+        }
+        var dacl = arg(args, 5)
+        var sacl = arg(args, 6)
+        var desc = arg(args, 7)
+        dacl.set_str("ptr_val", JsVal.of_str("0"))
+        sacl.set_str("ptr_val", JsVal.of_str("0"))
+        desc.set_str("ptr_val", JsVal.of_str("0"))
+        return JsVal.of_int(0)
+    }
+    if op == "setEntriesInAclW" {
+        var slot = arg(args, 3)
+        slot.set_str("ptr_val", JsVal.of_str("9"))
+        return JsVal.of_int(0)
+    }
+    if op == "setNamedSecurityInfoW" {
+        var info = arg(args, 2).as_int()
+        if info == DACL_SECURITY_INFORMATION {
+            var rc = gp(st.share(), "revokeCount").as_int() + 1
+            st.set_str("revokeCount", JsVal.of_int(rc))
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "openProcess" {
+        return win32_ptr("101")
+    }
+    if op == "openProcessToken" {
+        var slot = arg(args, 2)
+        slot.set_str("ptr_val", JsVal.of_str("202"))
+        return JsVal.of_int(1)
+    }
+    if op == "getTokenInformation" {
+        var cls = arg(args, 1).as_int()
+        var buf = arg(args, 2)
+        var needed = arg(args, 4)
+        if cls == 2 {
+            encode_uint32(needed, JsVal.of_int(TOKEN_GROUPS_OFFSET + SID_AND_ATTRIBUTES_SIZE))
+            if buf.tag() == TAG_NULL { return JsVal.of_int(0) }
+            write_uint32_le_f64(buf.share(), 0, 1.0d)
+            write_ptr_le(buf.share(), 8, "888")
+            write_uint32_le_f64(buf.share(), 16, SE_GROUP_LOGON_ID)
+            return JsVal.of_int(1)
+        }
+        if cls == 6 {
+            encode_uint32(needed, JsVal.of_int(8))
+            if buf.tag() == TAG_NULL { return JsVal.of_int(0) }
+            write_ptr_le(buf.share(), 0, "9002")
+            return JsVal.of_int(1)
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "createRestrictedToken" {
+        var slot = arg(args, 8)
+        slot.set_str("ptr_val", JsVal.of_str("99"))
+        return JsVal.of_int(1)
+    }
+    if op == "setConsoleCtrlHandler" {
+        return JsVal.of_int(1)
+    }
+    if op == "setEnvironmentVariableW" {
+        return JsVal.of_int(1)
+    }
+    if op == "createPipe" {
+        encode_ptr_slot(arg(args, 0), "11")
+        encode_ptr_slot(arg(args, 1), "12")
+        return JsVal.of_int(1)
+    }
+    if op == "createProcessAsUserW" {
+        var tok_dec = win32_ptr_dec(arg(args, 0))
+        st.set_str("capturedTokenOk", JsVal.of_bool(tok_dec == "99"))
+        encode_pi(arg(args, 10), "15", "16", 4321, 4322)
+        return JsVal.of_int(1)
+    }
+    if op == "waitForSingleObject" {
+        return JsVal.of_int(0)
+    }
+    if op == "getExitCodeProcess" {
+        encode_u32_slot(arg(args, 1), 7)
+        return JsVal.of_int(1)
+    }
+    // Host fs/skill callbacks
+    if op == "is_dir_true" {
+        return JsVal.of_bool(true)
+    }
+    if op == "resolve_id" {
+        return arg(args, 0)
+    }
+    if op == "cwd_fixed" {
+        return JsVal.of_str("C:\\ws")
+    }
+    if op == "skill_mkdtemp" {
+        return JsVal.of_str("C:\\tmp\\dsh-acl-skill-1")
+    }
+    if op == "skill_mkdir" {
+        return JsVal.of_undefined()
+    }
+    if op == "skill_write" {
+        var p = arg(args, 0).as_str()
+        var c = arg(args, 1)
+        var files = gp(st, "files")
+        files.set_str(p, c)
+        return JsVal.of_undefined()
+    }
+    if op == "skill_read" {
+        var p = arg(args, 0).as_str()
+        var files = gp(st, "files")
+        var v = gp(files, p)
+        if v.tag() == TAG_STR { return v }
+        return JsVal.of_str("")
+    }
+    if op == "skill_rm" {
+        st.set_str("rmCalled", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "rn_stderr" {
+        var ln = arg(args, 0)
+        gp(st, "lines").arr_push(ln)
+        return JsVal.of_undefined()
+    }
+    if op == "rn_is_dir" {
+        return JsVal.of_bool(true)
+    }
+    if op == "effect_run" {
+        var cb = arg(args, 0)
+        var disp = proxy_apply(cb, JsVal.of_undefined(), List<JsVal>.new())
+        st.set_str("disp", disp)
+        return disp
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn make_sandbox_api(st JsVal) JsVal {
+    var api = JsVal.of_object()
+    api.set_str("convertStringSidToSidW", mk_cb("conv_ok", st.share()))
+    api.set_str("createWellKnownSid", mk_cb("wk_ok", st.share()))
+    api.set_str("isValidSid", mk_cb("ret_1", st.share()))
+    api.set_str("getLengthSid", mk_cb("getLengthSid", st.share()))
+    api.set_str("copySid", mk_cb("ret_1", st.share()))
+    api.set_str("localAlloc", mk_cb("localAlloc", st.share()))
+    api.set_str("localFree", mk_cb("lf_toggle", st.share()))
+    api.set_str("initializeAcl", mk_cb("ret_1", st.share()))
+    api.set_str("addMandatoryAce", mk_cb("ret_1", st.share()))
+    api.set_str("getTempPathW", mk_cb("getTempPathW", st.share()))
+    api.set_str("createFileW", mk_cb("createFileW", st.share()))
+    api.set_str("lockFileEx", mk_cb("ret_1", st.share()))
+    api.set_str("unlockFileEx", mk_cb("ret_1", st.share()))
+    api.set_str("closeHandle", mk_cb("ret_1", st.share()))
+    api.set_str("getNamedSecurityInfoW", mk_cb("getNamedSecurityInfoW", st.share()))
+    api.set_str("setEntriesInAclW", mk_cb("setEntriesInAclW", st.share()))
+    api.set_str("setNamedSecurityInfoW", mk_cb("setNamedSecurityInfoW", st.share()))
+    api.set_str("openProcess", mk_cb("openProcess", st.share()))
+    api.set_str("openProcessToken", mk_cb("openProcessToken", st.share()))
+    api.set_str("getTokenInformation", mk_cb("getTokenInformation", st.share()))
+    api.set_str("setTokenInformation", mk_cb("ret_1", st.share()))
+    api.set_str("createRestrictedToken", mk_cb("createRestrictedToken", st.share()))
+    api.set_str("setConsoleCtrlHandler", mk_cb("setConsoleCtrlHandler", st.share()))
+    api.set_str("setEnvironmentVariableW", mk_cb("setEnvironmentVariableW", st.share()))
+    api.set_str("createPipe", mk_cb("createPipe", st.share()))
+    api.set_str("setHandleInformation", mk_cb("ret_1", st.share()))
+    api.set_str("createProcessAsUserW", mk_cb("createProcessAsUserW", st.share()))
+    api.set_str("waitForSingleObject", mk_cb("waitForSingleObject", st.share()))
+    api.set_str("getExitCodeProcess", mk_cb("getExitCodeProcess", st.share()))
+    api.set_str("getLastError", mk_cb("err_87", st.share()))
+    api.set_str("formatMessageW", mk_cb("fmt_zero", st))
+    return api
+}
+
+fn new_st() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("wkCalls", JsVal.of_int(0))
+    st.set_str("freeCount", JsVal.of_int(0))
+    st.set_str("revokeCount", JsVal.of_int(0))
+    st.set_str("failReads", JsVal.of_bool(false))
+    st.set_str("failLocalFree", JsVal.of_bool(false))
+    st.set_str("capturedTokenOk", JsVal.of_bool(false))
+    return st
+}
+
+fn case_1_write_grant_lifecycle() void {
+    var c = "case_1_write_grant_lifecycle"
+    var parse_fail = false
+    try {
+        var a1 = JsVal.of_object()
+        a1.set_str("convertStringSidToSidW", mk_cb("conv_fail", JsVal.of_object()))
+        a1.set_str("getLastError", mk_cb("err_87", JsVal.of_object()))
+        a1.set_str("formatMessageW", mk_cb("fmt_zero", JsVal.of_object()))
+        var _g1 = acl_write_grant_create("S-1-4-abc-1", a1)
+    } catch m {
+        parse_fail = str_contains(err_msg(take_thrown_val(m)), "ConvertStringSidToSidW")
+    }
+
+    var null_sid = false
+    try {
+        var a2 = JsVal.of_object()
+        a2.set_str("convertStringSidToSidW", mk_cb("conv_null", JsVal.of_object()))
+        a2.set_str("getLastError", mk_cb("err_87", JsVal.of_object()))
+        a2.set_str("formatMessageW", mk_cb("fmt_zero", JsVal.of_object()))
+        var _g2 = acl_write_grant_create("S-1-4-42-42", a2)
+    } catch m {
+        null_sid = str_contains(err_msg(take_thrown_val(m)), "null SID")
+    }
+
+    var low_st = new_st()
+    var low_fail = false
+    try {
+        var a3 = JsVal.of_object()
+        a3.set_str("convertStringSidToSidW", mk_cb("conv_ok", low_st.share()))
+        a3.set_str("createWellKnownSid", mk_cb("wk_fail", low_st.share()))
+        a3.set_str("localFree", mk_cb("lf_count", low_st.share()))
+        a3.set_str("getLastError", mk_cb("err_87", low_st.share()))
+        a3.set_str("formatMessageW", mk_cb("fmt_zero", low_st.share()))
+        var _g3 = acl_write_grant_create("S-1-4-42-42", a3)
+    } catch _m {
+        low_fail = true
+    }
+
+    var world_st = new_st()
+    var world_fail = false
+    try {
+        var a4 = JsVal.of_object()
+        a4.set_str("convertStringSidToSidW", mk_cb("conv_ok", world_st.share()))
+        a4.set_str("createWellKnownSid", mk_cb("wk_once", world_st.share()))
+        a4.set_str("isValidSid", mk_cb("ret_1", world_st.share()))
+        a4.set_str("localFree", mk_cb("lf_count", world_st.share()))
+        a4.set_str("getLastError", mk_cb("err_87", world_st.share()))
+        a4.set_str("formatMessageW", mk_cb("fmt_zero", world_st.share()))
+        var _g4 = acl_write_grant_create("S-1-4-42-42", a4)
+    } catch _m {
+        world_fail = true
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("parseFailThrew", JsVal.of_bool(parse_fail))
+    f1.set_str("nullSidThrew", JsVal.of_bool(null_sid))
+    f1.set_str("lowFailThrew", JsVal.of_bool(low_fail))
+    f1.set_str("lowFailFreedCount", gp(low_st, "freeCount"))
+    f1.set_str("worldFailThrew", JsVal.of_bool(world_fail))
+    f1.set_str("worldFailFreedCount", gp(world_st, "freeCount"))
+    emit(c, 1, "create_fail_closed", f1)
+
+    var s1 = new_st()
+    var api1 = make_sandbox_api(s1.share())
+    var g1 = acl_write_grant_create("S-1-4-42-42", api1)
+    var add1_a = List<JsVal>.new()
+    add1_a.push(JsVal.of_str("C:\\ws"))
+    add1_a.push(JsVal.of_bool(true))
+    var _r1 = proxy_apply(gp(g1.share(), "add"), g1.share(), add1_a)
+    var add1_b = List<JsVal>.new()
+    add1_b.push(JsVal.of_str("C:\\tmp-sess"))
+    add1_b.push(JsVal.of_bool(false))
+    var _r2 = proxy_apply(gp(g1.share(), "add"), g1.share(), add1_b)
+    var paths = proxy_apply(gp(g1.share(), "getPaths"), g1.share(), List<JsVal>.new())
+    var _d1 = proxy_apply(gp(g1.share(), "dispose"), g1, List<JsVal>.new())
+
+    var s2 = new_st()
+    var api2 = make_sandbox_api(s2.share())
+    var g2 = acl_write_grant_create("S-1-4-42-42", api2)
+    var add2 = List<JsVal>.new()
+    add2.push(JsVal.of_str("C:\\granted"))
+    var _r3 = proxy_apply(gp(g2.share(), "add"), g2.share(), add2)
+    s2.set_str("failReads", JsVal.of_bool(true))
+    var rev_agg = false
+    try {
+        var _d2 = proxy_apply(gp(g2.share(), "dispose"), g2, List<JsVal>.new())
+    } catch m {
+        rev_agg = is_agg(take_thrown_val(m))
+    }
+
+    var s3 = new_st()
+    var api3 = make_sandbox_api(s3.share())
+    var g3 = acl_write_grant_create("S-1-4-42-42", api3)
+    s3.set_str("failLocalFree", JsVal.of_bool(true))
+    var free_agg = false
+    try {
+        var _d3 = proxy_apply(gp(g3.share(), "dispose"), g3, List<JsVal>.new())
+    } catch m {
+        free_agg = is_agg(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("paths", paths)
+    f2.set_str("revokeCount", gp(s1, "revokeCount"))
+    f2.set_str("disposeRevokeAgg", JsVal.of_bool(rev_agg))
+    f2.set_str("disposeFreeAgg", JsVal.of_bool(free_agg))
+    emit(c, 2, "grant_add_and_dispose", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn try_sb(opts JsVal) bool {
+    var threw = false
+    try {
+        var _sb = acl_sandbox_create(opts)
+    } catch _m {
+        threw = true
+    }
+    return threw
+}
+
+fn case_2_sandbox_and_spawn() void {
+    var c = "case_2_sandbox_and_spawn"
+    var host = JsVal.of_object()
+    host.set_str("isDir", mk_cb("is_dir_true", JsVal.of_object()))
+    host.set_str("resolve", mk_cb("resolve_id", JsVal.of_object()))
+    host.set_str("cwd", mk_cb("cwd_fixed", JsVal.of_object()))
+    acl_sandbox_set_host(host)
+
+    var wdirs = JsVal.of_array()
+    wdirs.arr_push(JsVal.of_str("C:\\ws"))
+
+    var o1 = JsVal.of_object()
+    o1.set_str("writableDirs", wdirs.share())
+    o1.set_str("tempDir", JsVal.of_null())
+    o1.set_str("mode", JsVal.of_str("workspace-write"))
+    var ww_missing_sid = try_sb(o1)
+
+    var o2 = JsVal.of_object()
+    o2.set_str("writableDirs", wdirs.share())
+    o2.set_str("writeSid", JsVal.of_str("S-1-4-1-2"))
+    o2.set_str("mode", JsVal.of_str("workspace-write"))
+    var ww_missing_temp = try_sb(o2)
+
+    var o3 = JsVal.of_object()
+    o3.set_str("writableDirs", JsVal.of_array())
+    o3.set_str("tempDir", JsVal.of_str("C:\\tmp"))
+    o3.set_str("mode", JsVal.of_str("read-only"))
+    var ro_with_temp = try_sb(o3)
+
+    var o4 = JsVal.of_object()
+    o4.set_str("writableDirs", JsVal.of_array())
+    o4.set_str("writeSid", JsVal.of_str("S-1-4-1-2"))
+    o4.set_str("mode", JsVal.of_str("read-only"))
+    var ro_with_sid = try_sb(o4)
+
+    var o5 = JsVal.of_object()
+    o5.set_str("writableDirs", wdirs.share())
+    o5.set_str("tempDir", JsVal.of_str("C:\\tmp"))
+    o5.set_str("writeSid", JsVal.of_str("S-1-4-1-2"))
+    o5.set_str("mode", JsVal.of_str("workspace-write"))
+    var ww_temp_missing_sid = try_sb(o5)
+
+    var o6 = JsVal.of_object()
+    o6.set_str("writableDirs", wdirs.share())
+    o6.set_str("tempDir", JsVal.of_null())
+    o6.set_str("writeSid", JsVal.of_str("S-1-4-1-2"))
+    o6.set_str("tempWriteSid", JsVal.of_str("S-1-4-1-2-1"))
+    o6.set_str("mode", JsVal.of_str("workspace-write"))
+    var null_temp_with_sid = try_sb(o6)
+
+    var o7 = JsVal.of_object()
+    o7.set_str("writableDirs", wdirs.share())
+    o7.set_str("tempDir", JsVal.of_str("C:\\tmp"))
+    o7.set_str("writeSid", JsVal.of_str("S-1-4-1-2"))
+    o7.set_str("tempWriteSid", JsVal.of_str("S-1-4-1-2"))
+    o7.set_str("mode", JsVal.of_str("workspace-write"))
+    var same_sids = try_sb(o7)
+
+    var oro = JsVal.of_object()
+    oro.set_str("writableDirs", JsVal.of_array())
+    oro.set_str("mode", JsVal.of_str("read-only"))
+    var ro_sb = acl_sandbox_create(oro)
+
+    var oww = JsVal.of_object()
+    oww.set_str("writableDirs", wdirs)
+    oww.set_str("tempDir", JsVal.of_str("C:\\tmp"))
+    oww.set_str("writeSid", JsVal.of_str("S-1-4-1-2"))
+    oww.set_str("tempWriteSid", JsVal.of_str("S-1-4-1-2-1"))
+    oww.set_str("mode", JsVal.of_str("workspace-write"))
+    var ww_sb = acl_sandbox_create(oww)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("wwMissingSid", JsVal.of_bool(ww_missing_sid))
+    f1.set_str("wwMissingTemp", JsVal.of_bool(ww_missing_temp))
+    f1.set_str("roWithTemp", JsVal.of_bool(ro_with_temp))
+    f1.set_str("roWithSid", JsVal.of_bool(ro_with_sid))
+    f1.set_str("wwTempMissingSid", JsVal.of_bool(ww_temp_missing_sid))
+    f1.set_str("nullTempWithSid", JsVal.of_bool(null_temp_with_sid))
+    f1.set_str("sameSids", JsVal.of_bool(same_sids))
+    f1.set_str("validRoMode", gp(ro_sb, "mode"))
+    f1.set_str("validWwMode", gp(ww_sb.share(), "mode"))
+    emit(c, 1, "ctor_validation", f1)
+
+    var spawn_before_init = false
+    try {
+        var sa = List<JsVal>.new()
+        var sp = JsVal.of_object()
+        sp.set_str("command", JsVal.of_str("cmd.exe"))
+        sa.push(sp)
+        var _ch = proxy_apply(gp(ww_sb.share(), "spawn"), ww_sb.share(), sa)
+    } catch _m {
+        spawn_before_init = true
+    }
+
+    var temp_before = proxy_apply(gp(ww_sb.share(), "getTempDir"), ww_sb.share(), List<JsVal>.new())
+    var sp_st = new_st()
+    var sp_api = make_sandbox_api(sp_st.share())
+    var sp_args = JsVal.of_array()
+    sp_args.arr_push(JsVal.of_str("/c"))
+    sp_args.arr_push(JsVal.of_str("echo"))
+    var sp_opts = JsVal.of_object()
+    sp_opts.set_str("command", JsVal.of_str("cmd.exe"))
+    sp_opts.set_str("args", sp_args)
+    sp_opts.set_str("cwd", JsVal.of_str("C:\\ws"))
+    var spawned = spawn_sandboxed(sp_api.share(), win32_ptr("99"), sp_opts)
+    var wait_ec = wait_for_exit(sp_api, gp(spawned.share(), "process"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("hasSpawnExports", JsVal.of_bool(true))
+    f2.set_str("spawnBeforeInit", JsVal.of_bool(spawn_before_init))
+    f2.set_str("tempBeforeInitUndef", JsVal.of_bool(temp_before.tag() == TAG_UNDEF))
+    f2.set_str("writableDirsLen", JsVal.of_int(gp(ww_sb, "writableDirs").arr_len()))
+    f2.set_str("spawnedPid", gp(spawned, "pid"))
+    f2.set_str("capturedTokenOk", gp(sp_st, "capturedTokenOk"))
+    f2.set_str("waitExitCode", wait_ec)
+    emit(c, 2, "spawn_and_guards", f2)
+    acl_sandbox_reset_host()
+    print("CASE_PASS|" + c)
+}
+
+fn run_rn_fail(args_list List<Str>) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("lines", JsVal.of_array())
+    var host = JsVal.of_object()
+    host.set_str("isDir", mk_cb("rn_is_dir", st.share()))
+    host.set_str("writeStderr", mk_cb("rn_stderr", st.share()))
+    runner_set_host(host)
+    var api = make_sandbox_api(new_st())
+    win32_acl_set_cached_bindings(api)
+    var raw = JsVal.of_array()
+    var i = 0
+    while i < args_list.len() {
+        raw.arr_push(JsVal.of_str(args_list.get(i).clone()))
+        i = i + 1
+    }
+    var p = runner_main(raw)
+    var ec = await_val(p).as_int()
+    win32_acl_ffi_reset_cache()
+    runner_reset_host()
+    var lines = gp(st, "lines")
+    var joined = ""
+    var j = 0
+    while j < lines.arr_len() {
+        joined = joined + lines.arr_get(j).as_str()
+        j = j + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("code", JsVal.of_int(ec))
+    out.set_str("stderr", JsVal.of_str(joined))
+    return out
+}
+
+fn case_3_runner_and_acl_skill() void {
+    var c = "case_3_runner_and_acl_skill"
+    var files = JsVal.of_object()
+    files.set_str("pkg/SKILL.md", JsVal.of_str("---\ndescription: 'Use on Windows for unexpected DSH sandbox access denials.'\n---\n\nRun scripts\\diagnose-windows-sandbox-acl.ps1\n"))
+    files.set_str("pkg/scripts/diagnose-windows-sandbox-acl.ps1", JsVal.of_str("# diag"))
+    var sst = JsVal.of_object()
+    sst.set_str("files", files.share())
+    sst.set_str("rmCalled", JsVal.of_bool(false))
+    var shost = JsVal.of_object()
+    shost.set_str("packagedDir", JsVal.of_str("pkg"))
+    shost.set_str("mkdtemp", mk_cb("skill_mkdtemp", sst.share()))
+    shost.set_str("mkdir", mk_cb("skill_mkdir", sst.share()))
+    shost.set_str("writeFile", mk_cb("skill_write", sst.share()))
+    shost.set_str("readFile", mk_cb("skill_read", sst.share()))
+    shost.set_str("rmDir", mk_cb("skill_rm", sst.share()))
+    acl_skill_set_host(shost)
+
+    var ctx = Context.new()
+    var svc = SkillRegistry.create(ctx, JsVal.of_object()).js_val
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _ip = proxy_apply(init_fn, svc, List<JsVal>.new())
+        settle()
+    }
+    var reg_ctx = JsVal.of_object()
+    reg_ctx.set_str("skills", gp(ctx.js_val.share(), "skills"))
+    reg_ctx.set_str("effect", mk_cb("effect_run", sst.share()))
+    register_acl_diagnosis_skill(reg_ctx)
+
+    var skills = gp(ctx.js_val, "skills")
+    var list_fn1 = gp(skills.share(), "list")
+    var list_p1 = proxy_apply(list_fn1, skills.share(), List<JsVal>.new())
+    var catalog = await_val(list_p1)
+    var entry = catalog.arr_get(0)
+    var listed_name = gp(entry.share(), "name").as_str()
+    var provider = gp(entry.share(), "provider").as_str()
+    var source = gp(entry.share(), "source").as_str()
+    var inv = gp(entry.share(), "invocation")
+    var model_inv = gp(inv.share(), "modelInvocable").as_bool()
+    var user_inv = gp(inv, "userInvocable").as_bool()
+
+    var ga1 = List<JsVal>.new()
+    ga1.push(JsVal.of_str(ACL_DIAGNOSIS_SKILL))
+    var get_fn1 = gp(skills.share(), "get")
+    var get_p1 = proxy_apply(get_fn1, skills.share(), ga1)
+    var loaded = await_val(get_p1)
+    var loaded_content = gp(loaded.share(), "content").as_str()
+    var loaded_has_script = str_contains(loaded_content, "scripts\\diagnose-windows-sandbox-acl.ps1")
+    var res_dir = gp(gp(loaded, "resourceBase"), "path").as_str()
+
+    var loc_md = res_dir + "/SKILL.md"
+    files.set_str(loc_md.clone(), JsVal.of_str("# Invalid skill"))
+    var missing_fm_rej = false
+    var ga2 = List<JsVal>.new()
+    ga2.push(JsVal.of_str(ACL_DIAGNOSIS_SKILL))
+    var get_fn2 = gp(skills.share(), "get")
+    var p2 = proxy_apply(get_fn2, skills.share(), ga2)
+    settle()
+    if promise_state(p2.share()) == 2 {
+        missing_fm_rej = str_contains(err_msg(promise_reason(p2)), "has no YAML frontmatter")
+    }
+
+    files.set_str(loc_md, JsVal.of_str("---\ndescription: \"\"\n---\nBody"))
+    var empty_desc_rej = false
+    var ga3 = List<JsVal>.new()
+    ga3.push(JsVal.of_str(ACL_DIAGNOSIS_SKILL))
+    var get_fn3 = gp(skills.share(), "get")
+    var p3 = proxy_apply(get_fn3, skills.share(), ga3)
+    settle()
+    if promise_state(p3.share()) == 2 {
+        empty_desc_rej = str_contains(err_msg(promise_reason(p3)), "has no description")
+    }
+
+    var disp = gp(sst.share(), "disp")
+    var _dr = proxy_apply(disp, JsVal.of_undefined(), List<JsVal>.new())
+    var list_fn2 = gp(skills.share(), "list")
+    var list_p2 = proxy_apply(list_fn2, skills, List<JsVal>.new())
+    var after_list = await_val(list_p2)
+    var after_len = after_list.arr_len()
+    var rm_called = gp(sst, "rmCalled").as_bool()
+    acl_skill_reset_host()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("listedName", JsVal.of_str(listed_name))
+    f1.set_str("provider", JsVal.of_str(provider))
+    f1.set_str("source", JsVal.of_str(source))
+    f1.set_str("modelInvocable", JsVal.of_bool(model_inv))
+    f1.set_str("userInvocable", JsVal.of_bool(user_inv))
+    f1.set_str("loadedHasScript", JsVal.of_bool(loaded_has_script))
+    f1.set_str("missingFmRejected", JsVal.of_bool(missing_fm_rej))
+    f1.set_str("emptyDescRejected", JsVal.of_bool(empty_desc_rej))
+    f1.set_str("afterDisposeLen", JsVal.of_int(after_len))
+    f1.set_str("rmCalled", JsVal.of_bool(rm_called))
+    emit(c, 1, "acl_skill_lifecycle", f1)
+
+    var a1 = List<Str>.new()
+    a1.push("--temp")
+    a1.push("C:\\tmp")
+    a1.push("--mode")
+    a1.push("read-only")
+    a1.push("--")
+    a1.push("cmd.exe")
+    var r1 = run_rn_fail(a1)
+
+    var a2 = List<Str>.new()
+    a2.push("--workspace")
+    a2.push("C:\\ws")
+    a2.push("--temp")
+    a2.push("C:\\tmp")
+    a2.push("--mode")
+    a2.push("invalid")
+    a2.push("--")
+    a2.push("cmd.exe")
+    var r2 = run_rn_fail(a2)
+
+    var a3 = List<Str>.new()
+    a3.push("--workspace")
+    a3.push("C:\\ws")
+    a3.push("--temp")
+    a3.push("C:\\tmp")
+    a3.push("--mode")
+    a3.push("read-only")
+    a3.push("--write-sid")
+    a3.push("S-1-4-1-2")
+    a3.push("--")
+    a3.push("cmd.exe")
+    var r3 = run_rn_fail(a3)
+
+    var a4 = List<Str>.new()
+    a4.push("--workspace")
+    a4.push("C:\\ws")
+    a4.push("--temp")
+    a4.push("C:\\tmp")
+    a4.push("--mode")
+    a4.push("workspace-write")
+    a4.push("--write-sid")
+    a4.push("S-1-4-1-2")
+    a4.push("--temp-write-sid")
+    a4.push("S-1-4-3-4-1")
+    a4.push("--")
+    a4.push("cmd.exe")
+    var r4 = run_rn_fail(a4)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("missingWsExit", gp(r1.share(), "code"))
+    f2.set_str("missingWsSig", JsVal.of_bool(str_contains(gp(r1, "stderr").as_str(), "windows-acl-run: missing --workspace")))
+    f2.set_str("badModeExit", gp(r2.share(), "code"))
+    f2.set_str("badModeSig", JsVal.of_bool(str_contains(gp(r2, "stderr").as_str(), "windows-acl-run: unknown mode: invalid")))
+    f2.set_str("roSidExit", gp(r3.share(), "code"))
+    f2.set_str("roSidSig", JsVal.of_bool(str_contains(gp(r3, "stderr").as_str(), "windows-acl-run: read-only does not accept --write-sid or --temp-write-sid")))
+    f2.set_str("mismatchSidExit", gp(r4.share(), "code"))
+    f2.set_str("mismatchSidSig", JsVal.of_bool(str_contains(gp(r4, "stderr").as_str(), "windows-acl-run: --write-sid does not match --workspace")))
+    emit(c, 2, "runner_fail_closed", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_write_grant_lifecycle()
+    case_2_sandbox_and_spawn()
+    case_3_runner_and_acl_skill()
+    acl_reset_host()
+    pb_reset_host()
+    print("ALL_SPEC_PASS|3")
+}
