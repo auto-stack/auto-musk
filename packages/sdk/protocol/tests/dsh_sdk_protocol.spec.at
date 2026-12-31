@@ -1,0 +1,404 @@
+// Behavioral parity spec for PLAN-251 (`@deepseek-ai/dsh-sdk-protocol`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use schemastery.index.js_json_stringify
+use dsh_sdk_protocol.index.SDK_SERVER_INFO_NAME
+use dsh_sdk_protocol.index.json_rpc_line_transport_create
+
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "stream_on" {
+        var ev = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { ev = args.get(0).as_str() }
+        var fn_v = JsVal.of_undefined()
+        if args.len() > 1 { fn_v = args.get(1).share() }
+        var ls = gp(st.share(), "listeners")
+        var arr = gp(ls.share(), ev.clone())
+        if arr.tag() == 0 {
+            arr = JsVal.of_array()
+            ls.set_str(ev, arr.share())
+        }
+        arr.arr_push(fn_v)
+        return st
+    }
+    if op == "stream_off" {
+        var ev = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { ev = args.get(0).as_str() }
+        var ls = gp(st, "listeners")
+        ls.set_str(ev, JsVal.of_array())
+        return st
+    }
+    if op == "stream_emit" {
+        var ev = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { ev = args.get(0).as_str() }
+        var ls = gp(st, "listeners")
+        var arr = gp(ls, ev)
+        if arr.tag() == TAG_ARRAY {
+            var i = 0
+            while i < arr.arr_len() {
+                var cb = arr.arr_get(i)
+                if cb.tag() == TAG_FUNC {
+                    var ca = List<JsVal>.new()
+                    if args.len() > 1 { ca.push(args.get(1).share()) }
+                    var _r = proxy_apply(cb, JsVal.of_undefined(), ca)
+                }
+                i = i + 1
+            }
+        }
+        return JsVal.of_bool(true)
+    }
+    if op == "stream_write" {
+        var chunk = JsVal.of_undefined()
+        if args.len() > 0 { chunk = args.get(0).share() }
+        var peer = gp(st, "peer")
+        if peer.tag() == 6 {
+            var ea = List<JsVal>.new()
+            ea.push(JsVal.of_str("data"))
+            ea.push(chunk)
+            var _e = proxy_apply(gp(peer.share(), "emit"), peer, ea)
+        }
+        if args.len() > 1 && args.get(1).tag() == TAG_FUNC {
+            var _c = proxy_apply(args.get(1).share(), JsVal.of_undefined(), List<JsVal>.new())
+        }
+        return JsVal.of_bool(true)
+    }
+    if op == "echo_handler" {
+        var method = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { method = args.get(0).as_str() }
+        var params = JsVal.of_object()
+        if args.len() > 1 { params = args.get(1).share() }
+        var res = JsVal.of_object()
+        res.set_str("method", JsVal.of_str(method))
+        res.set_str("echoed", params)
+        return promise_resolve(res)
+    }
+    if op == "boom_handler" {
+        var e = JsVal.of_object()
+        e.set_str("name", JsVal.of_str("Error"))
+        e.set_str("message", JsVal.of_str("handler boom"))
+        return promise_reject(e)
+    }
+    if op == "push_notif" {
+        var method = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { method = args.get(0).as_str() }
+        var params = JsVal.of_object()
+        if args.len() > 1 { params = args.get(1).share() }
+        var item = JsVal.of_object()
+        item.set_str("method", JsVal.of_str(method))
+        item.set_str("params", params)
+        st.arr_push(item)
+        return JsVal.of_undefined()
+    }
+    if op == "ac_add" {
+        if args.len() > 1 {
+            st.set_str("listener", args.get(1).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ac_remove" {
+        st.set_str("listener", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpSpecCb { op: op, st: st })
+}
+
+fn make_stream() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("listeners", JsVal.of_object())
+    s.set_str("peer", JsVal.of_undefined())
+    s.set_str("on", mk_cb("stream_on", s.share()))
+    s.set_str("off", mk_cb("stream_off", s.share()))
+    s.set_str("emit", mk_cb("stream_emit", s.share()))
+    s.set_str("write", mk_cb("stream_write", s.share()))
+    return s
+}
+
+fn make_pair() JsVal {
+    var a_to_b = make_stream()
+    var b_to_a = make_stream()
+    var a_in = make_stream()
+    var b_in = make_stream()
+    a_to_b.set_str("peer", b_in.share())
+    b_to_a.set_str("peer", a_in.share())
+    var a = json_rpc_line_transport_create(a_in.share(), a_to_b.share())
+    var b = json_rpc_line_transport_create(b_in.share(), b_to_a.share())
+    var p = JsVal.of_object()
+    p.set_str("a", a)
+    p.set_str("b", b)
+    p.set_str("aToB", b_in)
+    return p
+}
+
+fn make_ac() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_undefined())
+    sig.set_str("listener", JsVal.of_undefined())
+    sig.set_str("addEventListener", mk_cb("ac_add", sig.share()))
+    sig.set_str("removeEventListener", mk_cb("ac_remove", sig.share()))
+    return sig
+}
+
+fn fire_abort(sig JsVal, reason JsVal) void {
+    sig.set_str("aborted", JsVal.of_bool(true))
+    sig.set_str("reason", reason)
+    var cb = gp(sig, "listener")
+    if cb.tag() == TAG_FUNC {
+        var _r = proxy_apply(cb, JsVal.of_undefined(), List<JsVal>.new())
+    }
+}
+
+fn case_1_rpc_and_notify() void {
+    var c = "case_1_rpc_and_notify"
+    var p1 = make_pair()
+    var a = gp(p1.share(), "a")
+    var b = gp(p1, "b")
+    var notifs = JsVal.of_array()
+
+    var hr = List<JsVal>.new()
+    hr.push(mk_cb("echo_handler", JsVal.of_object()))
+    var _r1 = proxy_apply(gp(a.share(), "onRequest"), a.share(), hr)
+
+    var hn = List<JsVal>.new()
+    hn.push(mk_cb("push_notif", notifs.share()))
+    var _r2 = proxy_apply(gp(b.share(), "onNotification"), b.share(), hn)
+
+    var _sa = proxy_apply(gp(a.share(), "start"), a.share(), List<JsVal>.new())
+    var _sb = proxy_apply(gp(b.share(), "start"), b.share(), List<JsVal>.new())
+
+    var req_p = JsVal.of_object()
+    req_p.set_str("value", JsVal.of_int(42))
+    var ra = List<JsVal>.new()
+    ra.push(JsVal.of_str("echo"))
+    ra.push(req_p)
+    var rp = proxy_apply(gp(b.share(), "request"), b.share(), ra)
+    drain_microtasks()
+    var echo_res = promise_value(rp)
+
+    var n1 = List<JsVal>.new()
+    n1.push(JsVal.of_str("heartbeat"))
+    var _rn1 = proxy_apply(gp(a.share(), "notify"), a.share(), n1)
+
+    var n2p = JsVal.of_object()
+    n2p.set_str("sessionId", JsVal.of_str("main"))
+    n2p.set_str("status", JsVal.of_str("idle"))
+    var n2 = List<JsVal>.new()
+    n2.push(JsVal.of_str("session.status"))
+    n2.push(n2p)
+    var _rn2 = proxy_apply(gp(a.share(), "notify"), a.share(), n2)
+
+    var _ca = proxy_apply(gp(a.share(), "close"), a, List<JsVal>.new())
+    var _cb = proxy_apply(gp(b.share(), "close"), b, List<JsVal>.new())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(SDK_SERVER_INFO_NAME))
+    emit(c, 1, "server_name", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("echoRes", echo_res)
+    f2.set_str("notifCount", JsVal.of_int(notifs.arr_len()))
+    f2.set_str("firstNotif", notifs.arr_get(0))
+    f2.set_str("secondNotif", notifs.arr_get(1))
+    emit(c, 2, "echo_and_notify", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_errors_and_codes() void {
+    var c = "case_2_errors_and_codes"
+    var p2 = make_pair()
+    var a = gp(p2.share(), "a")
+    var b = gp(p2, "b")
+    var _sa = proxy_apply(gp(a.share(), "start"), a.share(), List<JsVal>.new())
+    var _sb = proxy_apply(gp(b.share(), "start"), b.share(), List<JsVal>.new())
+
+    var ma = List<JsVal>.new()
+    ma.push(JsVal.of_str("missing"))
+    ma.push(JsVal.of_object())
+    var mp = proxy_apply(gp(b.share(), "request"), b.share(), ma)
+    drain_microtasks()
+    var me = promise_reason(mp)
+
+    var bh = List<JsVal>.new()
+    bh.push(mk_cb("boom_handler", JsVal.of_object()))
+    var _r1 = proxy_apply(gp(a.share(), "onRequest"), a.share(), bh)
+
+    var ba = List<JsVal>.new()
+    ba.push(JsVal.of_str("explode"))
+    ba.push(JsVal.of_object())
+    var bp = proxy_apply(gp(b.share(), "request"), b.share(), ba)
+    drain_microtasks()
+    var be = promise_reason(bp)
+
+    var _ca = proxy_apply(gp(a.share(), "close"), a, List<JsVal>.new())
+    var _cb = proxy_apply(gp(b.share(), "close"), b, List<JsVal>.new())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("code", gp(me.share(), "code"))
+    f1.set_str("message", gp(me, "message"))
+    emit(c, 1, "missing_handler", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("code", gp(be.share(), "code"))
+    f2.set_str("message", gp(be, "message"))
+    emit(c, 2, "handler_error", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_abort_utf8_close() void {
+    var c = "case_3_abort_utf8_close"
+    var p3 = make_pair()
+    var b = gp(p3.share(), "b")
+    var a_to_b = gp(p3, "aToB")
+    var _sb = proxy_apply(gp(b.share(), "start"), b.share(), List<JsVal>.new())
+
+    var pre_sig = make_ac()
+    var pre_err = JsVal.of_object()
+    pre_err.set_str("name", JsVal.of_str("Error"))
+    pre_err.set_str("message", JsVal.of_str("already gone"))
+    fire_abort(pre_sig.share(), pre_err)
+
+    var pa = List<JsVal>.new()
+    pa.push(JsVal.of_str("never"))
+    pa.push(JsVal.of_object())
+    pa.push(pre_sig)
+    var pp = proxy_apply(gp(b.share(), "request"), b.share(), pa)
+    drain_microtasks()
+    var pre_msg = gp(promise_reason(pp), "message")
+    var pending_after_pre = gp(gp(b.share(), "pending"), "size")
+
+    var inf_sig = make_ac()
+    var ia = List<JsVal>.new()
+    ia.push(JsVal.of_str("wait"))
+    ia.push(JsVal.of_object())
+    ia.push(inf_sig.share())
+    var ip = proxy_apply(gp(b.share(), "request"), b.share(), ia)
+    fire_abort(inf_sig, JsVal.of_str("plain-reason"))
+    drain_microtasks()
+    var inf_msg = gp(promise_reason(ip), "message")
+    var pending_after_inf = gp(gp(b.share(), "pending"), "size")
+
+    var utf8_notifs = JsVal.of_array()
+    var hn = List<JsVal>.new()
+    hn.push(mk_cb("push_notif", utf8_notifs.share()))
+    var _rn = proxy_apply(gp(b.share(), "onNotification"), b.share(), hn)
+
+    // '{"jsonrpc":"2.0","method":"msg","params":{"text":"你好"}}\n' split inside '你' (0xE4 0xBD 0xA0)
+    var prefix = "{\"jsonrpc\":\"2.0\",\"method\":\"msg\",\"params\":{\"text\":\""
+    var b_part1 = JsVal.of_array()
+    var pi = 0
+    while pi < prefix.len() {
+        b_part1.arr_push(JsVal.of_int(prefix.char_at(pi).to_codepoint()))
+        pi = pi + 1
+    }
+    b_part1.arr_push(JsVal.of_int(228))
+    var b_part2 = JsVal.of_array()
+    b_part2.arr_push(JsVal.of_int(189))
+    b_part2.arr_push(JsVal.of_int(160))
+    b_part2.arr_push(JsVal.of_int(229))
+    b_part2.arr_push(JsVal.of_int(165))
+    b_part2.arr_push(JsVal.of_int(189))
+    var suffix = "\"}}\n"
+    var si = 0
+    while si < suffix.len() {
+        b_part2.arr_push(JsVal.of_int(suffix.char_at(si).to_codepoint()))
+        si = si + 1
+    }
+    var e1 = List<JsVal>.new()
+    e1.push(JsVal.of_str("data"))
+    e1.push(b_part1)
+    var _em1 = proxy_apply(gp(a_to_b.share(), "emit"), a_to_b.share(), e1)
+    var e2 = List<JsVal>.new()
+    e2.push(JsVal.of_str("data"))
+    e2.push(b_part2)
+    var _em2 = proxy_apply(gp(a_to_b.share(), "emit"), a_to_b, e2)
+
+    var cp_a = List<JsVal>.new()
+    cp_a.push(JsVal.of_str("after"))
+    cp_a.push(JsVal.of_object())
+    var cp = proxy_apply(gp(b.share(), "request"), b.share(), cp_a)
+    var _cb = proxy_apply(gp(b.share(), "close"), b.share(), List<JsVal>.new())
+    drain_microtasks()
+    var close_msg = gp(promise_reason(cp), "message")
+
+    var cp2_a = List<JsVal>.new()
+    cp2_a.push(JsVal.of_str("after2"))
+    cp2_a.push(JsVal.of_object())
+    var cp2 = proxy_apply(gp(b.share(), "request"), b, cp2_a)
+    drain_microtasks()
+    var after_close_msg = gp(promise_reason(cp2), "message")
+
+    var utf8_text = ""
+    if utf8_notifs.arr_len() > 0 {
+        var np = gp(utf8_notifs.arr_get(0), "params")
+        var tv = gp(np, "text")
+        if tv.tag() == TAG_STR { utf8_text = tv.as_str() }
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("preMsg", pre_msg)
+    f1.set_str("pendingAfterPre", pending_after_pre)
+    f1.set_str("inflightMsg", inf_msg)
+    f1.set_str("pendingAfterInflight", pending_after_inf)
+    emit(c, 1, "abort_guards", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("utf8Text", JsVal.of_str(utf8_text))
+    f2.set_str("closeMsg", close_msg)
+    f2.set_str("afterCloseMsg", after_close_msg)
+    emit(c, 2, "utf8_and_close", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_rpc_and_notify()
+    case_2_errors_and_codes()
+    case_3_abort_utf8_close()
+    print("ALL_SPEC_PASS|3")
+}

@@ -1,0 +1,833 @@
+// Pure Auto `@deepseek-ai/dsh-sdk-protocol/transport` mirrored from
+// `packages/sdk/protocol/src/transport.ts`
+// (blob 4ee65555c0342b276e43b03186659acb623cb6fe) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:crypto` randomUUID, `node:string_decoder`, and `node:stream` Readable/Writable
+// are abstracted through an injectable pure-Auto host seam (`sdk_protocol_set_host` /
+// `sdk_protocol_reset_host`) with a built-in pure-Auto streaming UTF-8 decoder and
+// monotonic UUID fallback.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Type marker for `JsonRpcResponseError`.
+pub type JsonRpcResponseError {
+    pub js_val JsVal
+}
+
+/// Type marker for `JsonRpcTransportPeer`.
+pub type JsonRpcTransportPeer {
+    pub raw JsVal
+}
+
+/// Type marker for `JsonRpcLineTransport`.
+pub type JsonRpcLineTransport {
+    pub js_val JsVal
+}
+
+var _sdk_proto_host_box List<JsVal> = List<JsVal>.new()
+var _sdk_proto_seq int = 0
+
+/// Override host callbacks (`randomUUID`, `decodeUtf8`).
+pub fn sdk_protocol_set_host(host JsVal) void {
+    _sdk_proto_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _sdk_proto_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto SDK protocol host seam.
+pub fn sdk_protocol_reset_host() void {
+    _sdk_proto_host_box = List<JsVal>.new()
+}
+
+fn sp_get_host() JsVal {
+    if _sdk_proto_host_box.len() > 0 {
+        return _sdk_proto_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn sp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_strip_dashes(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch != "-" {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sp_next_id() Str {
+    var h = sp_get_host()
+    var uf = sp_gp(h.share(), "randomUUID")
+    if uf.tag() == TAG_FUNC {
+        var u = proxy_apply(uf, h, List<JsVal>.new())
+        if u.tag() == TAG_STR {
+            return "req_" + sp_strip_dashes(u.as_str())
+        }
+    }
+    _sdk_proto_seq = _sdk_proto_seq + 1
+    return "req_" + _sdk_proto_seq.to(Str)
+}
+
+fn sp_is_number(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT
+}
+
+fn sp_id_key(id JsVal) Str {
+    if id.tag() == TAG_STR {
+        return "s:" + id.as_str()
+    }
+    if id.tag() == TAG_INT {
+        return "n:" + id.as_int().to(Str)
+    }
+    if id.tag() == TAG_FLOAT {
+        return "n:" + id.as_f64().to(Str)
+    }
+    return ""
+}
+
+fn sp_is_error_obj(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var n = sp_gp(v.share(), "name")
+    var m = sp_gp(v, "message")
+    if n.tag() == TAG_STR && m.tag() == TAG_STR {
+        return true
+    }
+    return false
+}
+
+fn sp_val_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_FLOAT { return v.as_f64().to(Str) }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_UNDEF { return "undefined" }
+    return "[object Object]"
+}
+
+fn sp_make_error(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn sp_ensure_error(v JsVal) JsVal {
+    if sp_is_error_obj(v.share()) {
+        return v
+    }
+    return sp_make_error(sp_val_to_str(v))
+}
+
+fn sp_error_message(v JsVal) Str {
+    if sp_is_error_obj(v.share()) {
+        var m = sp_gp(v, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return sp_val_to_str(v)
+}
+
+fn sp_object_params(params JsVal) JsVal {
+    if params.tag() == TAG_OBJECT {
+        return params
+    }
+    return JsVal.of_object()
+}
+
+fn sp_abort_error(reason JsVal) JsVal {
+    if sp_is_error_obj(reason.share()) {
+        return reason
+    }
+    return sp_make_error("JSON-RPC request aborted: " + sp_val_to_str(reason))
+}
+
+/// Construct a `JsonRpcResponseError` preserving wire `code` and optional `data`.
+pub fn json_rpc_response_error_create(code JsVal, message Str, data JsVal) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("JsonRpcResponseError"))
+    e.set_str("message", JsVal.of_str(message))
+    if sp_is_number(code.share()) {
+        e.set_str("code", code)
+    } else {
+        e.set_str("code", JsVal.of_undefined())
+    }
+    e.set_str("data", data)
+    return e
+}
+
+fn sp_trim_line(s Str) Str {
+    var start = 0
+    var end = s.len()
+    while start < end {
+        var cp = s.char_at(start).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 13 || cp == 10 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        var cp = s.char_at(end - 1).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 13 || cp == 10 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if start == 0 && end == s.len() {
+        return s
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn sp_index_of_nl(s Str) int {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 10 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sp_update_utf8(st JsVal, chunk JsVal, flush_end bool) Str {
+    var carry = sp_gp(st.share(), "utf8Carry")
+    var total = carry.arr_len()
+    if chunk.tag() == TAG_ARRAY {
+        var cn = chunk.arr_len()
+        var ci = 0
+        while ci < cn {
+            var bv = chunk.arr_get(ci)
+            if bv.tag() == TAG_INT {
+                carry.arr_push(bv)
+                total = total + 1
+            }
+            ci = ci + 1
+        }
+    }
+    var out = ""
+    var pos = 0
+    while pos < total {
+        var b0 = carry.arr_get(pos).as_int()
+        if b0 < 128 {
+            out = out + char.from_codepoint(b0).to(Str)
+            pos = pos + 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if pos + 1 >= total {
+                if !flush_end { break }
+                out = out + char.from_codepoint(0xFFFD).to(Str)
+                pos = total
+            } else {
+                var b1 = carry.arr_get(pos + 1).as_int()
+                var cp = ((b0 - 192) * 64) + (b1 - 128)
+                out = out + char.from_codepoint(cp).to(Str)
+                pos = pos + 2
+            }
+        } else if b0 >= 224 && b0 <= 239 {
+            if pos + 2 >= total {
+                if !flush_end { break }
+                out = out + char.from_codepoint(0xFFFD).to(Str)
+                pos = total
+            } else {
+                var b1 = carry.arr_get(pos + 1).as_int()
+                var b2 = carry.arr_get(pos + 2).as_int()
+                var cp = ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128)
+                out = out + char.from_codepoint(cp).to(Str)
+                pos = pos + 3
+            }
+        } else if b0 >= 240 && b0 <= 244 {
+            if pos + 3 >= total {
+                if !flush_end { break }
+                out = out + char.from_codepoint(0xFFFD).to(Str)
+                pos = total
+            } else {
+                var b1 = carry.arr_get(pos + 1).as_int()
+                var b2 = carry.arr_get(pos + 2).as_int()
+                var b3 = carry.arr_get(pos + 3).as_int()
+                var cp = ((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128)
+                out = out + char.from_codepoint(cp).to(Str)
+                pos = pos + 4
+            }
+        } else {
+            out = out + char.from_codepoint(0xFFFD).to(Str)
+            pos = pos + 1
+        }
+    }
+    var rem = JsVal.of_array()
+    while pos < total {
+        rem.arr_push(carry.arr_get(pos))
+        pos = pos + 1
+    }
+    st.set_str("utf8Carry", rem)
+    return out
+}
+
+fn sp_write_msg(st JsVal, msg JsVal) void {
+    var output = sp_gp(st, "output")
+    var wf = sp_gp(output.share(), "write")
+    var wa = List<JsVal>.new()
+    wa.push(JsVal.of_str(js_json_stringify(msg) + "\n"))
+    var _w = proxy_apply(wf, output, wa)
+}
+
+fn sp_write_error(st JsVal, id JsVal, code int, message Str) void {
+    var err = JsVal.of_object()
+    err.set_str("code", JsVal.of_int(code))
+    err.set_str("message", JsVal.of_str(message))
+    var msg = JsVal.of_object()
+    msg.set_str("jsonrpc", JsVal.of_str("2.0"))
+    msg.set_str("id", id)
+    msg.set_str("error", err)
+    sp_write_msg(st, msg)
+}
+
+fn sp_sync_pending_size(st JsVal) void {
+    var p = sp_gp(st.share(), "pending")
+    var keys = p.own_enumerable_string_keys()
+    var pub_p = sp_gp(st, "publicPending")
+    pub_p.set_str("size", JsVal.of_int(keys.len()))
+}
+
+fn sp_pending_delete(st JsVal, key Str) JsVal {
+    var p = sp_gp(st.share(), "pending")
+    var existing = sp_gp(p.share(), key.clone())
+    if existing.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var next_p = JsVal.of_object()
+    var keys = p.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != key {
+            next_p.set_str(k.clone(), sp_gp(p.share(), k))
+        }
+        i = i + 1
+    }
+    st.set_str("pending", next_p)
+    sp_sync_pending_size(st)
+    return existing
+}
+
+fn sp_fail_pending(st JsVal, err JsVal) void {
+    var cur_fail = sp_gp(st.share(), "failure")
+    if cur_fail.tag() == TAG_UNDEF {
+        st.set_str("failure", err.share())
+    }
+    var p = sp_gp(st.share(), "pending")
+    var keys = p.own_enumerable_string_keys()
+    st.set_str("pending", JsVal.of_object())
+    sp_sync_pending_size(st)
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var entry = sp_gp(p.share(), k)
+        var rej = sp_gp(entry, "reject")
+        if rej.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(err.share())
+            var _r = proxy_apply(rej, JsVal.of_undefined(), ra)
+        }
+        i = i + 1
+    }
+}
+
+fn sp_handle_response(st JsVal, id JsVal, frame JsVal) void {
+    var key = sp_id_key(id)
+    var entry = sp_pending_delete(st, key)
+    if entry.tag() == TAG_UNDEF {
+        return
+    }
+    var ferr = sp_gp(frame.share(), "error")
+    if ferr.tag() == TAG_OBJECT {
+        var code = sp_gp(ferr.share(), "code")
+        var msg_v = sp_gp(ferr.share(), "message")
+        var msg = "JSON-RPC error"
+        if msg_v.tag() == TAG_STR {
+            msg = msg_v.as_str()
+        }
+        var data = sp_gp(ferr, "data")
+        var rpc_err = json_rpc_response_error_create(code, msg, data)
+        var rej = sp_gp(entry, "reject")
+        if rej.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(rpc_err)
+            var _r = proxy_apply(rej, JsVal.of_undefined(), ra)
+        }
+        return
+    }
+    var res = sp_gp(frame, "result")
+    var rv = sp_gp(entry, "resolve")
+    if rv.tag() == TAG_FUNC {
+        var ra = List<JsVal>.new()
+        ra.push(res)
+        var _r = proxy_apply(rv, JsVal.of_undefined(), ra)
+    }
+}
+
+fn sp_handle_request(st JsVal, id JsVal, method Str, params JsVal) void {
+    var handler = sp_gp(st.share(), "requestHandler")
+    if handler.tag() != TAG_FUNC {
+        sp_write_error(st, id, -32601, "method not found: " + method)
+        return
+    }
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    var out = JsVal.of_undefined()
+    try {
+        var ha = List<JsVal>.new()
+        ha.push(JsVal.of_str(method))
+        ha.push(params)
+        out = proxy_apply(handler, JsVal.of_undefined(), ha)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        sp_write_error(st, id, -32603, sp_error_message(err_v))
+        return
+    }
+    if out.tag() == TAG_OBJECT && sp_gp(out.share(), "then").tag() == TAG_FUNC {
+        var rst = JsVal.of_object()
+        rst.set_str("st", st)
+        rst.set_str("id", id)
+        var _pt = promise_then(
+            out,
+            sp_mk_cb("req_ok", rst.share()),
+            sp_mk_cb("req_err", rst)
+        )
+        return
+    }
+    var msg = JsVal.of_object()
+    msg.set_str("jsonrpc", JsVal.of_str("2.0"))
+    msg.set_str("id", id)
+    msg.set_str("result", out)
+    sp_write_msg(st, msg)
+}
+
+fn sp_handle_line(st JsVal, line Str) void {
+    var parsed = JsVal.of_undefined()
+    var bad = false
+    try {
+        parsed = js_json_parse(line)
+    } catch m {
+        bad = true
+        var _ignored = take_thrown_val(m)
+    }
+    if bad || parsed.tag() != TAG_OBJECT {
+        return
+    }
+    var id = sp_gp(parsed.share(), "id")
+    var method = sp_gp(parsed.share(), "method")
+    var has_id = id.tag() == TAG_STR || sp_is_number(id.share())
+    var has_method = method.tag() == TAG_STR
+    if has_id && has_method {
+        var params = sp_object_params(sp_gp(parsed, "params"))
+        sp_handle_request(st, id, method.as_str(), params)
+        return
+    }
+    if has_id {
+        sp_handle_response(st, id, parsed)
+        return
+    }
+    if has_method {
+        var nh = sp_gp(st, "notificationHandler")
+        if nh.tag() == TAG_FUNC {
+            var na = List<JsVal>.new()
+            na.push(method)
+            na.push(sp_object_params(sp_gp(parsed, "params")))
+            var _r = proxy_apply(nh, JsVal.of_undefined(), na)
+        }
+    }
+}
+
+fn sp_drain_lines(st JsVal) void {
+    while true {
+        var buf_v = sp_gp(st.share(), "buffer")
+        var buf = ""
+        if buf_v.tag() == TAG_STR { buf = buf_v.as_str() }
+        var nl = sp_index_of_nl(buf)
+        if nl < 0 {
+            break
+        }
+        var line = sp_trim_line(buf.slice(0, nl).to(Str))
+        var rest = buf.slice(nl + 1, buf.len()).to(Str)
+        st.set_str("buffer", JsVal.of_str(rest))
+        if line.len() == 0 {
+            continue
+        }
+        sp_handle_line(st.share(), line)
+    }
+}
+
+fn sp_detach_abort(sig JsVal, listener JsVal) void {
+    if is_nullable(sig.share()) || listener.tag() != TAG_FUNC {
+        return
+    }
+    var rem = sp_gp(sig.share(), "removeEventListener")
+    if rem.tag() == TAG_FUNC {
+        var ra = List<JsVal>.new()
+        ra.push(JsVal.of_str("abort"))
+        ra.push(listener)
+        var _r = proxy_apply(rem, sig, ra)
+    }
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "start" {
+        var sv = sp_gp(st.share(), "started")
+        var already = sv.tag() == TAG_BOOL && sv.as_bool()
+        if already {
+            return JsVal.of_undefined()
+        }
+        st.set_str("started", JsVal.of_bool(true))
+        var inp = sp_gp(st.share(), "input")
+        var on_fn = sp_gp(inp.share(), "on")
+        if on_fn.tag() == TAG_FUNC {
+            var a1 = List<JsVal>.new()
+            a1.push(JsVal.of_str("data"))
+            a1.push(sp_gp(st.share(), "onData"))
+            var _r1 = proxy_apply(on_fn.share(), inp.share(), a1)
+            var a2 = List<JsVal>.new()
+            a2.push(JsVal.of_str("error"))
+            a2.push(sp_gp(st.share(), "onInputError"))
+            var _r2 = proxy_apply(on_fn.share(), inp.share(), a2)
+            var a3 = List<JsVal>.new()
+            a3.push(JsVal.of_str("end"))
+            a3.push(sp_gp(st, "onInputEnd"))
+            var _r3 = proxy_apply(on_fn, inp, a3)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "close" {
+        var inp = sp_gp(st.share(), "input")
+        var off_fn = sp_gp(inp.share(), "off")
+        if off_fn.tag() == TAG_FUNC {
+            var a1 = List<JsVal>.new()
+            a1.push(JsVal.of_str("data"))
+            a1.push(sp_gp(st.share(), "onData"))
+            var _r1 = proxy_apply(off_fn.share(), inp.share(), a1)
+            var a2 = List<JsVal>.new()
+            a2.push(JsVal.of_str("error"))
+            a2.push(sp_gp(st.share(), "onInputError"))
+            var _r2 = proxy_apply(off_fn.share(), inp.share(), a2)
+            var a3 = List<JsVal>.new()
+            a3.push(JsVal.of_str("end"))
+            a3.push(sp_gp(st.share(), "onInputEnd"))
+            var _r3 = proxy_apply(off_fn, inp, a3)
+        }
+        sp_fail_pending(st, sp_make_error("JSON-RPC transport closed"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_request" {
+        if args.len() > 0 {
+            st.set_str("requestHandler", args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_notification" {
+        if args.len() > 0 {
+            st.set_str("notificationHandler", args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_data" {
+        var chunk = JsVal.of_undefined()
+        if args.len() > 0 { chunk = args.get(0).share() }
+        var piece = ""
+        if chunk.tag() == TAG_STR {
+            piece = chunk.as_str()
+        } else {
+            piece = sp_update_utf8(st.share(), chunk, false)
+        }
+        var cur = sp_gp(st.share(), "buffer")
+        var prev = ""
+        if cur.tag() == TAG_STR { prev = cur.as_str() }
+        st.set_str("buffer", JsVal.of_str(prev + piece))
+        sp_drain_lines(st)
+        return JsVal.of_undefined()
+    }
+    if op == "on_input_error" {
+        var err = sp_make_error("JSON-RPC input error")
+        if args.len() > 0 { err = args.get(0).share() }
+        sp_fail_pending(st, err)
+        return JsVal.of_undefined()
+    }
+    if op == "on_input_end" {
+        var tail = sp_update_utf8(st.share(), JsVal.of_array(), true)
+        if tail.len() > 0 {
+            var cur = sp_gp(st.share(), "buffer")
+            var prev = ""
+            if cur.tag() == TAG_STR { prev = cur.as_str() }
+            st.set_str("buffer", JsVal.of_str(prev + tail))
+        }
+        sp_drain_lines(st.share())
+        sp_fail_pending(st, sp_make_error("JSON-RPC input closed"))
+        return JsVal.of_undefined()
+    }
+    if op == "req_ok" {
+        var base_st = sp_gp(st.share(), "st")
+        var id = sp_gp(st, "id")
+        var result = JsVal.of_undefined()
+        if args.len() > 0 { result = args.get(0).share() }
+        var msg = JsVal.of_object()
+        msg.set_str("jsonrpc", JsVal.of_str("2.0"))
+        msg.set_str("id", id)
+        msg.set_str("result", result)
+        sp_write_msg(base_st, msg)
+        return JsVal.of_undefined()
+    }
+    if op == "req_err" {
+        var base_st = sp_gp(st.share(), "st")
+        var id = sp_gp(st, "id")
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        sp_write_error(base_st, id, -32603, sp_error_message(err))
+        return JsVal.of_undefined()
+    }
+    if op == "entry_resolve" {
+        sp_detach_abort(sp_gp(st.share(), "signal"), sp_gp(st.share(), "abortListener"))
+        var res = sp_gp(st, "resolve")
+        if res.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            if args.len() > 0 { ra.push(args.get(0).share()) } else { ra.push(JsVal.of_undefined()) }
+            var _r = proxy_apply(res, JsVal.of_undefined(), ra)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "entry_reject" {
+        sp_detach_abort(sp_gp(st.share(), "signal"), sp_gp(st.share(), "abortListener"))
+        var rej = sp_gp(st, "reject")
+        if rej.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            if args.len() > 0 { ra.push(args.get(0).share()) } else { ra.push(JsVal.of_undefined()) }
+            var _r = proxy_apply(rej, JsVal.of_undefined(), ra)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_req_abort" {
+        var base_st = sp_gp(st.share(), "st")
+        var key = sp_gp(st.share(), "key").as_str()
+        var _del = sp_pending_delete(base_st, key)
+        var sig = sp_gp(st.share(), "signal")
+        var reason = sp_gp(sig, "reason")
+        var rej = sp_gp(st, "reject")
+        if rej.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(sp_abort_error(reason))
+            var _r = proxy_apply(rej, JsVal.of_undefined(), ra)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "request" {
+        var fail = sp_gp(st.share(), "failure")
+        if fail.tag() != TAG_UNDEF {
+            return promise_reject(fail)
+        }
+        var method = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { method = args.get(0).as_str() }
+        var params = JsVal.of_object()
+        if args.len() > 1 { params = args.get(1).share() }
+        var sig = JsVal.of_undefined()
+        if args.len() > 2 { sig = args.get(2).share() }
+        var id = sp_next_id()
+        var key = "s:" + id
+        var msg = JsVal.of_object()
+        msg.set_str("jsonrpc", JsVal.of_str("2.0"))
+        msg.set_str("id", JsVal.of_str(id))
+        msg.set_str("method", JsVal.of_str(method))
+        msg.set_str("params", params)
+
+        if !is_nullable(sig.share()) {
+            var ab = sp_gp(sig.share(), "aborted")
+            var is_ab = ab.tag() == TAG_BOOL && ab.as_bool()
+            if is_ab {
+                return promise_reject(sp_abort_error(sp_gp(sig, "reason")))
+            }
+        }
+        var pwr = promise_with_resolvers()
+        var out_p = sp_gp(pwr.share(), "promise")
+        var est = JsVal.of_object()
+        est.set_str("st", st.share())
+        est.set_str("key", JsVal.of_str(key.clone()))
+        est.set_str("signal", sig.share())
+        est.set_str("resolve", sp_gp(pwr.share(), "resolve"))
+        est.set_str("reject", sp_gp(pwr, "reject"))
+        var abort_listener = JsVal.of_undefined()
+        if !is_nullable(sig.share()) {
+            var add_fn = sp_gp(sig.share(), "addEventListener")
+            if add_fn.tag() == TAG_FUNC {
+                abort_listener = sp_mk_cb("on_req_abort", est.share())
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var aa = List<JsVal>.new()
+                aa.push(JsVal.of_str("abort"))
+                aa.push(abort_listener.share())
+                aa.push(opts)
+                var _ad = proxy_apply(add_fn, sig.share(), aa)
+            }
+        }
+        est.set_str("abortListener", abort_listener.share())
+        var entry = JsVal.of_object()
+        entry.set_str("resolve", sp_mk_cb("entry_resolve", est.share()))
+        entry.set_str("reject", sp_mk_cb("entry_reject", est))
+        var p = sp_gp(st.share(), "pending")
+        p.set_str(key.clone(), entry)
+        sp_sync_pending_size(st.share())
+
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            sp_write_msg(st.share(), msg)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            var _del = sp_pending_delete(st, key)
+            sp_detach_abort(sig, abort_listener)
+            return promise_reject(sp_ensure_error(err_v))
+        }
+        return out_p
+    }
+    if op == "notify" {
+        var method = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { method = args.get(0).as_str() }
+        var msg = JsVal.of_object()
+        msg.set_str("jsonrpc", JsVal.of_str("2.0"))
+        msg.set_str("method", JsVal.of_str(method))
+        if args.len() > 1 && args.get(1).tag() != TAG_UNDEF {
+            msg.set_str("params", args.get(1).share())
+        }
+        sp_write_msg(st, msg)
+        return JsVal.of_undefined()
+    }
+    if op == "flush_cb" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        if !is_nullable(err.share()) {
+            var rej = sp_gp(st, "reject")
+            if rej.tag() == TAG_FUNC {
+                var ra = List<JsVal>.new()
+                ra.push(err)
+                var _r = proxy_apply(rej, JsVal.of_undefined(), ra)
+            }
+            return JsVal.of_undefined()
+        }
+        var res = sp_gp(st, "resolve")
+        if res.tag() == TAG_FUNC {
+            var ra = List<JsVal>.new()
+            ra.push(JsVal.of_undefined())
+            var _r = proxy_apply(res, JsVal.of_undefined(), ra)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "flush" {
+        var pwr = promise_with_resolvers()
+        var out_p = sp_gp(pwr.share(), "promise")
+        var fst = JsVal.of_object()
+        fst.set_str("resolve", sp_gp(pwr.share(), "resolve"))
+        fst.set_str("reject", sp_gp(pwr, "reject"))
+        var output = sp_gp(st, "output")
+        var wf = sp_gp(output.share(), "write")
+        var wa = List<JsVal>.new()
+        wa.push(JsVal.of_str(""))
+        wa.push(sp_mk_cb("flush_cb", fst))
+        var _w = proxy_apply(wf, output, wa)
+        return out_p
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+/// Construct a newline-delimited JSON-RPC 2.0 endpoint over caller-owned streams (`new JsonRpcLineTransport(input, output)`).
+pub fn json_rpc_line_transport_create(input JsVal, output JsVal) JsVal {
+    var pub_pending = JsVal.of_object()
+    pub_pending.set_str("size", JsVal.of_int(0))
+
+    var st = JsVal.of_object()
+    st.set_str("input", input)
+    st.set_str("output", output)
+    st.set_str("buffer", JsVal.of_str(""))
+    st.set_str("utf8Carry", JsVal.of_array())
+    st.set_str("failure", JsVal.of_undefined())
+    st.set_str("started", JsVal.of_bool(false))
+    st.set_str("requestHandler", JsVal.of_undefined())
+    st.set_str("notificationHandler", JsVal.of_undefined())
+    st.set_str("pending", JsVal.of_object())
+    st.set_str("publicPending", pub_pending.share())
+    st.set_str("onData", sp_mk_cb("on_data", st.share()))
+    st.set_str("onInputError", sp_mk_cb("on_input_error", st.share()))
+    st.set_str("onInputEnd", sp_mk_cb("on_input_end", st.share()))
+
+    var obj = JsVal.of_object()
+    obj.set_str("pending", pub_pending)
+    obj.set_str("start", sp_mk_cb("start", st.share()))
+    obj.set_str("close", sp_mk_cb("close", st.share()))
+    obj.set_str("onRequest", sp_mk_cb("on_request", st.share()))
+    obj.set_str("onNotification", sp_mk_cb("on_notification", st.share()))
+    obj.set_str("request", sp_mk_cb("request", st.share()))
+    obj.set_str("notify", sp_mk_cb("notify", st.share()))
+    obj.set_str("flush", sp_mk_cb("flush", st))
+    return obj
+}
