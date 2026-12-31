@@ -33,7 +33,7 @@ async function main(): Promise<void> {
   emit('case_1_validation', 2, 'http_errors', { missingUrl })
   console.log('CASE_PASS|case_1_validation')
 
-  // Case 2: list() initial disabled/connecting views + duplicate registration rejection
+  // Case 2: list() initial disabled/connecting views + duplicate registration rejection + valid register/unregister
   const ctx2 = new Context()
   const mgr = new McpServerManager(ctx2, makeConfig({
     off: { transport: 'stdio', command: 'node', enabled: false },
@@ -44,6 +44,11 @@ async function main(): Promise<void> {
   try { mgr.register('off', { transport: 'stdio', command: 'node' }) } catch (e) {
     dupRejected = String(e).includes('is already configured or registered')
   }
+  const disposeReg = mgr.register('dyn', { transport: 'stdio', command: 'node' })
+  const countWithReg = mgr.list().length
+  const dynEntry = mgr.list().find(v => v.name === 'dyn')
+  disposeReg()
+  const countAfterUnreg = mgr.list().length
   emit('case_2_list_and_register', 1, 'initial_list', {
     count: listBefore.length,
     firstName: listBefore[0]?.name,
@@ -51,21 +56,44 @@ async function main(): Promise<void> {
     secondName: listBefore[1]?.name,
     secondState: listBefore[1]?.status.state,
   })
-  emit('case_2_list_and_register', 2, 'duplicate_guard', { dupRejected })
+  emit('case_2_list_and_register', 2, 'duplicate_guard', {
+    dupRejected,
+    countWithReg,
+    dynState: dynEntry?.status.state,
+    countAfterUnreg,
+  })
   console.log('CASE_PASS|case_2_list_and_register')
 
-  // Case 3: unknown restart and probe rejections
+  // Case 3: unknown restart and probe rejections + disposed guards after plugin fiber dispose
+  const ctx3 = new Context()
+  ctx3.provide('tools', {} as never)
+  const mgrFiber = ctx3.plugin(McpServerManager, {
+    servers: {
+      off: { transport: 'stdio', command: 'node', enabled: false },
+    },
+  })
+  await mgrFiber.await()
+  const mgr3 = ctx3.mcpManager
   let restartUnknown = false
-  try { await mgr.restart('nope') } catch (e) {
+  try { await mgr3.restart('nope') } catch (e) {
     restartUnknown = String(e).includes('unknown server "nope" — it is neither configured nor registered')
   }
   let probeUnknown = false
-  try { await mgr.probe('nope') } catch (e) {
+  try { await mgr3.probe('nope') } catch (e) {
     probeUnknown = String(e).includes('unknown server "nope"')
   }
-  emit('case_3_restart_and_probe', 1, 'restart_unknown', { restartUnknown })
-  emit('case_3_restart_and_probe', 2, 'probe_unknown', { probeUnknown })
-  await ctx2.fiber.dispose()
+  await mgrFiber.dispose()
+  let restartStopped = false
+  try { await mgr3.restart('off') } catch (e) {
+    restartStopped = String(e).includes('the manager is disposed')
+  }
+  let probeStopped = false
+  try { await mgr3.probe('off') } catch (e) {
+    probeStopped = String(e).includes('the manager is disposed')
+  }
+  emit('case_3_restart_and_probe', 1, 'restart_unknown', { restartUnknown, restartStopped })
+  emit('case_3_restart_and_probe', 2, 'probe_unknown', { probeUnknown, probeStopped })
+  await ctx3.fiber.dispose()
   console.log('CASE_PASS|case_3_restart_and_probe')
 }
 

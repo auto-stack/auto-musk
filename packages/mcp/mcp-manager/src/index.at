@@ -15,12 +15,11 @@ use cordis.index.promise_then
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.register_js_function
+use cordis.index.take_thrown_val
 use cordis.index.throw_plain_error
-use dsh_timeout.index.MAX_TIMER_DELAY_MS
 use dsh_timeout.index.create_abort_controller
 use util_values.index.deep_equal_json
 use dsh_mcp_client.index.assert_template_syntax
-use dsh_mcp_client.index.connection_status_of
 use dsh_mcp_client.index.probe_server
 use dsh_mcp_client.index.resolve_reconnect_policy
 
@@ -209,6 +208,10 @@ pub fn validate_entries(entries JsVal) void {
         var hdrs_len = 0
         if hdrs_v.tag() == TAG_OBJECT { hdrs_len = hdrs_v.own_enumerable_string_keys().len() }
 
+        if transport != "stdio" && transport != "streamable-http" {
+            throw_plain_error("Error", path + ": transport must be \"stdio\" or \"streamable-http\"")
+        }
+
         if transport == "stdio" {
             if cmd.len() == 0 {
                 throw_plain_error("Error", path + ": a stdio server requires \"command\"")
@@ -281,14 +284,71 @@ pub fn validate_entries(entries JsVal) void {
 fn mm_read_servers(st JsVal) JsVal {
     var cfg = mm_gp(st.share(), "config")
     var srv_vol = mm_gp(cfg, "servers")
+    var raw = JsVal.of_object()
     if srv_vol.tag() == TAG_OBJECT {
         var gf = mm_gp(srv_vol.share(), "get")
         if gf.tag() == TAG_FUNC {
-            return proxy_apply(gf, srv_vol, List<JsVal>.new())
+            raw = proxy_apply(gf, srv_vol, List<JsVal>.new())
+        } else {
+            raw = srv_vol
         }
-        return srv_vol
     }
-    return JsVal.of_object()
+    var out = JsVal.of_object()
+    if raw.tag() != TAG_OBJECT { return out }
+    var keys = raw.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), mm_resolve_entry(mm_gp(raw.share(), k), false))
+        i = i + 1
+    }
+    return out
+}
+
+fn mm_stop(st JsVal) void {
+    st.set_str("stopped", JsVal.of_bool(true))
+    var ac = mm_gp(st.share(), "lifetime")
+    var af = mm_gp(ac.share(), "abort")
+    if af.tag() == TAG_FUNC {
+        var _ab = proxy_apply(af, ac, List<JsVal>.new())
+    }
+    var insts = mm_gp(st, "instances")
+    if insts.tag() == TAG_OBJECT {
+        var ikeys = insts.own_enumerable_string_keys()
+        var i = 0
+        while i < ikeys.len() {
+            var ik = ikeys.get(i).clone()
+            var rec = mm_gp(insts.share(), ik)
+            var probes = mm_gp(rec, "probes")
+            if probes.tag() == TAG_ARRAY {
+                var pi = 0
+                while pi < probes.arr_len() {
+                    var probe_ac = probes.arr_get(pi)
+                    var paf = mm_gp(probe_ac.share(), "abort")
+                    if paf.tag() == TAG_FUNC {
+                        var _pab = proxy_apply(paf, probe_ac, List<JsVal>.new())
+                    }
+                    pi = pi + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn mm_remove_probe(rec JsVal, target_ac JsVal) void {
+    var probes = mm_gp(rec.share(), "probes")
+    if probes.tag() != TAG_ARRAY { return }
+    var next = JsVal.of_array()
+    var i = 0
+    while i < probes.arr_len() {
+        var item = probes.arr_get(i)
+        if !js_strict_equal(item.share(), target_ac.share()) {
+            next.arr_push(item)
+        }
+        i = i + 1
+    }
+    rec.set_str("probes", next)
 }
 
 fn mm_entries(st JsVal) JsVal {
@@ -450,6 +510,20 @@ fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
     if op == "list" {
         return mm_list(st)
     }
+    if op == "stop_effect_setup" {
+        return mm_mk_cb("stop_effect_cleanup", st)
+    }
+    if op == "stop_effect_cleanup" {
+        mm_stop(st)
+        return JsVal.of_undefined()
+    }
+    if op == "abort_probe_cb" {
+        var af = mm_gp(st.share(), "abort")
+        if af.tag() == TAG_FUNC {
+            var _ab = proxy_apply(af, st, List<JsVal>.new())
+        }
+        return JsVal.of_undefined()
+    }
     if op == "register" {
         var name = ""
         if args.len() > 0 && args.get(0).tag() == TAG_STR { name = args.get(0).as_str() }
@@ -459,19 +533,37 @@ fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         var tmp = JsVal.of_object()
         tmp.set_str(name.clone(), resolved.share())
         validate_entries(tmp)
-        var stop_v = mm_gp(st.share(), "stopped")
+        var rst = JsVal.of_object()
+        rst.set_str("st", st.share())
+        rst.set_str("name", JsVal.of_str(name))
+        rst.set_str("resolved", resolved)
+        var ctx = mm_gp(st, "ctx")
+        var ef = mm_gp(ctx.share(), "effect")
+        if ef.tag() == TAG_FUNC {
+            var ea = List<JsVal>.new()
+            ea.push(mm_mk_cb("reg_effect_setup", rst))
+            ea.push(JsVal.of_str("mcpManager.register()"))
+            return proxy_apply(ef, ctx, ea)
+        }
+        return mm_dispatch("reg_effect_setup", rst, List<JsVal>.new())
+    }
+    if op == "reg_effect_setup" {
+        var base_st = mm_gp(st.share(), "st")
+        var name = mm_gp(st.share(), "name").as_str()
+        var resolved = mm_gp(st, "resolved")
+        var stop_v = mm_gp(base_st.share(), "stopped")
         var stopped = stop_v.tag() == TAG_BOOL && stop_v.as_bool()
         if stopped {
             throw_plain_error("Error", "mcp-manager: the manager is disposed")
         }
-        var servers = mm_read_servers(st.share())
-        var regs = mm_gp(st.share(), "registrations")
+        var servers = mm_read_servers(base_st.share())
+        var regs = mm_gp(base_st.share(), "registrations")
         if mm_has_own(servers, name.clone()) || mm_has_own(regs.share(), name.clone()) {
             throw_plain_error("Error", "mcp-manager: server \"" + name + "\" is already configured or registered")
         }
         regs.set_str(name.clone(), resolved)
         var dst = JsVal.of_object()
-        dst.set_str("st", st)
+        dst.set_str("st", base_st)
         dst.set_str("name", JsVal.of_str(name))
         return mm_mk_cb("unregister", dst)
     }
@@ -502,9 +594,22 @@ fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         }
         var name = ""
         if args.len() > 0 && args.get(0).tag() == TAG_STR { name = args.get(0).as_str() }
-        var entries = mm_entries(st)
-        if !mm_has_own(entries, name.clone()) {
+        var entries = mm_entries(st.share())
+        if !mm_has_own(entries.share(), name.clone()) {
             return promise_reject(mm_make_error("mcp-manager: unknown server \"" + name + "\" — it is neither configured nor registered"))
+        }
+        var insts = mm_gp(st.share(), "instances")
+        var rec = mm_gp(insts, name.clone())
+        if rec.tag() == TAG_OBJECT && mm_gp(rec, "failure").tag() != TAG_UNDEF {
+            return promise_reject(mm_make_error("mcp-manager: cleanup for \"" + name + "\" is incomplete; restart the Host"))
+        }
+        var entry = mm_gp(entries, name.clone())
+        var en_v = mm_gp(entry, "enabled")
+        var enabled = en_v.tag() == TAG_BOOL && en_v.as_bool()
+        if !enabled {
+            var s_off = JsVal.of_object()
+            s_off.set_str("state", JsVal.of_str("disabled"))
+            mm_set_status(st, name, s_off)
         }
         return promise_resolve(JsVal.of_undefined())
     }
@@ -539,14 +644,48 @@ fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         if mm_gp(rec.share(), "failure").tag() != TAG_UNDEF {
             return promise_reject(mm_make_error("mcp-manager: cleanup for \"" + name + "\" is incomplete; restart the Host"))
         }
-        var p_res = probe_server(mm_gp(st.share(), "ctx"), mm_to_client_config(name.clone(), entry), opts)
+        var pc = create_abort_controller()
+        var probes = mm_gp(rec.share(), "probes")
+        if probes.tag() == TAG_ARRAY {
+            probes.arr_push(pc.share())
+        }
+        var ext_sig = mm_gp(opts.share(), "signal")
+        if ext_sig.tag() == TAG_OBJECT {
+            var ext_aborted = mm_gp(ext_sig.share(), "aborted")
+            if ext_aborted.tag() == TAG_BOOL && ext_aborted.as_bool() {
+                var paf = mm_gp(pc.share(), "abort")
+                if paf.tag() == TAG_FUNC {
+                    var _ab = proxy_apply(paf, pc.share(), List<JsVal>.new())
+                }
+            } else {
+                var ael = mm_gp(ext_sig.share(), "addEventListener")
+                if ael.tag() == TAG_FUNC {
+                    var la = List<JsVal>.new()
+                    la.push(JsVal.of_str("abort"))
+                    la.push(mm_mk_cb("abort_probe_cb", pc.share()))
+                    var _l = proxy_apply(ael, ext_sig, la)
+                }
+            }
+        }
+        var merged_opts = mm_copy_obj(opts)
+        merged_opts.set_str("signal", mm_gp(pc.share(), "signal"))
         var pst = JsVal.of_object()
-        pst.set_str("st", st)
-        pst.set_str("name", JsVal.of_str(name))
-        pst.set_str("rec", rec)
-        return promise_then(p_res, mm_mk_cb("after_probe", pst), JsVal.of_undefined())
+        pst.set_str("st", st.share())
+        pst.set_str("name", JsVal.of_str(name.clone()))
+        pst.set_str("rec", rec.share())
+        pst.set_str("pc", pc)
+        var p_res = JsVal.of_undefined()
+        try {
+            p_res = probe_server(mm_gp(st, "ctx"), mm_to_client_config(name, entry), merged_opts)
+        } catch m {
+            mm_remove_probe(rec, mm_gp(pst, "pc"))
+            return promise_reject(take_thrown_val(m))
+        }
+        return promise_then(p_res, mm_mk_cb("after_probe", pst.share()), mm_mk_cb("after_probe_err", pst))
     }
     if op == "after_probe" {
+        var rec = mm_gp(st.share(), "rec")
+        mm_remove_probe(rec.share(), mm_gp(st.share(), "pc"))
         var result = JsVal.of_object()
         if args.len() > 0 { result = args.get(0).share() }
         var cc_v = mm_gp(result.share(), "closeConfirmed")
@@ -556,7 +695,7 @@ fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
             var closure = JsVal.of_object()
             closure.set_str("closeConfirmed", JsVal.of_bool(conf))
             if ce.tag() != TAG_UNDEF { closure.set_str("cleanupError", ce) }
-            var merged = mm_retain_failure(mm_gp(st.share(), "rec"), closure)
+            var merged = mm_retain_failure(rec, closure)
             var s_obj = JsVal.of_object()
             s_obj.set_str("state", JsVal.of_str("failed"))
             s_obj.set_str("reason", JsVal.of_str("cleanup"))
@@ -565,13 +704,14 @@ fn mm_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         }
         return result
     }
+    if op == "after_probe_err" {
+        mm_remove_probe(mm_gp(st.share(), "rec"), mm_gp(st, "pc"))
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        return promise_reject(err)
+    }
     if op == "dispose" {
-        st.set_str("stopped", JsVal.of_bool(true))
-        var ac = mm_gp(st, "lifetime")
-        var af = mm_gp(ac.share(), "abort")
-        if af.tag() == TAG_FUNC {
-            var _ab = proxy_apply(af, ac, List<JsVal>.new())
-        }
+        mm_stop(st)
         return promise_resolve(JsVal.of_undefined())
     }
     return JsVal.of_undefined()
@@ -633,12 +773,20 @@ pub fn mcp_server_manager_create(ctx_js JsVal, config JsVal) JsVal {
             var uid_v = mm_gp(r_obj, "uid")
             if uid_v.tag() == TAG_INT { rid = uid_v.as_int() }
         }
-        constructed = Service.construct(inst, Context { js_val: ctx_js, root_id: rid }, JsVal.of_str("mcpManager"))
+        constructed = Service.construct(inst, Context { js_val: ctx_js.share(), root_id: rid }, JsVal.of_str("mcpManager"))
     } else {
         ctx_js.set_str("mcpManager", inst.share())
         constructed = inst
     }
 
-    validate_entries(servers)
+    validate_entries(mm_read_servers(st.share()))
+
+    var ef = mm_gp(ctx_js.share(), "effect")
+    if ef.tag() == TAG_FUNC {
+        var ea = List<JsVal>.new()
+        ea.push(mm_mk_cb("stop_effect_setup", st))
+        ea.push(JsVal.of_str("mcpManager.lifecycle"))
+        var _e = proxy_apply(ef, ctx_js, ea)
+    }
     return constructed
 }

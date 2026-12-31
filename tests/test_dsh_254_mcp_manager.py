@@ -93,34 +93,34 @@ class Plan254McpManagerTest(unittest.TestCase):
     def test_03_mutations_killed(self) -> None:
         mutations = [
             (
-                "wrong_invalid_name_msg",
+                "skip_name_char_rejection",
                 "packages/mcp/mcp-manager/src/index.at",
-                'throw_plain_error("Error", path + ": server name must match /^[A-Za-z0-9_-]{1,32}$/ — rename the entry key")',
-                'throw_plain_error("Error", path + ": bad name")',
+                "if !mm_is_server_name_char(name.char_at(i).to_codepoint()) {\n            return false\n        }",
+                "if !mm_is_server_name_char(name.char_at(i).to_codepoint()) {\n            return true\n        }",
             ),
             (
-                "wrong_stdio_cmd_msg",
+                "invert_enabled_branch_in_list",
                 "packages/mcp/mcp-manager/src/index.at",
-                'throw_plain_error("Error", path + ": a stdio server requires \\"command\\"")',
-                'throw_plain_error("Error", path + ": missing cmd")',
+                "if enabled {\n                    status = JsVal.of_object()",
+                "if !enabled {\n                    status = JsVal.of_object()",
             ),
             (
-                "wrong_http_url_msg",
+                "skip_register_insert",
                 "packages/mcp/mcp-manager/src/index.at",
-                'throw_plain_error("Error", path + ": a streamable-http server requires \\"url\\"")',
-                'throw_plain_error("Error", path + ": missing url")',
+                "regs.set_str(name.clone(), resolved)",
+                "var _skipped_reg = resolved",
             ),
             (
-                "wrong_dup_register_msg",
+                "skip_stop_flag_on_dispose",
                 "packages/mcp/mcp-manager/src/index.at",
-                'throw_plain_error("Error", "mcp-manager: server \\"" + name + "\\" is already configured or registered")',
-                'throw_plain_error("Error", "mcp-manager: duplicate")',
+                'st.set_str("stopped", JsVal.of_bool(true))',
+                'st.set_str("stopped", JsVal.of_bool(false))',
             ),
             (
-                "wrong_unknown_restart_msg",
+                "skip_http_url_guard",
                 "packages/mcp/mcp-manager/src/index.at",
-                'return promise_reject(mm_make_error("mcp-manager: unknown server \\"" + name + "\\" — it is neither configured nor registered"))',
-                'return promise_reject(mm_make_error("mcp-manager: missing server"))',
+                'if url.len() == 0 {',
+                'if url.len() < 0 {',
             ),
         ]
 
