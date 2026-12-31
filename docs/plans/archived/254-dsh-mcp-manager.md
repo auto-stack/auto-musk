@@ -1,6 +1,6 @@
 # PLAN-254 — `@deepseek-ai/dsh-mcp-manager` (2/2 Closure, `packages/mcp/*` 100%)
 
-- **Status**: In Progress (`plan-254-dev`)
+- **Status**: Completed (`archived`)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-mcp-manager` (closes `packages/mcp/*` 100%)
 - **Depends On**: `022`, `027`, `036`, `043`, `044`, `252`, `253`
