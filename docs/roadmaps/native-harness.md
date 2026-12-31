@@ -342,6 +342,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | 计划 | 范围与前置 | 关键成果与验证 | 状态 |
 |---|---|---|---|
 | [PLAN-250](../plans/archived/250-dsh-otel.md) · `@deepseek-ai/dsh-otel`（**整包闭合 5/5，闭合 `packages/telemetry/*` 100%**） | `packages/telemetry/otel/src/{transport,event-transport,event-log,session-log,index}.ts`（前置 `027`；`scc_deferred_sources = []`） | `logTransportOptions`/`createLogExporter`（`Content-Type: application/json`、`keepAlive: true` 默认、同步抛错转 rejected Promise）、`createEventLogExporter`（HTTP ≥ 300、4 MiB 响应上限、异步 `host.send` 与单次回调）、`EventLogReporter`（异步 `shutdown` 顺序、`SeverityNumber` 1–24、`abort` 监听清理）、`SessionLogReporter`（单飞 promise-chain 排水、字节/队列上限校验与序列化异常隔离）、`OTel` 服务注册；Vitest `34/34`、3 用例 / 6 轨迹、`4/4 OK` 与 5/5 变异击杀、Round-2 `VERDICT: PASS` | 已完成（[交付报告](../reports/250-dsh-otel.md) · [复审](../reviews/250-dsh-otel.md) · [index](../../upstream/maps/packages/telemetry/otel/src/index.toml)） |
+| [PLAN-251](../plans/archived/251-dsh-sdk-protocol.md) · `@deepseek-ai/dsh-sdk-protocol`（**整包闭合 3/3**） | `packages/sdk/protocol/src/{types,transport,index}.ts`（无前置；`scc_deferred_sources = []`） | 29 项线协议契约、`JsonRpcResponseError`（保留 `code`/`data` 与兜底文案）、`JsonRpcLineTransport`（双向请求/通知、`params` 省略、`AbortSignal` 预中止/在途取消与清理、纯 Auto 分片 UTF-8 流式解码、`-32601`/`-32603`、`objectParams`、`flush` 与粘性 `failure`）；Vitest `19/19`、3 用例 / 6 轨迹、`4/4 OK` 与 5/5 变异击杀、`VERDICT: PASS` | 已完成（[交付报告](../reports/251-dsh-sdk-protocol.md) · [复审](../reviews/251-dsh-sdk-protocol.md) · [index](../../upstream/maps/packages/sdk/protocol/src/index.toml)） |
 
 ## 依赖驱动的后续批次
 
