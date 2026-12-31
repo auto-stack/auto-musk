@@ -1,0 +1,83 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` SID derivation mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/workspace-sid.ts`
+// (blob db313ce09232b7e68287694d962282dff14cc6d6) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use dsh_attachment_local.store.sha256_bytes_hex
+
+fn ws_append_utf8(out List<int>, s Str) void {
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp <= 0x7F {
+            out.push(cp)
+        } else if cp <= 0x7FF {
+            out.push(0xC0 + (cp / 64))
+            out.push(0x80 + (cp % 64))
+        } else if cp <= 0xFFFF {
+            out.push(0xE0 + (cp / 4096))
+            out.push(0x80 + ((cp / 64) % 64))
+            out.push(0x80 + (cp % 64))
+        } else {
+            out.push(0xF0 + (cp / 262144))
+            out.push(0x80 + ((cp / 4096) % 64))
+            out.push(0x80 + ((cp / 64) % 64))
+            out.push(0x80 + (cp % 64))
+        }
+        i = i + 1
+    }
+}
+
+fn ws_hex_nibble(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 97 && cp <= 102 { return cp - 87 }
+    if cp >= 65 && cp <= 70 { return cp - 55 }
+    return 0
+}
+
+fn ws_hex_byte(hex Str, byte_idx int) int {
+    var hi = ws_hex_nibble(hex.char_at(byte_idx * 2).to_codepoint())
+    var lo = ws_hex_nibble(hex.char_at(byte_idx * 2 + 1).to_codepoint())
+    return hi * 16 + lo
+}
+
+fn ws_subauth_from_hex_le(hex Str, byte_offset int) int {
+    var b0 = ws_hex_byte(hex.clone(), byte_offset)
+    var b1 = ws_hex_byte(hex.clone(), byte_offset + 1)
+    var b2 = ws_hex_byte(hex.clone(), byte_offset + 2)
+    var b3 = ws_hex_byte(hex, byte_offset + 3)
+    // 2^30 == 1 (mod 2^30 - 1), so u32 mod (2^30 - 1) == (low30 + top2) mod (2^30 - 1).
+    var low30 = b0 + b1 * 256 + b2 * 65536 + (b3 % 64) * 16777216
+    var top2 = b3 / 64
+    var rem = low30 + top2
+    if rem >= 1073741823 {
+        rem = rem - 1073741823
+    }
+    return rem + 1
+}
+
+/// Derive the workspace's write SID (`S-1-4-x-y`, `workspaceWriteSid`).
+pub fn workspace_write_sid(workspace_root Str) Str {
+    var bytes = List<int>.new()
+    ws_append_utf8(bytes, workspace_root)
+    var digest = sha256_bytes_hex(bytes)
+    var first = ws_subauth_from_hex_le(digest.clone(), 0)
+    var second = ws_subauth_from_hex_le(digest, 4)
+    return "S-1-4-" + first.to(Str) + "-" + second.to(Str)
+}
+
+/// Derive one private temp directory's write SID (`S-1-4-x-y-1`, `tempWriteSid`).
+pub fn temp_write_sid(temp_dir Str) Str {
+    var bytes = List<int>.new()
+    // Fixed domain-separation prefix: "temp\0"
+    bytes.push(116)
+    bytes.push(101)
+    bytes.push(109)
+    bytes.push(112)
+    bytes.push(0)
+    ws_append_utf8(bytes, temp_dir)
+    var digest = sha256_bytes_hex(bytes)
+    var first = ws_subauth_from_hex_le(digest.clone(), 0)
+    var second = ws_subauth_from_hex_le(digest, 4)
+    return "S-1-4-" + first.to(Str) + "-" + second.to(Str) + "-1"
+}

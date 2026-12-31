@@ -1,0 +1,625 @@
+// Behavioral parity spec for PLAN-196 (`@deepseek-ai/dsh-sandbox-windows-acl` Slice 1/2).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use dsh_sandbox_windows_acl.win32_abi.GRANT_MASK
+use dsh_sandbox_windows_acl.win32_abi.ACCESS_ALLOWED_ACE_TYPE
+use dsh_sandbox_windows_acl.win32_abi.ACCESS_DENIED_ACE_TYPE
+use dsh_sandbox_windows_acl.win32_abi.CONTAINER_INHERIT_ACE
+use dsh_sandbox_windows_acl.win32_abi.DENY_ACCESS
+use dsh_sandbox_windows_acl.win32_abi.FILE_DELETE_CHILD
+use dsh_sandbox_windows_acl.win32_abi.GRANT_ACCESS
+use dsh_sandbox_windows_acl.win32_abi.SE_GROUP_LOGON_ID
+use dsh_sandbox_windows_acl.win32_abi.SID_MAX_SUB_AUTHORITIES
+use dsh_sandbox_windows_acl.win32_abi.SUB_CONTAINERS_AND_OBJECTS_INHERIT
+use dsh_sandbox_windows_acl.win32_abi.SYSTEM_MANDATORY_LABEL_ACE_TYPE
+use dsh_sandbox_windows_acl.win32_abi.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+use dsh_sandbox_windows_acl.workspace_sid.workspace_write_sid
+use dsh_sandbox_windows_acl.workspace_sid.temp_write_sid
+use dsh_sandbox_windows_acl.path_boundary.is_temp_root_inside_workspace
+use dsh_sandbox_windows_acl.path_boundary.assert_temp_root_outside_workspace
+use dsh_sandbox_windows_acl.path_boundary.assert_private_temp_disjoint
+use dsh_sandbox_windows_acl.path_boundary.pb_reset_host
+use dsh_sandbox_windows_acl.ffi.alloc_bytes
+use dsh_sandbox_windows_acl.ffi.decode_ptr_at
+use dsh_sandbox_windows_acl.ffi.decode_uint32_at
+use dsh_sandbox_windows_acl.ffi.encode_uint32
+use dsh_sandbox_windows_acl.ffi.get_temp_path
+use dsh_sandbox_windows_acl.ffi.is_invalid_handle
+use dsh_sandbox_windows_acl.ffi.is_null_ptr
+use dsh_sandbox_windows_acl.ffi.same_sid_at
+use dsh_sandbox_windows_acl.ffi.write_ptr_le
+use dsh_sandbox_windows_acl.ffi.write_uint16_le
+use dsh_sandbox_windows_acl.ffi.write_uint32_le_f64
+use dsh_sandbox_windows_acl.ffi.write_uint8_at
+use dsh_sandbox_windows_acl.token.create_restricted_token
+use dsh_sandbox_windows_acl.token.find_logon_sid
+use dsh_sandbox_windows_acl.token.make_well_known_sid
+use dsh_sandbox_windows_acl.token.open_current_process_token
+use dsh_sandbox_windows_acl.token.restrict_token_integrity
+use dsh_sandbox_windows_acl.token.set_token_default_dacl_grant
+use dsh_sandbox_windows_acl.token.tok_set_pid
+use dsh_sandbox_windows_acl.acl.acl_reset_host
+use dsh_sandbox_windows_acl.acl.build_explicit_access
+use dsh_sandbox_windows_acl.acl.build_low_label_acl
+use dsh_sandbox_windows_acl.acl.grant_write
+use dsh_sandbox_windows_acl.acl.lock_file_path
+use dsh_sandbox_windows_acl.acl.revoke_write
+use dsh_sandbox_windows_acl.acl.with_path_lock
+use dsh_win32_process.index.win32_ptr
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn craft_sid(rev int, count int, a5 int, sub0 f64, has_sub0 bool) JsVal {
+    var sz = 8
+    if has_sub0 { sz = 12 }
+    var sid = alloc_bytes(sz)
+    write_uint8_at(sid.share(), 0, rev)
+    write_uint8_at(sid.share(), 1, count)
+    write_uint8_at(sid.share(), 7, a5)
+    if has_sub0 {
+        write_uint32_le_f64(sid.share(), 8, sub0)
+    }
+    return sid
+}
+
+fn craft_acl_with_ace(ace_type int, ace_flags int, mask int, sid_ptr JsVal) JsVal {
+    var sid_len = gp(sid_ptr.share(), "length").as_int()
+    var ace_size = 8 + sid_len
+    var acl_size = 8 + ace_size
+    var acl = alloc_bytes(acl_size)
+    write_uint8_at(acl.share(), 0, 2)
+    write_uint16_le(acl.share(), 2, acl_size)
+    write_uint16_le(acl.share(), 4, 1)
+    write_uint8_at(acl.share(), 8, ace_type)
+    write_uint8_at(acl.share(), 9, ace_flags)
+    write_uint16_le(acl.share(), 10, ace_size)
+    write_uint32_le_f64(acl.share(), 12, mask.to(f64))
+    var src_b = gp(sid_ptr, "bytes")
+    var i = 0
+    while i < sid_len {
+        var b = src_b.arr_get(i).as_int()
+        write_uint8_at(acl.share(), 16 + i, b)
+        i = i + 1
+    }
+    return acl
+}
+
+fn craft_acl_two_aces(t1 int, f1 int, m1 int, s1 JsVal, t2 int, f2 int, m2 int, s2 JsVal) JsVal {
+    var l1 = gp(s1.share(), "length").as_int()
+    var l2 = gp(s2.share(), "length").as_int()
+    var sz1 = 8 + l1
+    var sz2 = 8 + l2
+    var acl_size = 8 + sz1 + sz2
+    var acl = alloc_bytes(acl_size)
+    write_uint8_at(acl.share(), 0, 2)
+    write_uint16_le(acl.share(), 2, acl_size)
+    write_uint16_le(acl.share(), 4, 2)
+    write_uint8_at(acl.share(), 8, t1)
+    write_uint8_at(acl.share(), 9, f1)
+    write_uint16_le(acl.share(), 10, sz1)
+    write_uint32_le_f64(acl.share(), 12, m1.to(f64))
+    var b1 = gp(s1, "bytes")
+    var i = 0
+    while i < l1 {
+        write_uint8_at(acl.share(), 16 + i, b1.arr_get(i).as_int())
+        i = i + 1
+    }
+    var off2 = 8 + sz1
+    write_uint8_at(acl.share(), off2, t2)
+    write_uint8_at(acl.share(), off2 + 1, f2)
+    write_uint16_le(acl.share(), off2 + 2, sz2)
+    write_uint32_le_f64(acl.share(), off2 + 4, m2.to(f64))
+    var b2 = gp(s2, "bytes")
+    var j = 0
+    while j < l2 {
+        write_uint8_at(acl.share(), off2 + 8 + j, b2.arr_get(j).as_int())
+        j = j + 1
+    }
+    return acl
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var ns = s.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > ns { return false }
+    var i = 0
+    while i <= ns - nn {
+        if s.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn encode_u32_into_slot(slot JsVal, v int) void {
+    encode_uint32(slot, JsVal.of_int(v))
+}
+
+fn write_utf16_ascii(buf JsVal, s Str) void {
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        write_uint16_le(buf.share(), i * 2, cp)
+        i = i + 1
+    }
+}
+
+fn spec_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "getLastError" { return gp(st, "lastErr") }
+    if op == "formatMessageW" {
+        var buf = arg(args, 4)
+        write_utf16_ascii(buf, "access denied")
+        return JsVal.of_int(13)
+    }
+    if op == "getTempPathW" {
+        var mode = gp(st.share(), "tempMode").as_str()
+        if mode == "zero" { return JsVal.of_int(0) }
+        if mode == "overflow" { return JsVal.of_int(300) }
+        var buf = arg(args, 1)
+        write_utf16_ascii(buf, "C:\\TEMP")
+        return JsVal.of_int(7)
+    }
+    if op == "openProcess" {
+        return win32_ptr("101")
+    }
+    if op == "openProcessToken" {
+        var slot = arg(args, 2)
+        slot.set_str("ptr_val", JsVal.of_str("202"))
+        return JsVal.of_int(1)
+    }
+    if op == "closeHandle" {
+        var c = gp(st.share(), "closeCount").as_int()
+        st.set_str("closeCount", JsVal.of_int(c + 1))
+        return JsVal.of_int(1)
+    }
+    if op == "getTokenInformation" {
+        var cls = arg(args, 1).as_int()
+        var buf = arg(args, 2)
+        var needed_slot = arg(args, 4)
+        if cls == 2 {
+            // TokenGroups: 1 group with SE_GROUP_LOGON_ID
+            var total = 8 + 16
+            encode_u32_into_slot(needed_slot, total)
+            if buf.tag() == 1 { return JsVal.of_int(0) }
+            write_uint32_le_f64(buf.share(), 0, 1.0d)
+            write_ptr_le(buf.share(), 8, gp(st.share(), "logonSidAddr").as_str())
+            write_uint32_le_f64(buf.share(), 16, SE_GROUP_LOGON_ID)
+            return JsVal.of_int(1)
+        }
+        if cls == 6 {
+            encode_u32_into_slot(needed_slot, 8)
+            if buf.tag() == 1 { return JsVal.of_int(0) }
+            write_ptr_le(buf.share(), 0, gp(st.share(), "curDaclAddr").as_str())
+            return JsVal.of_int(1)
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "getLengthSid" {
+        var s = arg(args, 0)
+        var lv = gp(s, "length")
+        if lv.tag() == TAG_INT {
+            return lv
+        }
+        return JsVal.of_int(12)
+    }
+    if op == "copySid" {
+        return JsVal.of_int(1)
+    }
+    if op == "createWellKnownSid" {
+        return JsVal.of_int(1)
+    }
+    if op == "isValidSid" {
+        return JsVal.of_int(1)
+    }
+    if op == "setTokenInformation" {
+        var c = gp(st.share(), "stiCount").as_int()
+        st.set_str("stiCount", JsVal.of_int(c + 1))
+        return JsVal.of_int(1)
+    }
+    if op == "createRestrictedToken" {
+        var cnt = arg(args, 6).as_int()
+        st.set_str("lastRestrictCount", JsVal.of_int(cnt))
+        var slot = arg(args, 8)
+        slot.set_str("ptr_val", JsVal.of_str("303"))
+        return JsVal.of_int(1)
+    }
+    if op == "setEntriesInAclW" {
+        var cnt = arg(args, 0).as_int()
+        st.set_str("lastEntryCount", JsVal.of_int(cnt))
+        var slot = arg(args, 3)
+        slot.set_str("ptr_val", JsVal.of_str("404"))
+        return JsVal.of_int(0)
+    }
+    if op == "localAlloc" {
+        return alloc_bytes(arg(args, 1).as_int())
+    }
+    if op == "localFree" {
+        var c = gp(st.share(), "freeCount").as_int()
+        st.set_str("freeCount", JsVal.of_int(c + 1))
+        return JsVal.of_null()
+    }
+    if op == "initializeAcl" { return JsVal.of_int(1) }
+    if op == "addMandatoryAce" { return JsVal.of_int(1) }
+    if op == "createFileW" {
+        return win32_ptr("505")
+    }
+    if op == "lockFileEx" {
+        var c = gp(st.share(), "lockCount").as_int()
+        st.set_str("lockCount", JsVal.of_int(c + 1))
+        return JsVal.of_int(1)
+    }
+    if op == "unlockFileEx" {
+        var c = gp(st.share(), "unlockCount").as_int()
+        st.set_str("unlockCount", JsVal.of_int(c + 1))
+        return JsVal.of_int(1)
+    }
+    if op == "getNamedSecurityInfoW" {
+        var dacl_slot = arg(args, 5)
+        var sacl_slot = arg(args, 6)
+        var desc_slot = arg(args, 7)
+        var sec_mode = gp(st.share(), "secMode").as_str()
+        if sec_mode == "null_dacl" {
+            dacl_slot.set_str("ptr_val", JsVal.of_str("0"))
+            sacl_slot.set_str("ptr_val", JsVal.of_str("0"))
+            desc_slot.set_str("ptr_val", JsVal.of_str("606"))
+        } else if sec_mode == "exact" {
+            dacl_slot.set_str("ptr_val", JsVal.of_str(gp(st.share(), "exactDacl").as_str()))
+            // Store direct buffer refs by overwriting slot via custom decode? Use st map!
+        } else if sec_mode == "grant_needed" {
+            dacl_slot.set_str("ptr_val", JsVal.of_str("707"))
+            sacl_slot.set_str("ptr_val", JsVal.of_str("0"))
+            desc_slot.set_str("ptr_val", JsVal.of_str("606"))
+        } else if sec_mode == "foreign_grant" {
+            dacl_slot.set_str("ptr_val", JsVal.of_str("708"))
+            sacl_slot.set_str("ptr_val", JsVal.of_str("0"))
+            desc_slot.set_str("ptr_val", JsVal.of_str("606"))
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "setNamedSecurityInfoW" {
+        var info_v = arg(args, 2).as_int()
+        st.set_str("lastSetInfo", JsVal.of_int(info_v))
+        var c = gp(st.share(), "setSecCount").as_int()
+        st.set_str("setSecCount", JsVal.of_int(c + 1))
+        return JsVal.of_int(0)
+    }
+    if op == "lock_action_ok" {
+        return JsVal.of_str("locked-ok")
+    }
+    if op == "lock_action_throw" {
+        throw_plain_error("Error", "action-boom")
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_api(st JsVal) JsVal {
+    var api = JsVal.of_object()
+    api.set_str("getLastError", mk_cb("getLastError", st.share()))
+    api.set_str("formatMessageW", mk_cb("formatMessageW", st.share()))
+    api.set_str("getTempPathW", mk_cb("getTempPathW", st.share()))
+    api.set_str("openProcess", mk_cb("openProcess", st.share()))
+    api.set_str("openProcessToken", mk_cb("openProcessToken", st.share()))
+    api.set_str("closeHandle", mk_cb("closeHandle", st.share()))
+    api.set_str("getTokenInformation", mk_cb("getTokenInformation", st.share()))
+    api.set_str("getLengthSid", mk_cb("getLengthSid", st.share()))
+    api.set_str("copySid", mk_cb("copySid", st.share()))
+    api.set_str("createWellKnownSid", mk_cb("createWellKnownSid", st.share()))
+    api.set_str("isValidSid", mk_cb("isValidSid", st.share()))
+    api.set_str("setTokenInformation", mk_cb("setTokenInformation", st.share()))
+    api.set_str("createRestrictedToken", mk_cb("createRestrictedToken", st.share()))
+    api.set_str("setEntriesInAclW", mk_cb("setEntriesInAclW", st.share()))
+    api.set_str("localAlloc", mk_cb("localAlloc", st.share()))
+    api.set_str("localFree", mk_cb("localFree", st.share()))
+    api.set_str("initializeAcl", mk_cb("initializeAcl", st.share()))
+    api.set_str("addMandatoryAce", mk_cb("addMandatoryAce", st.share()))
+    api.set_str("createFileW", mk_cb("createFileW", st.share()))
+    api.set_str("lockFileEx", mk_cb("lockFileEx", st.share()))
+    api.set_str("unlockFileEx", mk_cb("unlockFileEx", st.share()))
+    api.set_str("getNamedSecurityInfoW", mk_cb("getNamedSecurityInfoW", st.share()))
+    api.set_str("setNamedSecurityInfoW", mk_cb("setNamedSecurityInfoW", st))
+    return api
+}
+
+fn test_case_1_sid_and_boundary() void {
+    pb_reset_host()
+    var w1 = workspace_write_sid("C:\\Users\\agent\\repo")
+    var w2 = workspace_write_sid("C:\\Users\\agent\\repo")
+    var wa = workspace_write_sid("C:\\Users\\agent\\repo-a")
+    var wb = workspace_write_sid("C:\\Users\\agent\\repo-b")
+    var w_up = workspace_write_sid("C:\\Repo")
+    var w_lo = workspace_write_sid("c:\\repo")
+    var t1 = temp_write_sid("C:\\Users\\agent\\AppData\\Local\\Temp\\dsh-abc123")
+    var tw = workspace_write_sid("C:\\Users\\agent\\AppData\\Local\\Temp\\dsh-abc123")
+
+    var in_self = is_temp_root_inside_workspace("C:\\ws", "C:\\ws")
+    var in_nested = is_temp_root_inside_workspace("C:\\ws", "C:\\ws\\temp")
+    var in_parent = is_temp_root_inside_workspace("C:\\root\\workspace", "C:\\root")
+
+    var threw_nested = false
+    try {
+        assert_temp_root_outside_workspace("C:\\ws", "C:\\ws\\temp")
+    } catch m {
+        var e = take_thrown_val(m)
+        threw_nested = str_contains(gp(e, "message").as_str(), "temp root must be outside the workspace")
+    }
+
+    var threw_disjoint_1 = false
+    var wds = JsVal.of_array()
+    wds.arr_push(JsVal.of_str("C:\\ws"))
+    try {
+        assert_private_temp_disjoint(wds.share(), "C:\\ws\\temp")
+    } catch m {
+        var e2 = take_thrown_val(m)
+        threw_disjoint_1 = str_contains(gp(e2, "message").as_str(), "must be disjoint")
+    }
+
+    var threw_disjoint_2 = false
+    var wds2 = JsVal.of_array()
+    wds2.arr_push(JsVal.of_str("C:\\ws\\temp"))
+    try {
+        assert_private_temp_disjoint(wds2, "C:\\ws")
+    } catch m {
+        var e3 = take_thrown_val(m)
+        threw_disjoint_2 = str_contains(gp(e3, "message").as_str(), "must be disjoint")
+    }
+
+    assert_private_temp_disjoint(wds, "C:\\sibling-temp")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("w1", JsVal.of_str(w1.clone()))
+    f1.set_str("wStable", JsVal.of_bool(w1 == w2))
+    f1.set_str("wDistinct", JsVal.of_bool(wa != wb))
+    f1.set_str("wCaseSensitive", JsVal.of_bool(w_up != w_lo))
+    f1.set_str("t1", JsVal.of_str(t1.clone()))
+    f1.set_str("tSeparated", JsVal.of_bool(t1 != tw))
+    f1.set_str("grantMask", JsVal.of_int(GRANT_MASK))
+    emit("case_1_sid_and_boundary", 1, "sid", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("inSelf", JsVal.of_bool(in_self))
+    f2.set_str("inNested", JsVal.of_bool(in_nested))
+    f2.set_str("inParent", JsVal.of_bool(in_parent))
+    f2.set_str("threwNested", JsVal.of_bool(threw_nested))
+    f2.set_str("threwDisjoint1", JsVal.of_bool(threw_disjoint_1))
+    f2.set_str("threwDisjoint2", JsVal.of_bool(threw_disjoint_2))
+    emit("case_1_sid_and_boundary", 2, "boundary", f2)
+    print("CASE_PASS|case_1_sid_and_boundary")
+}
+
+fn test_case_2_ffi_and_token() void {
+    var st = JsVal.of_object()
+    st.set_str("lastErr", JsVal.of_int(5))
+    st.set_str("tempMode", JsVal.of_str("ok"))
+    st.set_str("closeCount", JsVal.of_int(0))
+    st.set_str("stiCount", JsVal.of_int(0))
+    st.set_str("freeCount", JsVal.of_int(0))
+    st.set_str("lockCount", JsVal.of_int(0))
+    st.set_str("unlockCount", JsVal.of_int(0))
+    st.set_str("setSecCount", JsVal.of_int(0))
+    st.set_str("lastRestrictCount", JsVal.of_int(0))
+    st.set_str("lastEntryCount", JsVal.of_int(0))
+    st.set_str("lastSetInfo", JsVal.of_int(0))
+    st.set_str("secMode", JsVal.of_str("null_dacl"))
+    st.set_str("logonSidAddr", JsVal.of_str("9001"))
+    st.set_str("curDaclAddr", JsVal.of_str("9002"))
+    var api = make_api(st.share())
+
+    var tp_ok = get_temp_path(api.share())
+    st.set_str("tempMode", JsVal.of_str("zero"))
+    var tp_zero_api = ""
+    try {
+        var _z = get_temp_path(api.share())
+    } catch m {
+        tp_zero_api = gp(take_thrown_val(m), "api").as_str()
+    }
+    st.set_str("tempMode", JsVal.of_str("overflow"))
+    var tp_ov_code = 0
+    try {
+        var _o = get_temp_path(api.share())
+    } catch m {
+        tp_ov_code = gp(take_thrown_val(m), "win32Code").as_int()
+    }
+    st.set_str("tempMode", JsVal.of_str("ok"))
+
+    var buf8 = alloc_bytes(8)
+    var dec_null = decode_ptr_at(buf8.share(), 0)
+    write_ptr_le(buf8.share(), 0, "42")
+    var dec_42 = decode_ptr_at(buf8, 0)
+
+    var s_rev1 = craft_sid(1, 0, 0, 0.0d, false)
+    var s_rev2 = craft_sid(2, 0, 0, 0.0d, false)
+    var s_over = craft_sid(1, SID_MAX_SUB_AUTHORITIES + 1, 0, 0.0d, false)
+    var s_ok = craft_sid(1, 1, 5, 42.0d, true)
+    var left_off = alloc_bytes(16)
+    var right_off = alloc_bytes(16)
+    write_uint32_le_f64(left_off.share(), 0, 286331153.0d)
+    write_uint32_le_f64(right_off.share(), 0, 572662306.0d)
+    var sb = gp(s_ok, "bytes")
+    var k = 0
+    while k < 12 {
+        var b = sb.arr_get(k).as_int()
+        write_uint8_at(left_off.share(), 4 + k, b)
+        write_uint8_at(right_off.share(), 4 + k, b)
+        k = k + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("tpOk", JsVal.of_str(tp_ok))
+    f1.set_str("tpZeroApi", JsVal.of_str(tp_zero_api))
+    f1.set_str("tpOvCode", JsVal.of_int(tp_ov_code))
+    f1.set_str("invNull", JsVal.of_bool(is_invalid_handle(JsVal.of_null())))
+    f1.set_str("invZero", JsVal.of_bool(is_invalid_handle(win32_ptr("0"))))
+    f1.set_str("invMax", JsVal.of_bool(is_invalid_handle(win32_ptr("18446744073709551615"))))
+    f1.set_str("invValid", JsVal.of_bool(is_invalid_handle(win32_ptr("42"))))
+    f1.set_str("decNullIsNull", JsVal.of_bool(is_null_ptr(dec_null)))
+    f1.set_str("dec42Valid", JsVal.of_bool(!is_null_ptr(dec_42)))
+    f1.set_str("sameRevMismatch", JsVal.of_bool(same_sid_at(s_rev1, 0, s_rev2, 0)))
+    f1.set_str("sameOverMax", JsVal.of_bool(same_sid_at(s_over.share(), 0, s_over, 0)))
+    f1.set_str("sameOffsetTrue", JsVal.of_bool(same_sid_at(left_off.share(), 4, right_off.share(), 4)))
+    f1.set_str("sameOffsetFalse", JsVal.of_bool(same_sid_at(left_off, 0, right_off, 0)))
+    emit("case_2_ffi_and_token", 1, "ffi", f1)
+
+    tok_set_pid(4321)
+    var tok = open_current_process_token(api.share())
+    var logon = find_logon_sid(api.share(), tok.share())
+    var world = make_well_known_sid(api.share(), 1)
+    var low = make_well_known_sid(api.share(), 66)
+    var ws_sid = craft_sid(1, 2, 4, 99.0d, true)
+
+    var known = JsVal.of_object()
+    known.set_str("world", world.share())
+    var empty_ws = JsVal.of_array()
+    var _rt_ro = create_restricted_token(api.share(), tok.share(), logon.share(), empty_ws.share(), known.share(), "read-only")
+    var rc_ro = gp(st.share(), "lastRestrictCount").as_int()
+
+    var ww_err = false
+    try {
+        var _bad = create_restricted_token(api.share(), tok.share(), logon.share(), empty_ws, known.share(), "workspace-write")
+    } catch m {
+        ww_err = str_contains(gp(take_thrown_val(m), "message").as_str(), "requires at least one write SID")
+    }
+
+    var ws_arr = JsVal.of_array()
+    ws_arr.arr_push(ws_sid)
+    var _rt_ww = create_restricted_token(api.share(), tok.share(), logon, ws_arr, known, "workspace-write")
+    var rc_ww = gp(st.share(), "lastRestrictCount").as_int()
+
+    set_token_default_dacl_grant(api.share(), tok.share(), world)
+    restrict_token_integrity(api, tok, low)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("rcRo", JsVal.of_int(rc_ro))
+    f2.set_str("wwErr", JsVal.of_bool(ww_err))
+    f2.set_str("rcWw", JsVal.of_int(rc_ww))
+    f2.set_str("stiCount", gp(st.share(), "stiCount"))
+    f2.set_str("freeCount", gp(st, "freeCount"))
+    emit("case_2_ffi_and_token", 2, "token", f2)
+    print("CASE_PASS|case_2_ffi_and_token")
+}
+
+fn test_case_3_acl_grant_and_revoke() void {
+    acl_reset_host()
+    var st = JsVal.of_object()
+    st.set_str("lastErr", JsVal.of_int(5))
+    st.set_str("tempMode", JsVal.of_str("ok"))
+    st.set_str("closeCount", JsVal.of_int(0))
+    st.set_str("stiCount", JsVal.of_int(0))
+    st.set_str("freeCount", JsVal.of_int(0))
+    st.set_str("lockCount", JsVal.of_int(0))
+    st.set_str("unlockCount", JsVal.of_int(0))
+    st.set_str("setSecCount", JsVal.of_int(0))
+    st.set_str("lastRestrictCount", JsVal.of_int(0))
+    st.set_str("lastEntryCount", JsVal.of_int(0))
+    st.set_str("lastSetInfo", JsVal.of_int(0))
+    st.set_str("secMode", JsVal.of_str("null_dacl"))
+    st.set_str("logonSidAddr", JsVal.of_str("9001"))
+    st.set_str("curDaclAddr", JsVal.of_str("9002"))
+    var api = make_api(st.share())
+
+    var lp1 = lock_file_path(api.share(), "C:\\Repo")
+    var lp2 = lock_file_path(api.share(), "c:\\repo")
+
+    var sid = craft_sid(1, 1, 4, 77.0d, true)
+    var low = craft_sid(1, 1, 16, 4096.0d, true)
+    var world = craft_sid(1, 1, 1, 0.0d, true)
+    var ea = build_explicit_access(sid.share(), GRANT_ACCESS, GRANT_MASK, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+    var low_acl = build_low_label_acl(api.share(), low.share())
+
+    var l_ok = with_path_lock(api.share(), "C:\\Repo", mk_cb("lock_action_ok", st.share()))
+    var l_threw = false
+    try {
+        var _t = with_path_lock(api.share(), "C:\\Repo", mk_cb("lock_action_throw", st.share()))
+    } catch m {
+        l_threw = gp(take_thrown_val(m), "message").as_str() == "action-boom"
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("lockCaseInsensitive", JsVal.of_bool(lp1 == lp2))
+    f1.set_str("lockHasDir", JsVal.of_bool(str_contains(lp1, "dsh-acl-locks")))
+    f1.set_str("eaMask", decode_uint32_at(ea.share(), 0))
+    f1.set_str("eaMode", decode_uint32_at(ea, 4))
+    f1.set_str("lowAclLen", gp(low_acl, "length"))
+    f1.set_str("lockOk", l_ok)
+    f1.set_str("lockThrew", JsVal.of_bool(l_threw))
+    f1.set_str("lockCount", gp(st.share(), "lockCount"))
+    f1.set_str("unlockCount", gp(st.share(), "unlockCount"))
+    f1.set_str("closeCount", gp(st.share(), "closeCount"))
+    emit("case_3_acl_grant_and_revoke", 1, "ea_and_lock", f1)
+
+    // grantWrite on null_dacl => merges 2 entries (deny + grant), sets DACL|LABEL
+    grant_write(api.share(), "C:\\Repo", sid.share(), low, world)
+    var gw_entries = gp(st.share(), "lastEntryCount").as_int()
+    var gw_info = gp(st.share(), "lastSetInfo").as_int()
+
+    // revokeWrite on null_dacl => returns false
+    var rev_null = revoke_write(api, "C:\\Repo", sid)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("gwEntries", JsVal.of_int(gw_entries))
+    f2.set_str("gwInfo", JsVal.of_int(gw_info))
+    f2.set_str("revNull", JsVal.of_bool(rev_null))
+    f2.set_str("setSecCount", gp(st, "setSecCount"))
+    emit("case_3_acl_grant_and_revoke", 2, "grant_and_revoke", f2)
+    print("CASE_PASS|case_3_acl_grant_and_revoke")
+}
+
+fn main() int {
+    test_case_1_sid_and_boundary()
+    test_case_2_ffi_and_token()
+    test_case_3_acl_grant_and_revoke()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

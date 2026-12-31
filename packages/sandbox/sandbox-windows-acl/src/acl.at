@@ -1,0 +1,612 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` ACL helpers mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/acl.ts`
+// (blob 82f7030b6779df4c5d20f921df510def3e5f1f46) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:fs` `mkdirSync` is abstracted through an injectable host seam
+// (`acl_set_mkdir_fn` / `acl_reset_host`, defaulting to no-op).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_attachment_local.store.sha256_bytes_hex
+use ffi.alloc_overlapped
+use ffi.alloc_ptr_slot
+use ffi.decode_ptr
+use ffi.decode_uint16_at
+use ffi.decode_uint32_at_f64
+use ffi.decode_uint8_at
+use ffi.get_temp_path
+use ffi.is_invalid_handle
+use ffi.is_null_ptr
+use ffi.ptr_address
+use ffi.same_sid_at
+use ffi.throw_last_error
+use ffi.throw_win32
+use ffi.write_ptr_le
+use ffi.write_uint32_le_f64
+use win32_abi.ACCESS_ALLOWED_ACE_TYPE
+use win32_abi.ACCESS_DENIED_ACE_TYPE
+use win32_abi.ACL_HEADER_SIZE
+use win32_abi.ACL_REVISION
+use win32_abi.CONTAINER_INHERIT_ACE
+use win32_abi.DACL_SECURITY_INFORMATION
+use win32_abi.DENY_ACCESS
+use win32_abi.ERROR_SUCCESS
+use win32_abi.EXPLICIT_ACCESS_W_SIZE
+use win32_abi.FILE_DELETE_CHILD
+use win32_abi.FILE_SHARE_READ
+use win32_abi.FILE_SHARE_WRITE
+use win32_abi.GENERIC_READ
+use win32_abi.GENERIC_WRITE
+use win32_abi.GRANT_ACCESS
+use win32_abi.GRANT_MASK
+use win32_abi.LABEL_SECURITY_INFORMATION
+use win32_abi.LOCKFILE_EXCLUSIVE_LOCK
+use win32_abi.LPTR
+use win32_abi.MANDATORY_ACE_OVERHEAD
+use win32_abi.NO_MULTIPLE_TRUSTEE
+use win32_abi.OPEN_ALWAYS
+use win32_abi.REVOKE_ACCESS
+use win32_abi.SE_FILE_OBJECT
+use win32_abi.SUB_CONTAINERS_AND_OBJECTS_INHERIT
+use win32_abi.SYSTEM_MANDATORY_LABEL_ACE_TYPE
+use win32_abi.SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+use win32_abi.TRUSTEE_IS_SID
+use win32_abi.TRUSTEE_IS_UNKNOWN
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _acl_mkdir_box List<JsVal> = List<JsVal>.new()
+
+/// Override `mkdirSync` in the pure-Auto ACL host seam.
+pub fn acl_set_mkdir_fn(hook JsVal) void {
+    _acl_mkdir_box = List<JsVal>.new()
+    if hook.tag() == TAG_FUNC {
+        _acl_mkdir_box.push(hook.move)
+    }
+}
+
+/// Reset the pure-Auto ACL host seam.
+pub fn acl_reset_host() void {
+    _acl_mkdir_box = List<JsVal>.new()
+}
+
+fn a_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn a_int_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn a_get_last_error(api JsVal) int {
+    var fn_v = a_gp(api.share(), "getLastError")
+    var r = proxy_apply(fn_v, api, List<JsVal>.new())
+    return a_int_or(r, 0)
+}
+
+fn a_local_free(api JsVal, ptr JsVal) JsVal {
+    var fn_v = a_gp(api.share(), "localFree")
+    var a = List<JsVal>.new()
+    a.push(ptr)
+    return proxy_apply(fn_v, api, a)
+}
+
+fn a_close_handle(api JsVal, handle JsVal) int {
+    var fn_v = a_gp(api.share(), "closeHandle")
+    var a = List<JsVal>.new()
+    a.push(handle)
+    return a_int_or(proxy_apply(fn_v, api, a), 0)
+}
+
+fn a_unlock_file(api JsVal, handle JsVal, overlapped JsVal) int {
+    var fn_v = a_gp(api.share(), "unlockFileEx")
+    var a = List<JsVal>.new()
+    a.push(handle)
+    a.push(JsVal.of_int(0))
+    a.push(JsVal.of_int(1))
+    a.push(JsVal.of_int(0))
+    a.push(overlapped)
+    return a_int_or(proxy_apply(fn_v, api, a), 0)
+}
+
+fn a_mkdir_recursive(dir Str) void {
+    if _acl_mkdir_box.len() > 0 {
+        var hook = _acl_mkdir_box.get(0).share()
+        var opts = JsVal.of_object()
+        opts.set_str("recursive", JsVal.of_bool(true))
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(dir))
+        a.push(opts)
+        var _r = proxy_apply(hook, JsVal.of_undefined(), a)
+    }
+}
+
+fn a_dirname_win(p Str) Str {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 {
+            last = i
+        }
+        i = i + 1
+    }
+    if last <= 0 {
+        return p
+    }
+    return p.slice(0, last).to(Str)
+}
+
+fn a_append_utf8_lower(out List<int>, s Str) void {
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            cp = cp + 32
+        }
+        if cp <= 0x7F {
+            out.push(cp)
+        } else if cp <= 0x7FF {
+            out.push(0xC0 + (cp / 64))
+            out.push(0x80 + (cp % 64))
+        } else if cp <= 0xFFFF {
+            out.push(0xE0 + (cp / 4096))
+            out.push(0x80 + ((cp / 64) % 64))
+            out.push(0x80 + (cp % 64))
+        } else {
+            out.push(0xF0 + (cp / 262144))
+            out.push(0x80 + ((cp / 4096) % 64))
+            out.push(0x80 + ((cp / 64) % 64))
+            out.push(0x80 + (cp % 64))
+        }
+        i = i + 1
+    }
+}
+
+fn a_join_win(base Str, mid Str, leaf Str) Str {
+    var b = base
+    if b.len() > 0 {
+        var last = b.char_at(b.len() - 1).to_codepoint()
+        if last != 47 && last != 92 {
+            b = b + "\\"
+        }
+    }
+    return b + mid + "\\" + leaf
+}
+
+fn a_concat_buf(first JsVal, second JsVal) JsVal {
+    var b1 = a_gp(first.share(), "bytes")
+    var b2 = a_gp(second.share(), "bytes")
+    var len1 = b1.arr_len()
+    var len2 = b2.arr_len()
+    var out_arr = JsVal.of_array()
+    var i = 0
+    while i < len1 {
+        out_arr.arr_push(b1.arr_get(i))
+        i = i + 1
+    }
+    var j = 0
+    while j < len2 {
+        out_arr.arr_push(b2.arr_get(j))
+        j = j + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("__acl_buf", JsVal.of_bool(true))
+    out.set_str("__win32_ptr", JsVal.of_bool(true))
+    out.set_str("dec", JsVal.of_str("0"))
+    out.set_str("length", JsVal.of_int(len1 + len2))
+    out.set_str("bytes", out_arr)
+    return out
+}
+
+fn a_alloc_buf(size int) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < size {
+        arr.arr_push(JsVal.of_int(0))
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("__acl_buf", JsVal.of_bool(true))
+    out.set_str("__win32_ptr", JsVal.of_bool(true))
+    out.set_str("dec", JsVal.of_str("0"))
+    out.set_str("length", JsVal.of_int(size))
+    out.set_str("bytes", arr)
+    return out
+}
+
+/// Pack one EXPLICIT_ACCESS_W (48 bytes) (`buildExplicitAccess`).
+pub fn build_explicit_access(sid_ptr JsVal, mode int, permissions int, inheritance int) JsVal {
+    var entry = a_alloc_buf(EXPLICIT_ACCESS_W_SIZE)
+    write_uint32_le_f64(entry.share(), 0, permissions.to(f64))
+    write_uint32_le_f64(entry.share(), 4, mode.to(f64))
+    write_uint32_le_f64(entry.share(), 8, inheritance.to(f64))
+    write_uint32_le_f64(entry.share(), 24, NO_MULTIPLE_TRUSTEE.to(f64))
+    write_uint32_le_f64(entry.share(), 28, TRUSTEE_IS_SID.to(f64))
+    write_uint32_le_f64(entry.share(), 32, TRUSTEE_IS_UNKNOWN.to(f64))
+    write_ptr_le(entry.share(), 40, ptr_address(sid_ptr))
+    return entry
+}
+
+/// Compute the per-path lock file path (`lockFilePath`).
+pub fn lock_file_path(api JsVal, path Str) Str {
+    var bytes = List<int>.new()
+    a_append_utf8_lower(bytes, path)
+    var hex = sha256_bytes_hex(bytes)
+    var prefix = hex.slice(0, 16).to(Str)
+    var temp_dir = get_temp_path(api)
+    return a_join_win(temp_dir, "dsh-acl-locks", prefix + ".lock")
+}
+
+/// Run `action` holding the per-path exclusive LockFileEx lock (`withPathLock`).
+pub fn with_path_lock(api JsVal, path Str, action JsVal) JsVal {
+    var lock_path = lock_file_path(api.share(), path)
+    a_mkdir_recursive(a_dirname_win(lock_path.clone()))
+    var cf_fn = a_gp(api.share(), "createFileW")
+    var cf_args = List<JsVal>.new()
+    cf_args.push(JsVal.of_str(lock_path.clone()))
+    cf_args.push(JsVal.of_float(GENERIC_READ + GENERIC_WRITE.to(f64)))
+    cf_args.push(JsVal.of_int(FILE_SHARE_READ + FILE_SHARE_WRITE))
+    cf_args.push(JsVal.of_null())
+    cf_args.push(JsVal.of_int(OPEN_ALWAYS))
+    cf_args.push(JsVal.of_int(0))
+    cf_args.push(JsVal.of_null())
+    var handle = proxy_apply(cf_fn, api.share(), cf_args)
+    if is_invalid_handle(handle.share()) {
+        throw_last_error(api.share(), "CreateFileW", JsVal.of_str(lock_path))
+    }
+    var overlapped = alloc_overlapped()
+    var lf_fn = a_gp(api.share(), "lockFileEx")
+    var lf_args = List<JsVal>.new()
+    lf_args.push(handle.share())
+    lf_args.push(JsVal.of_int(LOCKFILE_EXCLUSIVE_LOCK))
+    lf_args.push(JsVal.of_int(0))
+    lf_args.push(JsVal.of_int(1))
+    lf_args.push(JsVal.of_int(0))
+    lf_args.push(overlapped.share())
+    var locked = a_int_or(proxy_apply(lf_fn, api.share(), lf_args), 0)
+    if locked == 0 {
+        var code_l = a_get_last_error(api.share())
+        var _cl = a_close_handle(api.share(), handle)
+        throw_win32(api, "LockFileEx", code_l, JsVal.of_str(lock_path))
+    }
+
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    var result = JsVal.of_undefined()
+    try {
+        result = proxy_apply(action, JsVal.of_undefined(), List<JsVal>.new())
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        var _u1 = a_unlock_file(api.share(), handle.share(), overlapped)
+        var _c1 = a_close_handle(api, handle)
+        throw_js_val(err_v)
+    }
+    if a_unlock_file(api.share(), handle.share(), overlapped) == 0 {
+        var code_u = a_get_last_error(api.share())
+        var _c2 = a_close_handle(api.share(), handle)
+        throw_win32(api, "UnlockFileEx", code_u, JsVal.of_str(lock_path))
+    }
+    if a_close_handle(api.share(), handle) == 0 {
+        throw_last_error(api, "CloseHandle", JsVal.of_str("lock file " + lock_path))
+    }
+    return result
+}
+
+fn a_read_current_security(api JsVal, path Str) JsVal {
+    var owner_slot = alloc_ptr_slot()
+    var group_slot = alloc_ptr_slot()
+    var dacl_slot = alloc_ptr_slot()
+    var sacl_slot = alloc_ptr_slot()
+    var desc_slot = alloc_ptr_slot()
+    var gns_fn = a_gp(api.share(), "getNamedSecurityInfoW")
+    var g_args = List<JsVal>.new()
+    g_args.push(JsVal.of_str(path.clone()))
+    g_args.push(JsVal.of_int(SE_FILE_OBJECT))
+    g_args.push(JsVal.of_int(DACL_SECURITY_INFORMATION + LABEL_SECURITY_INFORMATION))
+    g_args.push(owner_slot)
+    g_args.push(group_slot)
+    g_args.push(dacl_slot.share())
+    g_args.push(sacl_slot.share())
+    g_args.push(desc_slot.share())
+    var read_res = a_int_or(proxy_apply(gns_fn, api.share(), g_args), 0)
+    if read_res != ERROR_SUCCESS {
+        throw_win32(api, "GetNamedSecurityInfoW", read_res, JsVal.of_str(path))
+    }
+    var out = JsVal.of_object()
+    out.set_str("oldAcl", decode_ptr(dacl_slot))
+    out.set_str("labelAcl", decode_ptr(sacl_slot))
+    out.set_str("descriptor", decode_ptr(desc_slot))
+    return out
+}
+
+/// Build the Low mandatory label ACL (`buildLowLabelAcl`).
+pub fn build_low_label_acl(api JsVal, low_label_sid_ptr JsVal) JsVal {
+    var gls_fn = a_gp(api.share(), "getLengthSid")
+    var gls_a = List<JsVal>.new()
+    gls_a.push(low_label_sid_ptr.share())
+    var sid_len = a_int_or(proxy_apply(gls_fn, api.share(), gls_a), 0)
+    if sid_len == 0 {
+        throw_last_error(api, "GetLengthSid", JsVal.of_str("Low mandatory label SID"))
+    }
+    var acl_len = ACL_HEADER_SIZE + MANDATORY_ACE_OVERHEAD + sid_len
+    var la_fn = a_gp(api.share(), "localAlloc")
+    var la_a = List<JsVal>.new()
+    la_a.push(JsVal.of_int(LPTR))
+    la_a.push(JsVal.of_int(acl_len))
+    var acl = proxy_apply(la_fn, api.share(), la_a)
+    if is_null_ptr(acl.share()) {
+        throw_last_error(api, "LocalAlloc", JsVal.of_str("Low mandatory label ACL"))
+    }
+    var ia_fn = a_gp(api.share(), "initializeAcl")
+    var ia_a = List<JsVal>.new()
+    ia_a.push(acl.share())
+    ia_a.push(JsVal.of_int(acl_len))
+    ia_a.push(JsVal.of_int(ACL_REVISION))
+    if a_int_or(proxy_apply(ia_fn, api.share(), ia_a), 0) == 0 {
+        var code_i = a_get_last_error(api.share())
+        var _fi = a_local_free(api.share(), acl)
+        throw_win32(api, "InitializeAcl", code_i, JsVal.of_str("Low mandatory label ACL"))
+    }
+    var ama_fn = a_gp(api.share(), "addMandatoryAce")
+    var ama_a = List<JsVal>.new()
+    ama_a.push(acl.share())
+    ama_a.push(JsVal.of_int(ACL_REVISION))
+    ama_a.push(JsVal.of_int(SUB_CONTAINERS_AND_OBJECTS_INHERIT))
+    ama_a.push(JsVal.of_int(SYSTEM_MANDATORY_LABEL_NO_WRITE_UP))
+    ama_a.push(low_label_sid_ptr)
+    if a_int_or(proxy_apply(ama_fn, api.share(), ama_a), 0) == 0 {
+        var code_a = a_get_last_error(api.share())
+        var _fa = a_local_free(api.share(), acl)
+        throw_win32(api, "AddMandatoryAce", code_a, JsVal.of_str("Low mandatory label ACL"))
+    }
+    return acl
+}
+
+fn a_has_exact_entry(acl JsVal, ace_type int, inheritance int, mask int, sid_ptr JsVal) bool {
+    var acl_size = decode_uint16_at(acl.share(), 2)
+    var ace_count = decode_uint16_at(acl.share(), 4)
+    if acl_size < 8 || acl_size > 1048576 {
+        return false
+    }
+    var offset = 8
+    var index = 0
+    while index < ace_count {
+        var ace_size = decode_uint16_at(acl.share(), offset + 2)
+        if ace_size < 8 || offset + ace_size > acl_size {
+            return false
+        }
+        var exact = decode_uint8_at(acl.share(), offset) == ace_type && decode_uint8_at(acl.share(), offset + 1) == inheritance && decode_uint32_at_f64(acl.share(), offset + 4) == mask.to(f64)
+        if exact && same_sid_at(acl.share(), offset + 8, sid_ptr.share(), 0) {
+            return true
+        }
+        offset = offset + ace_size
+        index = index + 1
+    }
+    return false
+}
+
+fn a_has_exact_label(label_acl JsVal, low_label_sid_ptr JsVal) bool {
+    return a_has_exact_entry(label_acl, SYSTEM_MANDATORY_LABEL_ACE_TYPE, SUB_CONTAINERS_AND_OBJECTS_INHERIT, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, low_label_sid_ptr)
+}
+
+fn a_has_exact_grant(old_acl JsVal, sid_ptr JsVal) bool {
+    return a_has_exact_entry(old_acl, ACCESS_ALLOWED_ACE_TYPE, SUB_CONTAINERS_AND_OBJECTS_INHERIT, GRANT_MASK, sid_ptr)
+}
+
+fn a_has_exact_deny(old_acl JsVal, world_sid_ptr JsVal) bool {
+    return a_has_exact_entry(old_acl, ACCESS_DENIED_ACE_TYPE, CONTAINER_INHERIT_ACE, FILE_DELETE_CHILD, world_sid_ptr)
+}
+
+fn a_has_foreign_grant(old_acl JsVal, sid_ptr JsVal) bool {
+    var acl_size = decode_uint16_at(old_acl.share(), 2)
+    var ace_count = decode_uint16_at(old_acl.share(), 4)
+    if acl_size < 8 || acl_size > 1048576 {
+        return false
+    }
+    var offset = 8
+    var index = 0
+    while index < ace_count {
+        var ace_size = decode_uint16_at(old_acl.share(), offset + 2)
+        if ace_size < 8 || offset + ace_size > acl_size {
+            return false
+        }
+        var is_grant = decode_uint8_at(old_acl.share(), offset) == ACCESS_ALLOWED_ACE_TYPE && decode_uint32_at_f64(old_acl.share(), offset + 4) == GRANT_MASK.to(f64)
+        if is_grant && !same_sid_at(old_acl.share(), offset + 8, sid_ptr.share(), 0) {
+            return true
+        }
+        offset = offset + ace_size
+        index = index + 1
+    }
+    return false
+}
+
+fn a_merge_and_apply(api JsVal, path Str, entries JsVal, old_acl JsVal, label_kind Str, label_acl JsVal, descriptor JsVal, label Str) void {
+    var new_acl_slot = alloc_ptr_slot()
+    var ent_len = a_gp(entries.share(), "bytes").arr_len()
+    var count = ent_len / EXPLICIT_ACCESS_W_SIZE
+    var sei_fn = a_gp(api.share(), "setEntriesInAclW")
+    var sei_a = List<JsVal>.new()
+    sei_a.push(JsVal.of_int(count))
+    sei_a.push(entries)
+    sei_a.push(old_acl)
+    sei_a.push(new_acl_slot.share())
+    var merge_res = a_int_or(proxy_apply(sei_fn, api.share(), sei_a), 0)
+    if merge_res != ERROR_SUCCESS {
+        if !is_null_ptr(descriptor.share()) { var _fd1 = a_local_free(api.share(), descriptor) }
+        if label_kind == "apply" { var _fl1 = a_local_free(api.share(), label_acl) }
+        throw_win32(api, "SetEntriesInAclW", merge_res, JsVal.of_str(label + "(" + path + ")"))
+    }
+    var new_acl = decode_ptr(new_acl_slot)
+    if is_null_ptr(new_acl.share()) {
+        var code_n = a_get_last_error(api.share())
+        if !is_null_ptr(descriptor.share()) { var _fd2 = a_local_free(api.share(), descriptor) }
+        if label_kind == "apply" { var _fl2 = a_local_free(api.share(), label_acl) }
+        throw_win32(api, "SetEntriesInAclW", code_n, JsVal.of_str(label + "(" + path + "): null new ACL"))
+    }
+    var freed_desc = JsVal.of_null()
+    var has_desc = !is_null_ptr(descriptor.share())
+    if has_desc {
+        freed_desc = a_local_free(api.share(), descriptor)
+    }
+    var sec_info = DACL_SECURITY_INFORMATION + LABEL_SECURITY_INFORMATION
+    if label_kind == "keep" {
+        sec_info = DACL_SECURITY_INFORMATION
+    }
+    var sacl_arg = JsVal.of_null()
+    if label_kind == "apply" {
+        sacl_arg = label_acl.share()
+    }
+    var sns_fn = a_gp(api.share(), "setNamedSecurityInfoW")
+    var sns_a = List<JsVal>.new()
+    sns_a.push(JsVal.of_str(path.clone()))
+    sns_a.push(JsVal.of_int(SE_FILE_OBJECT))
+    sns_a.push(JsVal.of_int(sec_info))
+    sns_a.push(JsVal.of_null())
+    sns_a.push(JsVal.of_null())
+    sns_a.push(new_acl.share())
+    sns_a.push(sacl_arg)
+    var apply_res = a_int_or(proxy_apply(sns_fn, api.share(), sns_a), 0)
+    var freed_new = a_local_free(api.share(), new_acl)
+    var freed_label = JsVal.of_null()
+    var has_label = label_kind == "apply"
+    if has_label {
+        freed_label = a_local_free(api.share(), label_acl)
+    }
+    if apply_res != ERROR_SUCCESS {
+        throw_win32(api, "SetNamedSecurityInfoW", apply_res, JsVal.of_str(label + "(" + path + ")"))
+    }
+    if has_desc && !is_null_ptr(freed_desc) {
+        throw_last_error(api, "LocalFree", JsVal.of_str(label + "(" + path + ") descriptor"))
+    }
+    if !is_null_ptr(freed_new) {
+        throw_last_error(api, "LocalFree", JsVal.of_str(label + "(" + path + ") new ACL"))
+    }
+    if has_label && !is_null_ptr(freed_label) {
+        throw_last_error(api, "LocalFree", JsVal.of_str(label + "(" + path + ") label ACL"))
+    }
+}
+
+fn a_grant_write_unlocked(api JsVal, path Str, sid_ptr JsVal, low_label_sid_ptr JsVal, world_sid_ptr JsVal) void {
+    var sec = a_read_current_security(api.share(), path.clone())
+    var old_acl = a_gp(sec.share(), "oldAcl")
+    var label_acl = a_gp(sec.share(), "labelAcl")
+    var descriptor = a_gp(sec, "descriptor")
+    if !is_null_ptr(old_acl.share()) && !is_null_ptr(label_acl.share()) && a_has_exact_grant(old_acl.share(), sid_ptr.share()) && a_has_exact_deny(old_acl.share(), world_sid_ptr.share()) && a_has_exact_label(label_acl, low_label_sid_ptr.share()) {
+        if !is_null_ptr(descriptor.share()) {
+            var freed = a_local_free(api.share(), descriptor)
+            if !is_null_ptr(freed) {
+                throw_last_error(api, "LocalFree", JsVal.of_str("grantWrite(" + path + ") descriptor"))
+            }
+        }
+        return
+    }
+    var low_acl = JsVal.of_null()
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    try {
+        low_acl = build_low_label_acl(api.share(), low_label_sid_ptr)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        if !is_null_ptr(descriptor.share()) {
+            var _fd = a_local_free(api, descriptor)
+        }
+        throw_js_val(err_v)
+    }
+    var deny_ent = build_explicit_access(world_sid_ptr, DENY_ACCESS, FILE_DELETE_CHILD, CONTAINER_INHERIT_ACE)
+    var grant_ent = build_explicit_access(sid_ptr, GRANT_ACCESS, GRANT_MASK, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+    var entries = a_concat_buf(deny_ent, grant_ent)
+    a_merge_and_apply(api, path, entries, old_acl, "apply", low_acl, descriptor, "grantWrite")
+}
+
+fn a_revoke_write_unlocked(api JsVal, path Str, sid_ptr JsVal) bool {
+    var sec = a_read_current_security(api.share(), path.clone())
+    var old_acl = a_gp(sec.share(), "oldAcl")
+    var descriptor = a_gp(sec, "descriptor")
+    if is_null_ptr(old_acl.share()) {
+        if !is_null_ptr(descriptor.share()) {
+            var freed = a_local_free(api.share(), descriptor)
+            if !is_null_ptr(freed) {
+                throw_last_error(api, "LocalFree", JsVal.of_str("revokeWrite(" + path + ") descriptor"))
+            }
+        }
+        return false
+    }
+    var label_kind = "clear"
+    if a_has_foreign_grant(old_acl.share(), sid_ptr.share()) {
+        label_kind = "keep"
+    }
+    var rev_ent = build_explicit_access(sid_ptr, REVOKE_ACCESS, 0, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+    a_merge_and_apply(api, path, rev_ent, old_acl, label_kind, JsVal.of_null(), descriptor, "revokeWrite")
+    return true
+}
+
+type AclLockCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var api = a_gp(.st.share(), "api")
+        var path_v = a_gp(.st.share(), "path")
+        var path = ""
+        if path_v.tag() == TAG_STR { path = path_v.as_str() }
+        var sid_ptr = a_gp(.st.share(), "sidPtr")
+        if .op == "grant" {
+            a_grant_write_unlocked(api, path, sid_ptr, a_gp(.st.share(), "lowLabelSidPtr"), a_gp(.st.share(), "worldSidPtr"))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_bool(a_revoke_write_unlocked(api, path, sid_ptr))
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AclLockCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Grant `GRANT_MASK` to `sid_ptr`, deny `FILE_DELETE_CHILD` to `world_sid_ptr`, and apply Low label (`grantWrite`).
+pub fn grant_write(api JsVal, path Str, sid_ptr JsVal, low_label_sid_ptr JsVal, world_sid_ptr JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("api", api.share())
+    st.set_str("path", JsVal.of_str(path.clone()))
+    st.set_str("sidPtr", sid_ptr)
+    st.set_str("lowLabelSidPtr", low_label_sid_ptr)
+    st.set_str("worldSidPtr", world_sid_ptr)
+    var cb JsCallable = AclLockCb { op: "grant", st: st }
+    var action = register_js_function("acl_grant_locked", FN_REGULAR, false, JsVal.of_undefined(), cb)
+    var _r = with_path_lock(api, path, action)
+}
+
+/// Remove every ACE for `sid_ptr` from `path` DACL (`revokeWrite`).
+pub fn revoke_write(api JsVal, path Str, sid_ptr JsVal) bool {
+    var st = JsVal.of_object()
+    st.set_str("api", api.share())
+    st.set_str("path", JsVal.of_str(path.clone()))
+    st.set_str("sidPtr", sid_ptr)
+    var cb JsCallable = AclLockCb { op: "revoke", st: st }
+    var action = register_js_function("acl_revoke_locked", FN_REGULAR, false, JsVal.of_undefined(), cb)
+    var res = with_path_lock(api, path, action)
+    return res.tag() == 2 && res.as_bool()
+}

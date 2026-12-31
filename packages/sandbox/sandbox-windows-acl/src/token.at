@@ -1,0 +1,361 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-windows-acl` token construction mirrored from
+// `packages/sandbox/sandbox-windows-acl/src/token.ts`
+// (blob 25e06ae3f4f586c825b34a54ff382b5fdce3685e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use acl.build_explicit_access
+use ffi.alloc_bytes
+use ffi.alloc_ptr_slot
+use ffi.alloc_uint32
+use ffi.decode_ptr
+use ffi.decode_ptr_at
+use ffi.decode_uint32
+use ffi.decode_uint32_at_f64
+use ffi.encode_uint32
+use ffi.is_null_ptr
+use ffi.ptr_address
+use ffi.throw_last_error
+use ffi.throw_win32
+use ffi.write_ptr_le
+use ffi.write_uint32_le_f64
+use win32_abi.DISABLE_MAX_PRIVILEGE
+use win32_abi.ERROR_SUCCESS
+use win32_abi.FILE_ALL_ACCESS
+use win32_abi.GRANT_ACCESS
+use win32_abi.PROCESS_QUERY_INFORMATION
+use win32_abi.SECURITY_MAX_SID_SIZE
+use win32_abi.SE_GROUP_INTEGRITY
+use win32_abi.SE_GROUP_LOGON_ID
+use win32_abi.SID_AND_ATTRIBUTES_SIZE
+use win32_abi.SUB_CONTAINERS_AND_OBJECTS_INHERIT
+use win32_abi.TOKEN_ADJUST_DEFAULT
+use win32_abi.TOKEN_ASSIGN_PRIMARY
+use win32_abi.TOKEN_DUPLICATE
+use win32_abi.TOKEN_GROUPS_OFFSET
+use win32_abi.TOKEN_MANDATORY_LABEL_SIZE
+use win32_abi.TOKEN_QUERY
+use win32_abi.TokenDefaultDacl
+use win32_abi.TokenGroups
+use win32_abi.TokenIntegrityLevel
+use win32_abi.WRITE_RESTRICTED
+
+const TAG_INT int = 3
+
+var _tok_pid int = 1234
+
+/// Type marker for `RestrictingSidSet`.
+pub type RestrictingSidSet {
+    pub raw JsVal
+}
+
+/// Override `process.pid` in the pure-Auto token host seam.
+pub fn tok_set_pid(pid int) void {
+    _tok_pid = pid
+}
+
+/// Reset the pure-Auto token host seam.
+pub fn tok_reset_host() void {
+    _tok_pid = 1234
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_int_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn t_get_last_error(api JsVal) int {
+    var fn_v = t_gp(api.share(), "getLastError")
+    return t_int_or(proxy_apply(fn_v, api, List<JsVal>.new()), 0)
+}
+
+fn t_close_handle(api JsVal, handle JsVal) int {
+    var fn_v = t_gp(api.share(), "closeHandle")
+    var a = List<JsVal>.new()
+    a.push(handle)
+    return t_int_or(proxy_apply(fn_v, api, a), 0)
+}
+
+fn t_local_free(api JsVal, ptr JsVal) void {
+    var fn_v = t_gp(api.share(), "localFree")
+    var a = List<JsVal>.new()
+    a.push(ptr)
+    var _r = proxy_apply(fn_v, api, a)
+}
+
+fn t_get_length_sid(api JsVal, sid JsVal) int {
+    var fn_v = t_gp(api.share(), "getLengthSid")
+    var a = List<JsVal>.new()
+    a.push(sid)
+    return t_int_or(proxy_apply(fn_v, api, a), 0)
+}
+
+/// Open the current process token (`openCurrentProcessToken`).
+pub fn open_current_process_token(api JsVal) JsVal {
+    var pid = _tok_pid
+    var op_fn = t_gp(api.share(), "openProcess")
+    var op_a = List<JsVal>.new()
+    op_a.push(JsVal.of_int(PROCESS_QUERY_INFORMATION))
+    op_a.push(JsVal.of_int(0))
+    op_a.push(JsVal.of_int(pid))
+    var proc_h = proxy_apply(op_fn, api.share(), op_a)
+    if is_null_ptr(proc_h.share()) {
+        throw_last_error(api, "OpenProcess", JsVal.of_str("pid " + pid.to(Str)))
+    }
+    var token_slot = alloc_ptr_slot()
+    var opt_fn = t_gp(api.share(), "openProcessToken")
+    var opt_a = List<JsVal>.new()
+    opt_a.push(proc_h.share())
+    opt_a.push(JsVal.of_int(TOKEN_QUERY + TOKEN_DUPLICATE + TOKEN_ADJUST_DEFAULT + TOKEN_ASSIGN_PRIMARY))
+    opt_a.push(token_slot.share())
+    var opened = t_int_or(proxy_apply(opt_fn, api.share(), opt_a), 0)
+    if opened == 0 {
+        var code_o = t_get_last_error(api.share())
+        var _c1 = t_close_handle(api.share(), proc_h)
+        throw_win32(api, "OpenProcessToken", code_o, JsVal.of_str("pid " + pid.to(Str)))
+    }
+    if t_close_handle(api.share(), proc_h) == 0 {
+        throw_last_error(api, "CloseHandle", JsVal.of_str("OpenProcess process handle"))
+    }
+    var token = decode_ptr(token_slot)
+    if is_null_ptr(token.share()) {
+        var code_n = t_get_last_error(api.share())
+        throw_win32(api, "OpenProcessToken", code_n, JsVal.of_str("null token handle"))
+    }
+    return token
+}
+
+/// Find and copy the token's logon session SID (`findLogonSid`).
+pub fn find_logon_sid(api JsVal, token JsVal) JsVal {
+    var needed_slot = alloc_uint32()
+    var gti_fn = t_gp(api.share(), "getTokenInformation")
+    var q_a = List<JsVal>.new()
+    q_a.push(token.share())
+    q_a.push(JsVal.of_int(TokenGroups))
+    q_a.push(JsVal.of_null())
+    q_a.push(JsVal.of_int(0))
+    q_a.push(needed_slot.share())
+    var _q = proxy_apply(gti_fn.share(), api.share(), q_a)
+    var needed = t_int_or(decode_uint32(needed_slot.share()), 0)
+    if needed == 0 {
+        throw_last_error(api, "GetTokenInformation", JsVal.of_str("TokenGroups size query"))
+    }
+    if needed < TOKEN_GROUPS_OFFSET {
+        var code_i = t_get_last_error(api.share())
+        throw_win32(api, "GetTokenInformation", code_i, JsVal.of_str("implausible TokenGroups size " + needed.to(Str)))
+    }
+    var groups = alloc_bytes(needed)
+    var g_a = List<JsVal>.new()
+    g_a.push(token)
+    g_a.push(JsVal.of_int(TokenGroups))
+    g_a.push(groups.share())
+    g_a.push(JsVal.of_int(needed))
+    g_a.push(needed_slot)
+    if t_int_or(proxy_apply(gti_fn, api.share(), g_a), 0) == 0 {
+        throw_last_error(api, "GetTokenInformation", JsVal.of_str("TokenGroups"))
+    }
+    var group_count = decode_uint32_at_f64(groups.share(), 0).to(i64).to(int)
+    var index = 0
+    while index < group_count {
+        var entry_off = TOKEN_GROUPS_OFFSET + index * SID_AND_ATTRIBUTES_SIZE
+        var sid_ptr = decode_ptr_at(groups.share(), entry_off)
+        var attrs = decode_uint32_at_f64(groups.share(), entry_off + 8)
+        // Bit 31 and bit 30 both set <=> attrs >= 0xC0000000 (SE_GROUP_LOGON_ID).
+        var is_logon = attrs >= SE_GROUP_LOGON_ID
+        if !is_null_ptr(sid_ptr.share()) && is_logon {
+            var sid_len = t_get_length_sid(api.share(), sid_ptr.share())
+            if sid_len == 0 {
+                throw_last_error(api, "GetLengthSid", JsVal.of_str("logon SID group " + index.to(Str)))
+            }
+            var copy = alloc_bytes(sid_len)
+            var cs_fn = t_gp(api.share(), "copySid")
+            var cs_a = List<JsVal>.new()
+            cs_a.push(JsVal.of_int(sid_len))
+            cs_a.push(copy.share())
+            cs_a.push(sid_ptr)
+            if t_int_or(proxy_apply(cs_fn, api.share(), cs_a), 0) == 0 {
+                throw_last_error(api, "CopySid", JsVal.of_str("logon SID group " + index.to(Str)))
+            }
+            return copy
+        }
+        index = index + 1
+    }
+    throw_plain_error("Error", "CreateRestrictedToken prerequisite failed: no logon SID found among " + group_count.to(Str) + " token groups")
+    return JsVal.of_null()
+}
+
+/// Create one well-known SID (`makeWellKnownSid`).
+pub fn make_well_known_sid(api JsVal, sid_type int) JsVal {
+    var sid = alloc_bytes(SECURITY_MAX_SID_SIZE)
+    var size_slot = alloc_uint32()
+    encode_uint32(size_slot.share(), JsVal.of_int(SECURITY_MAX_SID_SIZE))
+    var cw_fn = t_gp(api.share(), "createWellKnownSid")
+    var cw_a = List<JsVal>.new()
+    cw_a.push(JsVal.of_int(sid_type))
+    cw_a.push(JsVal.of_null())
+    cw_a.push(sid.share())
+    cw_a.push(size_slot)
+    if t_int_or(proxy_apply(cw_fn, api.share(), cw_a), 0) == 0 {
+        throw_last_error(api, "CreateWellKnownSid", JsVal.of_str("type " + sid_type.to(Str)))
+    }
+    var iv_fn = t_gp(api.share(), "isValidSid")
+    var iv_a = List<JsVal>.new()
+    iv_a.push(sid.share())
+    if t_int_or(proxy_apply(iv_fn, api.share(), iv_a), 0) == 0 {
+        throw_last_error(api, "IsValidSid", JsVal.of_str("CreateWellKnownSid type " + sid_type.to(Str)))
+    }
+    return sid
+}
+
+/// Merge one full-access allow ACE for `sid_ptr` into token default DACL (`setTokenDefaultDaclGrant`).
+pub fn set_token_default_dacl_grant(api JsVal, token JsVal, sid_ptr JsVal) void {
+    var needed_slot = alloc_uint32()
+    var gti_fn = t_gp(api.share(), "getTokenInformation")
+    var q_a = List<JsVal>.new()
+    q_a.push(token.share())
+    q_a.push(JsVal.of_int(TokenDefaultDacl))
+    q_a.push(JsVal.of_null())
+    q_a.push(JsVal.of_int(0))
+    q_a.push(needed_slot.share())
+    var _q = proxy_apply(gti_fn.share(), api.share(), q_a)
+    var needed = t_int_or(decode_uint32(needed_slot.share()), 0)
+    if needed == 0 {
+        throw_last_error(api, "GetTokenInformation", JsVal.of_str("TokenDefaultDacl size query"))
+    }
+    var buffer = alloc_bytes(needed)
+    var g_a = List<JsVal>.new()
+    g_a.push(token.share())
+    g_a.push(JsVal.of_int(TokenDefaultDacl))
+    g_a.push(buffer.share())
+    g_a.push(JsVal.of_int(needed))
+    g_a.push(needed_slot)
+    if t_int_or(proxy_apply(gti_fn, api.share(), g_a), 0) == 0 {
+        throw_last_error(api, "GetTokenInformation", JsVal.of_str("TokenDefaultDacl"))
+    }
+    var current_dacl = decode_ptr_at(buffer, 0)
+    if is_null_ptr(current_dacl.share()) {
+        throw_plain_error("Error", "setTokenDefaultDaclGrant: the token carries no default DACL to extend")
+    }
+    var new_dacl_slot = alloc_ptr_slot()
+    var ea = build_explicit_access(sid_ptr, GRANT_ACCESS, FILE_ALL_ACCESS, SUB_CONTAINERS_AND_OBJECTS_INHERIT)
+    var sei_fn = t_gp(api.share(), "setEntriesInAclW")
+    var sei_a = List<JsVal>.new()
+    sei_a.push(JsVal.of_int(1))
+    sei_a.push(ea)
+    sei_a.push(current_dacl)
+    sei_a.push(new_dacl_slot.share())
+    var res = t_int_or(proxy_apply(sei_fn, api.share(), sei_a), 0)
+    if res != ERROR_SUCCESS {
+        throw_win32(api, "SetEntriesInAclW", res, JsVal.of_str("default DACL merge"))
+    }
+    var new_dacl = decode_ptr(new_dacl_slot)
+    if is_null_ptr(new_dacl.share()) {
+        throw_win32(api, "SetEntriesInAclW", res, JsVal.of_str("null merged default DACL"))
+    }
+    var info = alloc_bytes(8)
+    write_ptr_le(info.share(), 0, ptr_address(new_dacl.share()))
+    var sti_fn = t_gp(api.share(), "setTokenInformation")
+    var sti_a = List<JsVal>.new()
+    sti_a.push(token)
+    sti_a.push(JsVal.of_int(TokenDefaultDacl))
+    sti_a.push(info)
+    sti_a.push(JsVal.of_int(8))
+    if t_int_or(proxy_apply(sti_fn, api.share(), sti_a), 0) == 0 {
+        var code_s = t_get_last_error(api.share())
+        t_local_free(api.share(), new_dacl)
+        throw_win32(api, "SetTokenInformation", code_s, JsVal.of_str("TokenDefaultDacl"))
+    }
+    t_local_free(api, new_dacl)
+}
+
+/// Lower the restricted token's integrity level to Low (`restrictTokenIntegrity`).
+pub fn restrict_token_integrity(api JsVal, token JsVal, low_label_sid_ptr JsVal) void {
+    var sid_len = t_get_length_sid(api.share(), low_label_sid_ptr.share())
+    if sid_len == 0 {
+        throw_last_error(api, "GetLengthSid", JsVal.of_str("Low integrity label SID"))
+    }
+    var total_len = TOKEN_MANDATORY_LABEL_SIZE + sid_len
+    var info = alloc_bytes(total_len)
+    write_ptr_le(info.share(), 0, ptr_address(low_label_sid_ptr))
+    write_uint32_le_f64(info.share(), 8, SE_GROUP_INTEGRITY.to(f64))
+    var sti_fn = t_gp(api.share(), "setTokenInformation")
+    var sti_a = List<JsVal>.new()
+    sti_a.push(token)
+    sti_a.push(JsVal.of_int(TokenIntegrityLevel))
+    sti_a.push(info)
+    sti_a.push(JsVal.of_int(total_len))
+    if t_int_or(proxy_apply(sti_fn, api.share(), sti_a), 0) == 0 {
+        throw_last_error(api, "SetTokenInformation", JsVal.of_str("TokenIntegrityLevel (Low)"))
+    }
+}
+
+fn t_build_restricting_sids(sids List<JsVal>) JsVal {
+    var total = SID_AND_ATTRIBUTES_SIZE * sids.len()
+    var buf = alloc_bytes(total)
+    var i = 0
+    while i < sids.len() {
+        write_ptr_le(buf.share(), SID_AND_ATTRIBUTES_SIZE * i, ptr_address(sids.get(i).share()))
+        i = i + 1
+    }
+    return buf
+}
+
+/// Create the write-restricted token (`createRestrictedToken`).
+pub fn create_restricted_token(api JsVal, current_token JsVal, logon_sid JsVal, write_sids JsVal, known JsVal, mode Str) JsVal {
+    var sids = List<JsVal>.new()
+    var world = t_gp(known, "world")
+    if mode == "read-only" {
+        sids.push(logon_sid)
+        sids.push(world)
+    } else {
+        var wn = write_sids.arr_len()
+        if wn == 0 {
+            throw_plain_error("Error", "createRestrictedToken: workspace-write restricting list requires at least one write SID")
+        }
+        sids.push(logon_sid)
+        sids.push(world)
+        var i = 0
+        while i < wn {
+            sids.push(write_sids.arr_get(i))
+            i = i + 1
+        }
+    }
+    var count = sids.len()
+    var restricting = t_build_restricting_sids(sids)
+    var token_slot = alloc_ptr_slot()
+    var crt_fn = t_gp(api.share(), "createRestrictedToken")
+    var crt_a = List<JsVal>.new()
+    crt_a.push(current_token)
+    crt_a.push(JsVal.of_int(DISABLE_MAX_PRIVILEGE + WRITE_RESTRICTED))
+    crt_a.push(JsVal.of_int(0))
+    crt_a.push(JsVal.of_null())
+    crt_a.push(JsVal.of_int(0))
+    crt_a.push(JsVal.of_null())
+    crt_a.push(JsVal.of_int(count))
+    crt_a.push(restricting)
+    crt_a.push(token_slot.share())
+    var created = t_int_or(proxy_apply(crt_fn, api.share(), crt_a), 0)
+    if created == 0 {
+        var code_c = t_get_last_error(api.share())
+        throw_win32(api, "CreateRestrictedToken", code_c, JsVal.of_str("restricting SIDs: " + count.to(Str)))
+    }
+    var token = decode_ptr(token_slot)
+    if is_null_ptr(token.share()) {
+        var code_n = t_get_last_error(api.share())
+        throw_win32(api, "CreateRestrictedToken", code_n, JsVal.of_str("null token handle"))
+    }
+    return token
+}
