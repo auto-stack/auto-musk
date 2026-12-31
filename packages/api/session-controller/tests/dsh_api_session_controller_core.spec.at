@@ -14,6 +14,7 @@ use cordis.index.proxy_get
 use cordis.index.register_js_function
 use cordis.index.sym_async_iterator
 use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
 use dsh_timeout.index.create_abort_controller
 use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
 use dsh_typert_protocol.index.remote_error_of
@@ -212,10 +213,17 @@ fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         p3.set_str("id", JsVal.of_str("boom"))
         p3.set_str("name", JsVal.of_str("Boom"))
         arr.arr_push(p3)
+        var p4 = JsVal.of_object()
+        p4.set_str("id", JsVal.of_str("syncboom"))
+        p4.set_str("name", JsVal.of_str("SyncBoom"))
+        arr.arr_push(p4)
         return arr
     }
     if op == "llm_list_models" {
         var pid = t_str(t_arg(args, 0))
+        if pid == "syncboom" {
+            throw_js_val(new_error_with_stack("sync boom", ""))
+        }
         if pid == "ds" {
             var arr = JsVal.of_array()
             var m = JsVal.of_object()
@@ -277,6 +285,9 @@ fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         c3.set_str("settingsPath", sp3)
         arr.arr_push(c3)
         return arr
+    }
+    if op == "llm_list_configurable_empty" {
+        return JsVal.of_array()
     }
     if op == "def_sel" {
         var o = JsVal.of_object()
@@ -379,6 +390,9 @@ fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
     }
     if op == "mr_resolve" {
         var p = t_str(t_arg(args, 0))
+        if p == "/err/sync-sandbox" {
+            throw_js_val(fs_error_create("sync denied", "FS_SANDBOX_DENIED", JsVal.of_undefined()))
+        }
         if p == "/err/sandbox" {
             return promise_reject(fs_error_create("denied", "FS_SANDBOX_DENIED", JsVal.of_undefined()))
         }
@@ -712,18 +726,36 @@ fn case_2() void {
     var creds_f = JsVal.of_object()
     creds_f.set_str("describe", t_mk_cb("cred_desc_false", JsVal.of_undefined()))
     var svcs_f = JsVal.of_object()
-    svcs_f.set_str("settings", settings)
+    svcs_f.set_str("settings", settings.share())
     svcs_f.set_str("credentials", creds_f)
     var nk_ctx_js = JsVal.of_object()
-    nk_ctx_js.set_str("llm", llm)
-    nk_ctx_js.set_str("agentDefaultModel", adm)
+    nk_ctx_js.set_str("llm", llm.share())
+    nk_ctx_js.set_str("agentDefaultModel", adm.share())
     nk_ctx_js.set_str("get", t_mk_cb("cat_get", svcs_f))
     var has_key_false = t_bool(t_unwrap(t_await(has_provider_api_key(Context { js_val: nk_ctx_js, root_id: 0 }))))
+
+    var llm_e = JsVal.of_object()
+    llm_e.set_str("listProviders", t_gp(llm.share(), "listProviders"))
+    llm_e.set_str("listModels", t_gp(llm.share(), "listModels"))
+    llm_e.set_str("resolveModelInfo", t_gp(llm, "resolveModelInfo"))
+    llm_e.set_str("listConfigurableProviders", t_mk_cb("llm_list_configurable_empty", JsVal.of_undefined()))
+    var svcs_e = JsVal.of_object()
+    svcs_e.set_str("settings", settings)
+    svcs_e.set_str("credentials", creds_f)
+    var ec_ctx_js = JsVal.of_object()
+    ec_ctx_js.set_str("llm", llm_e)
+    ec_ctx_js.set_str("agentDefaultModel", adm)
+    ec_ctx_js.set_str("get", t_mk_cb("cat_get", svcs_e))
+    var empty_key_p = has_provider_api_key(Context { js_val: ec_ctx_js, root_id: 0 })
+    var empty_key_is_promise = t_gp(empty_key_p.share(), "then").tag() == TAG_FUNC
+    var empty_key_val = t_bool(t_unwrap(t_await(empty_key_p)))
 
     var grps = t_gp(catalog.share(), "groups")
     var m0 = t_gp(grps.arr_get(0), "models").arr_get(0)
     var r0 = t_gp(m0.share(), "reasoning")
-    var f0 = t_gp(catalog.share(), "failures").arr_get(0)
+    var fails = t_gp(catalog.share(), "failures")
+    var f0 = fails.arr_get(0)
+    var f1 = fails.arr_get(1)
     var def0 = t_gp(catalog.share(), "default")
     var d1 = JsVal.of_object()
     d1.set_str("defProv", t_gp(def0.share(), "provider"))
@@ -735,6 +767,8 @@ fn case_2() void {
     d1.set_str("m1EffCount", JsVal.of_int(t_gp(r0, "efforts").arr_len()))
     d1.set_str("failId", t_gp(f0.share(), "id"))
     d1.set_str("failMsg", t_gp(f0, "message"))
+    d1.set_str("failCount", JsVal.of_int(fails.arr_len()))
+    d1.set_str("syncFailMsg", t_gp(f1, "message"))
     d1.set_str("avOk", JsVal.of_bool(av_ok))
     d1.set_str("avNoModel", JsVal.of_bool(av_no_model))
     d1.set_str("avNoProv", JsVal.of_bool(av_no_prov))
@@ -742,6 +776,8 @@ fn case_2() void {
     d1.set_str("hasKeyTrue", JsVal.of_bool(has_key_true))
     d1.set_str("hasKeyMiss", JsVal.of_str(has_key_miss))
     d1.set_str("hasKeyFalse", JsVal.of_bool(has_key_false))
+    d1.set_str("emptyKeyIsPromise", JsVal.of_bool(empty_key_is_promise))
+    d1.set_str("emptyKeyVal", JsVal.of_bool(empty_key_val))
     t_emit(cid, 1, "catalog", d1)
 
     // Step 2: continuation
@@ -947,6 +983,10 @@ fn case_4() void {
     var r_head = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("HEAD", "http://local/api/file?path=/img/a.png&v=v42"))))
     var r_get = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/img/a.png&v=v42"))))
     var r_sbx = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/sandbox"))))
+    var r_sync_p = t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/sync-sandbox"))
+    var sync_fs_is_promise = t_gp(r_sync_p.share(), "then").tag() == TAG_FUNC
+    var r_sync_sbx = t_unwrap(t_await(r_sync_p))
+    var r_utf8_redir = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/tmp/caf%C3%A9.png"))))
     var r_abt = t_unwrap(t_await(t_call_1(rf.share(), JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/abort"))))
     var raw_err = t_catch_code_async(t_call_1(rf, JsVal.of_undefined(), t_mr_req("GET", "http://local/api/file?path=/err/raw")))
 
@@ -966,6 +1006,9 @@ fn case_4() void {
     d1.set_str("getLen", t_gp(t_gp(r_get.share(), "headers"), "Content-Length"))
     d1.set_str("getBodyLen", JsVal.of_int(t_gp(r_get, "body").arr_len()))
     d1.set_str("sSbx", t_gp(r_sbx, "status"))
+    d1.set_str("syncFsIsPromise", JsVal.of_bool(sync_fs_is_promise))
+    d1.set_str("sSyncSbx", t_gp(r_sync_sbx, "status"))
+    d1.set_str("utf8Loc", t_gp(t_gp(r_utf8_redir, "headers"), "Location"))
     d1.set_str("sAbt", t_gp(r_abt, "status"))
     d1.set_str("rawErr", JsVal.of_str(raw_err))
     t_emit(cid, 1, "media_references", d1)

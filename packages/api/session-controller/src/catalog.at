@@ -23,6 +23,7 @@ const TAG_NULL int = 1
 const TAG_BOOL int = 2
 const TAG_INT int = 3
 const TAG_STR int = 4
+const TAG_ARRAY int = 5
 const TAG_OBJECT int = 6
 const TAG_FUNC int = 7
 const FN_REGULAR int = 0
@@ -85,6 +86,12 @@ fn cat_err_msg(err JsVal) Str {
     return "[object Object]"
 }
 
+fn cat_one_arg(a0 JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return a
+}
+
 fn cat_mk_cb(op Str, st JsVal) JsVal {
     return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CatCb { op: op, st: st })
 }
@@ -131,9 +138,10 @@ fn cat_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
                 threw = true
             }
             if threw {
-                return promise_reject(err)
+                entries.arr_push(promise_reject(err))
+            } else {
+                entries.arr_push(promise_then(promise_resolve(rp), cat_mk_cb("model_info_ok", mst), JsVal.of_undefined()))
             }
-            entries.arr_push(promise_then(promise_resolve(rp), cat_mk_cb("model_info_ok", mst), JsVal.of_undefined()))
             i = i + 1
         }
         return promise_then(promise_all(entries), cat_mk_cb("prov_entries_ok", st), JsVal.of_undefined())
@@ -250,7 +258,7 @@ fn cat_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         var idx = cat_gp(st.share(), "index").as_int()
         var refs = cat_gp(st.share(), "refs")
         if idx >= refs.arr_len() {
-            return JsVal.of_bool(false)
+            return promise_resolve(JsVal.of_bool(false))
         }
         var ref_name = cat_str(refs.arr_get(idx))
         st.set_str("index", JsVal.of_int(idx + 1))
@@ -319,7 +327,7 @@ pub fn build_model_catalog(ctx Context, default_selection JsVal) JsVal {
             threw = true
         }
         if threw {
-            tasks.arr_push(cat_dispatch("prov_err", pst, JsVal.of_undefined(), List<JsVal>.new()))
+            tasks.arr_push(promise_resolve(cat_dispatch("prov_err", pst, JsVal.of_undefined(), cat_one_arg(err))))
         } else {
             tasks.arr_push(cat_chain(mp, "prov_models_ok", pst.share(), "prov_err", pst))
         }
@@ -377,9 +385,21 @@ pub fn has_provider_api_key(ctx Context) JsVal {
     }
     var desc_opts = JsVal.of_object()
     desc_opts.set_str("redactSecrets", JsVal.of_bool(true))
-    var namespaces = cat_call_1(cat_gp(settings.share(), "describe"), settings, desc_opts)
-    var llm = cat_gp(ctx.js_val, "llm")
-    var configurable = cat_call_0(cat_gp(llm.share(), "listConfigurableProviders"), llm)
+    var namespaces = JsVal.of_undefined()
+    var configurable = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        namespaces = cat_call_1(cat_gp(settings.share(), "describe"), settings, desc_opts)
+        var llm = cat_gp(ctx.js_val, "llm")
+        configurable = cat_call_0(cat_gp(llm.share(), "listConfigurableProviders"), llm)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        return promise_reject(err)
+    }
     var refs = JsVal.of_array()
     var i = 0
     while i < configurable.arr_len() {
@@ -400,14 +420,16 @@ pub fn has_provider_api_key(ctx Context) JsVal {
             var spath = cat_gp(prov, "settingsPath")
             var k = 0
             while k < spath.arr_len() {
-                if profile.tag() == TAG_OBJECT && !is_nullable(profile.share()) {
+                var ptag = profile.tag()
+                if (ptag == TAG_OBJECT || ptag == TAG_ARRAY) && !is_nullable(profile.share()) {
                     profile = cat_gp(profile, cat_str(spath.arr_get(k)))
                 } else {
                     profile = JsVal.of_undefined()
                 }
                 k = k + 1
             }
-            if profile.tag() == TAG_OBJECT && !is_nullable(profile.share()) {
+            var ftag = profile.tag()
+            if (ftag == TAG_OBJECT || ftag == TAG_ARRAY) && !is_nullable(profile.share()) {
                 var ref_v = cat_gp(profile, "apiKeyEnv")
                 if ref_v.tag() == TAG_STR && ref_v.as_str().len() > 0 {
                     refs.arr_push(ref_v)

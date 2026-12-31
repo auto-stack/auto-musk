@@ -104,29 +104,94 @@ fn mr_hex_val(c int) int {
     return -1
 }
 
+fn mr_flush_utf8(bytes List<int>, out List<int>) void {
+    var i = 0
+    var n = bytes.len()
+    while i < n {
+        var b0 = bytes.get(i)
+        if b0 < 128 {
+            out.push(b0)
+            i = i + 1
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+            var b1 = bytes.get(i + 1)
+            if b1 >= 128 && b1 <= 191 {
+                out.push(((b0 - 192) * 64) + (b1 - 128))
+                i = i + 2
+            } else {
+                out.push(65533)
+                i = i + 1
+            }
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+            var b1 = bytes.get(i + 1)
+            var b2 = bytes.get(i + 2)
+            var ok_b1 = b1 >= 128 && b1 <= 191
+            if b0 == 224 { ok_b1 = b1 >= 160 && b1 <= 191 }
+            if b0 == 237 { ok_b1 = b1 >= 128 && b1 <= 159 }
+            if ok_b1 && b2 >= 128 && b2 <= 191 {
+                out.push(((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128))
+                i = i + 3
+            } else {
+                out.push(65533)
+                i = i + 1
+            }
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+            var b1 = bytes.get(i + 1)
+            var b2 = bytes.get(i + 2)
+            var b3 = bytes.get(i + 3)
+            var ok_b1 = b1 >= 128 && b1 <= 191
+            if b0 == 240 { ok_b1 = b1 >= 144 && b1 <= 191 }
+            if b0 == 244 { ok_b1 = b1 >= 128 && b1 <= 143 }
+            if ok_b1 && b2 >= 128 && b2 <= 191 && b3 >= 128 && b3 <= 191 {
+                var cp = ((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128)
+                var off = cp - 65536
+                out.push(55296 + (off / 1024))
+                out.push(56320 + (off % 1024))
+                i = i + 4
+            } else {
+                out.push(65533)
+                i = i + 1
+            }
+        } else {
+            out.push(65533)
+            i = i + 1
+        }
+    }
+}
+
 fn mr_percent_decode(s Str) Str {
     var u = str_to_utf16(s)
     var out = List<int>.new()
+    var bytes = List<int>.new()
     var i = 0
     while i < u.len() {
         var c = u.get(i)
         if c == 43 {
-            out.push(32)
+            bytes.push(32)
             i = i + 1
         } else if c == 37 && i + 2 < u.len() {
             var h1 = mr_hex_val(u.get(i + 1))
             var h2 = mr_hex_val(u.get(i + 2))
             if h1 >= 0 && h2 >= 0 {
-                out.push(h1 * 16 + h2)
+                bytes.push(h1 * 16 + h2)
                 i = i + 3
             } else {
-                out.push(c)
+                bytes.push(c)
                 i = i + 1
             }
+        } else if c < 128 {
+            bytes.push(c)
+            i = i + 1
         } else {
+            if bytes.len() > 0 {
+                mr_flush_utf8(bytes, out)
+                bytes = List<int>.new()
+            }
             out.push(c)
             i = i + 1
         }
+    }
+    if bytes.len() > 0 {
+        mr_flush_utf8(bytes, out)
     }
     return utf16_to_str(out)
 }
@@ -140,6 +205,12 @@ fn mr_is_unreserved_qs(c int) bool {
     return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 42
 }
 
+fn mr_push_pct(out List<int>, b int) void {
+    out.push(37)
+    out.push(mr_hex_digit(b / 16))
+    out.push(mr_hex_digit(b % 16))
+}
+
 fn mr_encode_qs(s Str) Str {
     var u = str_to_utf16(s)
     var out = List<int>.new()
@@ -148,36 +219,43 @@ fn mr_encode_qs(s Str) Str {
         var c = u.get(i)
         if c == 32 {
             out.push(43)
+            i = i + 1
         } else if mr_is_unreserved_qs(c) {
             out.push(c)
+            i = i + 1
         } else if c <= 127 {
-            out.push(37)
-            out.push(mr_hex_digit(c / 16))
-            out.push(mr_hex_digit(c % 16))
+            mr_push_pct(out, c)
+            i = i + 1
         } else if c <= 2047 {
-            var b1 = 192 + (c / 64)
-            var b2 = 128 + (c % 64)
-            out.push(37)
-            out.push(mr_hex_digit(b1 / 16))
-            out.push(mr_hex_digit(b1 % 16))
-            out.push(37)
-            out.push(mr_hex_digit(b2 / 16))
-            out.push(mr_hex_digit(b2 % 16))
+            mr_push_pct(out, 192 + (c / 64))
+            mr_push_pct(out, 128 + (c % 64))
+            i = i + 1
+        } else if c >= 55296 && c <= 56319 && i + 1 < u.len() {
+            var lo = u.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                var cp = 65536 + ((c - 55296) * 1024) + (lo - 56320)
+                mr_push_pct(out, 240 + (cp / 262144))
+                mr_push_pct(out, 128 + ((cp / 4096) % 64))
+                mr_push_pct(out, 128 + ((cp / 64) % 64))
+                mr_push_pct(out, 128 + (cp % 64))
+                i = i + 2
+            } else {
+                mr_push_pct(out, 239)
+                mr_push_pct(out, 191)
+                mr_push_pct(out, 189)
+                i = i + 1
+            }
+        } else if c >= 55296 && c <= 57343 {
+            mr_push_pct(out, 239)
+            mr_push_pct(out, 191)
+            mr_push_pct(out, 189)
+            i = i + 1
         } else {
-            var b1 = 224 + (c / 4096)
-            var b2 = 128 + ((c / 64) % 64)
-            var b3 = 128 + (c % 64)
-            out.push(37)
-            out.push(mr_hex_digit(b1 / 16))
-            out.push(mr_hex_digit(b1 % 16))
-            out.push(37)
-            out.push(mr_hex_digit(b2 / 16))
-            out.push(mr_hex_digit(b2 % 16))
-            out.push(37)
-            out.push(mr_hex_digit(b3 / 16))
-            out.push(mr_hex_digit(b3 % 16))
+            mr_push_pct(out, 224 + (c / 4096))
+            mr_push_pct(out, 128 + ((c / 64) % 64))
+            mr_push_pct(out, 128 + (c % 64))
+            i = i + 1
         }
-        i = i + 1
     }
     return utf16_to_str(out)
 }
@@ -432,7 +510,11 @@ pub fn serve_file(request JsVal, fs JsVal, max_bytes int) JsVal {
         threw = true
     }
     if threw {
-        return mr_dispatch("on_err", st, JsVal.of_undefined(), _mr_one_arg(err))
+        if !is_fs_error(err.share()) {
+            return promise_reject(err)
+        }
+        var code = mr_str(mr_gp(err, "code"))
+        return promise_resolve(mr_fail_resp(mr_str(mr_gp(st, "method")), mr_fs_status(code), code))
     }
     var p1 = promise_then(p0, mr_mk_cb("after_resolve", st.share()), JsVal.of_undefined())
     var p2 = promise_then(p1, mr_mk_cb("after_stat", st.share()), JsVal.of_undefined())

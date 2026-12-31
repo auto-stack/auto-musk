@@ -164,11 +164,13 @@ async function case2(): Promise<void> {
       { id: 'ds', name: 'DeepSeek' },
       { id: 'empty', name: 'Empty' },
       { id: 'boom', name: 'Boom' },
+      { id: 'syncboom', name: 'SyncBoom' },
     ],
-    listModels: async (pid: string) => {
-      if (pid === 'ds') return [{ id: 'm1', name: 'Model 1', description: 'fast', badge: 'new' }]
-      if (pid === 'empty') return []
-      throw new Error('provider down')
+    listModels: (pid: string) => {
+      if (pid === 'syncboom') throw new Error('sync boom')
+      if (pid === 'ds') return Promise.resolve([{ id: 'm1', name: 'Model 1', description: 'fast', badge: 'new' }])
+      if (pid === 'empty') return Promise.resolve([])
+      return Promise.reject(new Error('provider down'))
     },
     resolveModelInfo: async (_pid: string, _mid: string) => ({
       reasoning: {
@@ -215,6 +217,13 @@ async function case2(): Promise<void> {
       : catCtx.get(k),
   }
   const hasKeyFalse = await hasProviderApiKey(noKeyCtx)
+  const emptyCfgCtx: any = {
+    ...catCtx,
+    llm: { ...llm, listConfigurableProviders: () => [] },
+  }
+  const emptyKeyP = hasProviderApiKey(emptyCfgCtx)
+  const emptyKeyIsPromise = typeof (emptyKeyP as any)?.then === 'function'
+  const emptyKeyVal = await emptyKeyP
   emit(cid, 1, 'catalog', {
     defProv: catalog.default.provider,
     defModel: catalog.default.model,
@@ -225,6 +234,8 @@ async function case2(): Promise<void> {
     m1EffCount: catalog.groups[0].models[0].reasoning?.efforts.length ?? 0,
     failId: catalog.failures[0].id,
     failMsg: catalog.failures[0].message,
+    failCount: catalog.failures.length,
+    syncFailMsg: catalog.failures[1].message,
     avOk,
     avNoModel,
     avNoProv,
@@ -232,6 +243,8 @@ async function case2(): Promise<void> {
     hasKeyTrue,
     hasKeyMiss,
     hasKeyFalse,
+    emptyKeyIsPromise,
+    emptyKeyVal,
   })
 
   // Step 2: continuation
@@ -360,11 +373,12 @@ async function case4(): Promise<void> {
     connection: { fetch: { register: (spec: any) => { routeSpec = spec } } },
     effect: (fn: any) => fn(),
     fs: {
-      resolve: async (p: string) => {
-        if (p === '/err/sandbox') throw new FsError('denied', 'FS_SANDBOX_DENIED')
-        if (p === '/err/abort') throw new FsError('aborted', 'FS_ABORTED')
-        if (p === '/err/raw') throw new Error('boom')
-        return { displayPath: p, key: p }
+      resolve: (p: string) => {
+        if (p === '/err/sync-sandbox') throw new FsError('sync denied', 'FS_SANDBOX_DENIED')
+        if (p === '/err/sandbox') return Promise.reject(new FsError('denied', 'FS_SANDBOX_DENIED'))
+        if (p === '/err/abort') return Promise.reject(new FsError('aborted', 'FS_ABORTED'))
+        if (p === '/err/raw') return Promise.reject(new Error('boom'))
+        return Promise.resolve({ displayPath: p, key: p })
       },
       stat: async (t: any) => {
         if (t.key === '/missing') return undefined
@@ -387,6 +401,10 @@ async function case4(): Promise<void> {
   const rHead = await routeSpec.fetch(req('HEAD', 'http://local/api/file?path=/img/a.png&v=v42'))
   const rGet = await routeSpec.fetch(req('GET', 'http://local/api/file?path=/img/a.png&v=v42'))
   const rSbx = await routeSpec.fetch(req('GET', 'http://local/api/file?path=/err/sandbox'))
+  const rSyncP = routeSpec.fetch(req('GET', 'http://local/api/file?path=/err/sync-sandbox'))
+  const syncFsIsPromise = typeof rSyncP?.then === 'function'
+  const rSyncSbx = await rSyncP
+  const rUtf8Redir = await routeSpec.fetch(req('GET', 'http://local/api/file?path=/tmp/caf%C3%A9.png'))
   const rAbt = await routeSpec.fetch(req('GET', 'http://local/api/file?path=/err/abort'))
   const rawErr = await catchCodeAsync(() => routeSpec.fetch(req('GET', 'http://local/api/file?path=/err/raw')))
   emit(cid, 1, 'media_references', {
@@ -405,6 +423,9 @@ async function case4(): Promise<void> {
     getLen: rGet.headers.get('Content-Length'),
     getBodyLen: (await rGet.arrayBuffer()).byteLength,
     sSbx: rSbx.status,
+    syncFsIsPromise,
+    sSyncSbx: rSyncSbx.status,
+    utf8Loc: rUtf8Redir.headers.get('Location'),
     sAbt: rAbt.status,
     rawErr,
   })
