@@ -328,8 +328,11 @@ fn tv_detach(raw JsVal) void {
         var det = tv_gp(raw, "_detaching")
         var dst = JsVal.of_object()
         dst.set_str("detaching", det.share())
-        var rm = tv_mk_cb("det_rm", dst.share())
-        var p = promise_then(promise_resolve(tv_call_0(tv_gp(prev.share(), "dispose"), prev)), rm.share(), rm)
+        var p = promise_then(
+            promise_resolve(tv_call_0(tv_gp(prev.share(), "dispose"), prev)),
+            tv_mk_cb("det_rm_ok", dst.share()),
+            tv_mk_cb("det_rm_err", dst.share()),
+        )
         dst.set_str("promise", p.share())
         det.arr_push(p)
     }
@@ -538,7 +541,11 @@ fn tv_consume_step(cst JsVal) JsVal {
     if threw {
         return tv_consume_catch(cst, err)
     }
-    return promise_then(np, tv_mk_cb("c_step_ok", cst.share()), tv_mk_cb("c_step_err", cst))
+    return promise_then(
+        promise_then(np, tv_mk_cb("c_step_ok", cst.share()), JsVal.of_undefined()),
+        JsVal.of_undefined(),
+        tv_mk_cb("c_step_err", cst),
+    )
 }
 
 fn tv_consume_catch(cst JsVal, err JsVal) JsVal {
@@ -911,9 +918,13 @@ fn tv_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     if op == "close" { return tv_close_impl(this_arg) }
     if op == "dispose" { return tv_dispose_impl(this_arg) }
     if op == "noop" { return JsVal.of_undefined() }
-    if op == "det_rm" {
+    if op == "det_rm_ok" {
         tv_remove_ref(tv_gp(st.share(), "detaching"), tv_gp(st, "promise"))
         return JsVal.of_undefined()
+    }
+    if op == "det_rm_err" {
+        tv_remove_ref(tv_gp(st.share(), "detaching"), tv_gp(st, "promise"))
+        return promise_reject(tv_arg(args, 0))
     }
     if op == "create_ok" {
         var threw = false
@@ -1184,12 +1195,24 @@ fn tv_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         att.set_str("bufferedBytes", JsVal.of_int(0))
         att.set_str("inFlightBytes", JsVal.of_int(0))
         raw.set_str("_attachment", att.share())
-        var it_fn = proxy_get(handle.share(), JsKey.sym(sym_async_iterator()), handle.share())
-        var inner = tv_call_0(it_fn, handle)
         st.set_str("att", att)
-        st.set_str("inner", inner.share())
-        st.set_str("opened", JsVal.of_bool(true))
-        var np = promise_resolve(tv_call_0(tv_gp(inner.share(), "next"), inner))
+        var open_threw = false
+        var open_err = JsVal.of_undefined()
+        var np = JsVal.of_undefined()
+        try {
+            var it_fn = proxy_get(handle.share(), JsKey.sym(sym_async_iterator()), handle.share())
+            var inner = tv_call_0(it_fn, handle)
+            st.set_str("inner", inner.share())
+            st.set_str("opened", JsVal.of_bool(true))
+            np = promise_resolve(tv_call_0(tv_gp(inner.share(), "next"), inner))
+        } catch m {
+            open_err = take_thrown_val(m)
+            open_threw = true
+        }
+        if open_threw {
+            tv_inner_cleanup(st)
+            return promise_reject(open_err)
+        }
         return promise_then(np, tv_mk_cb("inner_step_ok", st.share()), tv_mk_cb("inner_step_err", st))
     }
     if op == "inner_step_ok" {
