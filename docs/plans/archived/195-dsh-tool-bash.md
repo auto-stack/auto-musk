@@ -1,7 +1,8 @@
 # PLAN-195 — `@deepseek-ai/dsh-tool-bash`（3/3 完整包闭合）
 
 ## 元信息
-- **状态**: 进行中（待验证与独立复审）
+- **状态**: 已完成（`VERDICT: PASS`，已归档）
+- **实现提交**: `b8e136f`（`plan-195-dev`）
 - **上游锚点**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **目标包**: `@deepseek-ai/dsh-tool-bash` (`packages/shell/tool-bash`, 3/3 源码文件完整闭合，`packages/shell/*` 100%)
 - **前置**: `022`, `027`, `046`, `048`, `049`, `055`, `056`, `057`, `058`, `065`, `067`, `069`, `072`, `082`, `083`, `089`, `128`
@@ -21,7 +22,7 @@
 - 上游 `vitest.config.ts` 将 `packages/shell/tool-bash` 列入 `windowsUnsupportedPackages`，Windows 下 `verify.py` 跳过 Vitest，由 Auto/TS 双端探针与 5 项变异测试验证。
 
 ## 验证清单
-- [ ] `check-source 195` 通过
-- [ ] `compare 195`（TS/Auto 3 用例轨迹 + TS 类型探针）通过
-- [ ] `tests/test_dsh_195_tool_bash.py` 4/4（含 5/5 变异击杀）通过
-- [ ] 独立只读复审通过
+- [x] `check-source 195` 通过（`manifests=397 vendor=9 symbols=14`）
+- [x] `compare 195` 通过（`vitest=skip(probe) auto_cases=3 traces=6 bin_sha256=5b71d55be93ec0fe`）
+- [x] `tests/test_dsh_195_tool_bash.py` 4/4（含 5/5 变异击杀，`1435.154s`）通过
+- [x] 独立只读复审通过（`VERDICT: PASS`，0 阻塞项）
