@@ -11,14 +11,13 @@ use cosmokit.index.JsVal
 use cosmokit.index.is_nullable
 use cordis.index.JsCallable
 use cordis.index.promise_reject
-use cordis.index.promise_resolve
+use cordis.index.promise_with_resolvers
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.register_js_function
 use cordis.index.take_thrown_val
 use cordis.index.throw_js_val
 
-const TAG_UNDEF int = 0
 const TAG_INT int = 3
 const TAG_STR int = 4
 const TAG_OBJECT int = 6
@@ -112,7 +111,9 @@ fn fl_load_binding() JsVal {
     args.push(JsVal.of_str(arch))
     args.push(JsVal.of_str(filename))
     var binding = proxy_apply(loader, host, args)
-    _fl_binding_box.push(binding.share())
+    if !is_nullable(binding.share()) {
+        _fl_binding_box.push(binding.share())
+    }
     return binding
 }
 
@@ -133,13 +134,43 @@ fn fl_errno_name(errno_val int) Str {
     return "ERR_" + errno_val.to(Str)
 }
 
+fn fl_reject_with(reject_fn JsVal, err JsVal) void {
+    var ra = List<JsVal>.new()
+    ra.push(err)
+    var _r = proxy_apply(reject_fn, JsVal.of_undefined(), ra)
+}
+
 fn fl_cb_dispatch(_op Str, st JsVal, args List<JsVal>) JsVal {
-    var errno_val = 0
-    if args.len() > 0 && args.get(0).tag() == TAG_INT {
-        errno_val = args.get(0).as_int()
+    var resolve_fn = fl_gp(st.share(), "resolve")
+    var reject_fn = fl_gp(st, "reject")
+    if args.len() == 0 || args.get(0).tag() != TAG_INT {
+        var te = JsVal.of_object()
+        te.set_str("name", JsVal.of_str("TypeError"))
+        te.set_str("message", JsVal.of_str("flock callback expected integer errno"))
+        fl_reject_with(reject_fn, te)
+        return JsVal.of_undefined()
     }
-    st.set_str("errno", JsVal.of_int(errno_val))
-    st.set_str("called", JsVal.of_bool(true))
+    var errno_val = args.get(0).as_int()
+    if errno_val == 0 {
+        var oa = List<JsVal>.new()
+        oa.push(JsVal.of_undefined())
+        var _ok = proxy_apply(resolve_fn, JsVal.of_undefined(), oa)
+        return JsVal.of_undefined()
+    }
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    try {
+        var code = fl_errno_name(errno_val)
+        err_v = fl_make_err(code.clone() + ": flock failed", code, true, errno_val)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        fl_reject_with(reject_fn, err_v)
+        return JsVal.of_undefined()
+    }
+    fl_reject_with(reject_fn, err_v)
     return JsVal.of_undefined()
 }
 
@@ -175,11 +206,16 @@ pub fn try_lock_exclusive(fd int) JsVal {
     if threw {
         return promise_reject(err_v)
     }
+    var pwr = promise_with_resolvers()
+    var promise = fl_gp(pwr.share(), "promise")
+    var resolve_fn = fl_gp(pwr.share(), "resolve")
+    var reject_fn = fl_gp(pwr, "reject")
+
     var st = JsVal.of_object()
-    st.set_str("errno", JsVal.of_int(0))
-    st.set_str("called", JsVal.of_bool(false))
+    st.set_str("resolve", resolve_fn)
+    st.set_str("reject", reject_fn.share())
+    var cb = fl_mk_cb("flock_resolve", st)
     var try_fn = fl_gp(binding.share(), "tryLock")
-    var cb = fl_mk_cb("flock_resolve", st.share())
     var args = List<JsVal>.new()
     args.push(JsVal.of_int(fd))
     args.push(cb)
@@ -192,16 +228,7 @@ pub fn try_lock_exclusive(fd int) JsVal {
         call_err = take_thrown_val(m)
     }
     if call_threw {
-        return promise_reject(call_err)
+        fl_reject_with(reject_fn, call_err)
     }
-    var errno_val = 0
-    var ev = fl_gp(st, "errno")
-    if ev.tag() == TAG_INT {
-        errno_val = ev.as_int()
-    }
-    if errno_val == 0 {
-        return promise_resolve(JsVal.of_undefined())
-    }
-    var code = fl_errno_name(errno_val)
-    return promise_reject(fl_make_err(code.clone() + ": flock failed", code, true, errno_val))
+    return promise
 }
