@@ -1,0 +1,237 @@
+// Pure Auto `@deepseek-ai/node-addon-system/landlock-run` entry mirrored from
+// `native/system/packages/entry/src/index.ts`
+// (blob 5a6c5f955f435f77c0f3941ca2cf97af50c6def4) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `process.platform`, `process.arch`, `node:child_process` (`spawnSync`),
+// `node:module` (`createRequire`), and `import.meta.url` resolution are
+// abstracted through an injectable pure-Auto host seam
+// (`node_addon_system_set_host` / `node_addon_system_reset_host`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+/// The launcher binary's file name inside each platform package's `bin/`.
+pub const LAUNCHER_BIN Str = "landlock-run"
+
+/// Exit code for every launcher-level failure (`LAUNCHER_FAILURE_EXIT`).
+pub const LAUNCHER_FAILURE_EXIT int = 125
+
+/// Type marker for `LandlockEnforcement` (`'full' | 'partial' | 'unusable'`).
+pub type LandlockEnforcement {
+    pub value Str
+}
+
+/// Type marker for `LauncherGrants` (`{ readOnly?: string[]; readWrite?: string[] }`).
+pub type LauncherGrants {
+    pub raw JsVal
+}
+
+var _nas_host_box List<JsVal> = List<JsVal>.new()
+
+/// Override host callbacks (`platform`, `arch`, `sep`, `fallbackBase`, `resolvePkgJson`, `spawnSync`).
+pub fn node_addon_system_set_host(host JsVal) void {
+    _nas_host_box = List<JsVal>.new()
+    if host.tag() == TAG_OBJECT {
+        _nas_host_box.push(host.move)
+    }
+}
+
+/// Reset the pure-Auto `node-addon-system` host seam.
+pub fn node_addon_system_reset_host() void {
+    _nas_host_box = List<JsVal>.new()
+}
+
+fn nas_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn nas_host() JsVal {
+    if _nas_host_box.len() > 0 {
+        return _nas_host_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn nas_str_opt(obj JsVal, key Str, fallback Str) Str {
+    var v = nas_gp(obj, key)
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn nas_dirname(p Str) Str {
+    var n = p.len()
+    var i = n - 1
+    while i >= 0 {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 {
+            if i == 0 {
+                return p.slice(0, 1).to(Str)
+            }
+            return p.slice(0, i).to(Str)
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+fn nas_join2(a Str, b Str, sep Str) Str {
+    if a.len() == 0 { return b }
+    var last = a.char_at(a.len() - 1).to_codepoint()
+    if last == 47 || last == 92 {
+        return a + b
+    }
+    return a + sep + b
+}
+
+fn nas_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Resolve the `landlock-run` launcher binary path for the current host (`launcherPath`).
+pub fn launcher_path(resolve_pkg_json JsVal) Str {
+    var host = nas_host()
+    var platform = nas_str_opt(host.share(), "platform", "win32")
+    var arch = nas_str_opt(host.share(), "arch", "x64")
+    var sep = nas_str_opt(host.share(), "sep", "/")
+    var pkg_name = "@deepseek-ai/node-addon-system-" + platform + "-" + arch
+    var spec_str = pkg_name.clone() + "/package.json"
+
+    var resolver = resolve_pkg_json
+    if resolver.tag() != TAG_FUNC {
+        resolver = nas_gp(host.share(), "resolvePkgJson")
+    }
+
+    var resolved = ""
+    var ok = false
+    if resolver.tag() == TAG_FUNC {
+        var threw = false
+        try {
+            var args = List<JsVal>.new()
+            args.push(JsVal.of_str(spec_str))
+            var rv = proxy_apply(resolver, JsVal.of_undefined(), args)
+            if rv.tag() == TAG_STR {
+                resolved = rv.as_str()
+                ok = true
+            }
+        } catch m {
+            var _ignored = take_thrown_val(m)
+            threw = true
+        }
+        if threw { ok = false }
+    }
+    if ok {
+        var d = nas_dirname(resolved)
+        var d_bin = nas_join2(d, "bin", sep.clone())
+        return nas_join2(d_bin, LAUNCHER_BIN, sep)
+    }
+
+    var fb_base = nas_str_opt(host, "fallbackBase", "/node-addon-system")
+    var nm = nas_join2(fb_base, "node_modules", sep.clone())
+    var scoped = nas_join2(nm, "@deepseek-ai", sep.clone())
+    var plat_dir = nas_join2(scoped, "node-addon-system-" + platform + "-" + arch, sep.clone())
+    var plat_bin = nas_join2(plat_dir, "bin", sep.clone())
+    return nas_join2(plat_bin, LAUNCHER_BIN, sep)
+}
+
+/// Build the `--ro <path>` / `--rw <path>` launcher grant arguments (`grantArgs`).
+pub fn grant_args(grants JsVal) JsVal {
+    var out = JsVal.of_array()
+    var ro = nas_gp(grants.share(), "readOnly")
+    if ro.tag() == TAG_ARRAY {
+        var i = 0
+        while i < ro.arr_len() {
+            out.arr_push(JsVal.of_str("--ro"))
+            out.arr_push(ro.arr_get(i))
+            i = i + 1
+        }
+    }
+    var rw = nas_gp(grants, "readWrite")
+    if rw.tag() == TAG_ARRAY {
+        var j = 0
+        while j < rw.arr_len() {
+            out.arr_push(JsVal.of_str("--rw"))
+            out.arr_push(rw.arr_get(j))
+            j = j + 1
+        }
+    }
+    return out
+}
+
+/// Functional probe (`landlock-run --probe`) returning `'full' | 'partial' | 'unusable'` (`probe`).
+pub fn probe(launcher Str, options JsVal) Str {
+    var target = launcher
+    if target.len() == 0 {
+        target = launcher_path(JsVal.of_undefined())
+    }
+    var timeout_ms = 2000
+    if options.tag() == TAG_OBJECT {
+        var tv = nas_gp(options, "timeoutMs")
+        if tv.tag() == TAG_INT {
+            timeout_ms = tv.as_int()
+        }
+    }
+    var host = nas_host()
+    var sp_fn = nas_gp(host.share(), "spawnSync")
+    if sp_fn.tag() != TAG_FUNC {
+        return "unusable"
+    }
+    var args_arr = JsVal.of_array()
+    args_arr.arr_push(JsVal.of_str("--probe"))
+    var stdio_arr = JsVal.of_array()
+    stdio_arr.arr_push(JsVal.of_str("ignore"))
+    stdio_arr.arr_push(JsVal.of_str("pipe"))
+    stdio_arr.arr_push(JsVal.of_str("ignore"))
+    var sp_opts = JsVal.of_object()
+    sp_opts.set_str("timeout", JsVal.of_int(timeout_ms))
+    sp_opts.set_str("encoding", JsVal.of_str("utf8"))
+    sp_opts.set_str("stdio", stdio_arr)
+
+    var call_args = List<JsVal>.new()
+    call_args.push(JsVal.of_str(target))
+    call_args.push(args_arr)
+    call_args.push(sp_opts)
+    var res = proxy_apply(sp_fn, host, call_args)
+    if res.tag() != TAG_OBJECT {
+        return "unusable"
+    }
+    var status = nas_gp(res.share(), "status")
+    if status.tag() != TAG_INT || status.as_int() != 0 {
+        return "unusable"
+    }
+    var stdout_v = nas_gp(res, "stdout")
+    var stdout_s = ""
+    if stdout_v.tag() == TAG_STR {
+        stdout_s = stdout_v.as_str()
+    }
+    if nas_contains(stdout_s, "partially enforced") {
+        return "partial"
+    }
+    return "full"
+}

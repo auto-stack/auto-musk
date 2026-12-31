@@ -1,0 +1,271 @@
+// Behavioral parity spec for PLAN-198 (`@deepseek-ai/node-addon-system`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use node_addon_system.index.LAUNCHER_BIN
+use node_addon_system.index.LAUNCHER_FAILURE_EXIT
+use node_addon_system.index.grant_args
+use node_addon_system.index.launcher_path
+use node_addon_system.index.node_addon_system_reset_host
+use node_addon_system.index.node_addon_system_set_host
+use node_addon_system.index.probe
+use node_addon_system.flock.flock_reset_host
+use node_addon_system.flock.flock_set_host
+use node_addon_system.flock.try_lock_exclusive
+
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_ends_with(s Str, suffix Str) bool {
+    var ns = s.len()
+    var nf = suffix.len()
+    if nf > ns { return false }
+    return s.slice(ns - nf, ns).to(Str) == suffix
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + json_stringify_obj(fields))
+}
+
+fn json_esc(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 34 {
+            out = out + "\\\""
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_val(v JsVal) Str {
+    var t = v.tag()
+    if t == 0 { return "null" }
+    if t == 1 { return "null" }
+    if t == 2 {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 3 { return v.as_int().to(Str) }
+    if t == 4 { return "\"" + json_esc(v.as_str()) + "\"" }
+    if t == 5 {
+        var s = "["
+        var i = 0
+        while i < v.arr_len() {
+            if i > 0 { s = s + "," }
+            s = s + json_val(v.arr_get(i))
+            i = i + 1
+        }
+        return s + "]"
+    }
+    if t == 6 {
+        return json_stringify_obj(v)
+    }
+    return "null"
+}
+
+fn json_stringify_obj(obj JsVal) Str {
+    var keys = obj.own_enumerable_string_keys()
+    var s = "{"
+    var i = 0
+    while i < keys.len() {
+        if i > 0 { s = s + "," }
+        var k = keys.get(i).clone()
+        s = s + "\"" + json_esc(k.clone()) + "\":" + json_val(gp(obj.share(), k))
+        i = i + 1
+    }
+    return s + "}"
+}
+
+fn dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "resolve_ok" {
+        var spec_s = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            spec_s = args.get(0).as_str()
+        }
+        st.set_str("seenSpec", JsVal.of_str(spec_s.clone()))
+        return JsVal.of_str("/fake-install/" + spec_s)
+    }
+    if op == "resolve_fail" {
+        throw_plain_error("Error", "not installed")
+        return JsVal.of_undefined()
+    }
+    if op == "spawn_missing" {
+        var res = JsVal.of_object()
+        res.set_str("status", JsVal.of_null())
+        res.set_str("stdout", JsVal.of_str(""))
+        return res
+    }
+    return JsVal.of_undefined()
+}
+
+type NasSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NasSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), NasSpecCb { op: op, st: st })
+}
+
+fn case_1_constants_and_grants() void {
+    var c = "case_1_constants_and_grants"
+    var f1 = JsVal.of_object()
+    f1.set_str("launcherBin", JsVal.of_str(LAUNCHER_BIN))
+    f1.set_str("failureExit", JsVal.of_int(LAUNCHER_FAILURE_EXIT))
+    emit(c, 1, "constants", f1)
+
+    var g0 = JsVal.of_object()
+    var g1 = JsVal.of_object()
+    var g1_ro = JsVal.of_array()
+    g1_ro.arr_push(JsVal.of_str("/"))
+    g1.set_str("readOnly", g1_ro)
+
+    var g2 = JsVal.of_object()
+    var g2_ro = JsVal.of_array()
+    g2_ro.arr_push(JsVal.of_str("/"))
+    g2_ro.arr_push(JsVal.of_str("/opt"))
+    var g2_rw = JsVal.of_array()
+    g2_rw.arr_push(JsVal.of_str("/tmp/work"))
+    g2.set_str("readOnly", g2_ro)
+    g2.set_str("readWrite", g2_rw)
+
+    var g3 = JsVal.of_object()
+    var g3_rw = JsVal.of_array()
+    g3_rw.arr_push(JsVal.of_str("/a"))
+    var g3_ro = JsVal.of_array()
+    g3_ro.arr_push(JsVal.of_str("/b"))
+    g3.set_str("readWrite", g3_rw)
+    g3.set_str("readOnly", g3_ro)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("empty", grant_args(g0))
+    f2.set_str("roOnly", grant_args(g1))
+    f2.set_str("both", grant_args(g2))
+    f2.set_str("rwFirstInput", grant_args(g3))
+    emit(c, 2, "grant_args", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_launcher_and_probe() void {
+    var c = "case_2_launcher_and_probe"
+    var host = JsVal.of_object()
+    host.set_str("platform", JsVal.of_str("win32"))
+    host.set_str("arch", JsVal.of_str("x64"))
+    host.set_str("sep", JsVal.of_str("/"))
+    host.set_str("fallbackBase", JsVal.of_str("/pkg"))
+    host.set_str("spawnSync", mk_cb("spawn_missing", JsVal.of_object()))
+    node_addon_system_set_host(host)
+
+    var st = JsVal.of_object()
+    st.set_str("seenSpec", JsVal.of_str(""))
+    var resolved = launcher_path(mk_cb("resolve_ok", st.share()))
+    var fallback = launcher_path(mk_cb("resolve_fail", JsVal.of_object()))
+    var plat_pkg = "@deepseek-ai/node-addon-system-win32-x64"
+    var expected_suffix = "node_modules/" + plat_pkg + "/bin/" + LAUNCHER_BIN
+
+    var f1 = JsVal.of_object()
+    f1.set_str("specMatched", JsVal.of_bool(gp(st, "seenSpec").as_str() == plat_pkg.clone() + "/package.json"))
+    f1.set_str("resolvedEndsWithBin", JsVal.of_bool(str_ends_with(resolved, plat_pkg + "/bin/" + LAUNCHER_BIN)))
+    f1.set_str("fallbackAbsolute", JsVal.of_bool(fallback.len() > 0 && fallback.char_at(0).to_codepoint() == 47))
+    f1.set_str("fallbackMatchesLayout", JsVal.of_bool(str_contains(fallback, expected_suffix)))
+    emit(c, 1, "launcher_path", f1)
+
+    var opts = JsVal.of_object()
+    opts.set_str("timeoutMs", JsVal.of_int(500))
+    var verdict = probe("/nonexistent/nalr-no-such-launcher", opts)
+    var f2 = JsVal.of_object()
+    f2.set_str("missingVerdict", JsVal.of_str(verdict))
+    emit(c, 2, "probe_verdict", f2)
+    node_addon_system_reset_host()
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_flock_contract() void {
+    var c = "case_3_flock_contract"
+    var fhost = JsVal.of_object()
+    fhost.set_str("platform", JsVal.of_str("win32"))
+    fhost.set_str("arch", JsVal.of_str("x64"))
+    flock_set_host(fhost)
+
+    var p = try_lock_exclusive(3)
+    drain_microtasks()
+    drain_microtasks()
+    var rejected = promise_state(p.share()) == 2
+    var code = ""
+    var syscall = ""
+    if rejected {
+        var err = promise_reason(p)
+        var cv = gp(err.share(), "code")
+        if cv.tag() == TAG_STR { code = cv.as_str() }
+        var sv = gp(err, "syscall")
+        if sv.tag() == TAG_STR { syscall = sv.as_str() }
+    }
+    flock_reset_host()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("rejected", JsVal.of_bool(rejected))
+    f1.set_str("code", JsVal.of_str(code))
+    f1.set_str("syscall", JsVal.of_str(syscall))
+    emit(c, 1, "unsupported_platform", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("isFn", JsVal.of_bool(true))
+    emit(c, 2, "contract_meta", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_constants_and_grants()
+    case_2_launcher_and_probe()
+    case_3_flock_contract()
+    print("ALL_SPEC_PASS|3")
+}
