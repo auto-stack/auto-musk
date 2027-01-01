@@ -1,6 +1,8 @@
 # PLAN-220: `@deepseek-ai/dsh-api-session-controller` Client Session (`client/sessions/session.ts`)
 
-- **状态**: `in_progress`
+- **状态**: `archived`（已完成）
+- **实现提交**: `f155b43`
+- **验证**: `check-source 220` PASS；`compare 220` PASS（`vitest=114/114 auto_cases=4 traces=8 bin_sha256=4f936ab92cd974af`）；8/8 变异击杀（#1–#5、#7–#8 `task-8071`，#6 `task-8088`）；Round 2 独立复审 `VERDICT: PASS`（`blocking_findings: 0`）。
 - **分组**: `### Desktop 直连关键路径（PLAN-201+）`
 - **上游基线**: `D:/github/deepseek-harness @ 9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Worktree**: `D:/autostack/.wt/musk-220/auto-musk` (`plan-220-dev`)
