@@ -1,0 +1,1697 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/sessions/manager` mirrored from
+// `packages/api/session-controller/src/client/sessions/manager.ts`
+// (blob e7450ca9734de87032f3d19f6143b1854421e39a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host global `Date.now` is exposed via an injectable pure-Auto seam
+// (`set_manager_now_hook` / `reset_manager_now_hook`, defaulting to
+// `cosmokit.time.current_now_ms().to(f64)`), documented in
+// `upstream/maps/packages/api/session-controller/src/client/sessions/manager.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.time.current_now_ms
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.create_abort_controller
+use util_values.core.assert_never
+use dsh_session.types.session_seq
+use dsh_api_gateway.client.index.is_remote_failure
+use client.ordered_baseline.merge_ordered_baseline
+use client.sessions.lineage.flatten_lineage
+use client.sessions.notifier.create_notifier
+use client.sessions.projection_store.create_projection_value_store
+use client.sessions.session.create_session
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// List arrival lifecycle (`SessionListPhase`).
+pub type SessionListPhase { pub raw JsVal }
+/// Request-local content hit returned to sidebar search consumers (`SessionSearchResultItem`).
+pub type SessionSearchResultItem { pub raw JsVal }
+/// Immutable session-list snapshot for useSessionList (`SessionListSnapshot`).
+pub type SessionListSnapshot { pub raw JsVal }
+/// Projection store values and explicit-read lifecycle (`SessionProjectionSnapshot`).
+pub type SessionProjectionSnapshot { pub raw JsVal }
+/// Instance cluster + frame entry + session list (`SessionManager`).
+pub type SessionManager { pub raw JsVal }
+
+var _mgr_now_box List<JsVal> = List<JsVal>.new()
+
+/// Inject a zero-arg clock hook matching `Date.now()` (or `undefined` to restore default).
+pub fn set_manager_now_hook(fn_val JsVal) void {
+    if _mgr_now_box.len() == 0 {
+        _mgr_now_box.push(fn_val.move)
+    } else {
+        _mgr_now_box.set(0, fn_val.move)
+    }
+}
+
+/// Reset the injectable manager clock hook.
+pub fn reset_manager_now_hook() void {
+    if _mgr_now_box.len() > 0 {
+        _mgr_now_box.set(0, JsVal.of_undefined())
+    }
+}
+
+fn mgr_now() JsVal {
+    if _mgr_now_box.len() > 0 {
+        var hook = _mgr_now_box.get(0).share()
+        if hook.tag() == TAG_FUNC {
+            return proxy_apply(hook, JsVal.of_undefined(), List<JsVal>.new())
+        }
+    }
+    return JsVal.of_float(current_now_ms().to(f64))
+}
+
+fn mg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mg_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn mg_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn mg_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn mg_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn mg_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn mg_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn mg_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn mg_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn mg_make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at SessionManager (<native>:1:1)")
+}
+
+fn mg_shallow_clone(obj JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(obj.share()) {
+        return out
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), mg_gp(obj.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn mg_same_opt_val(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb { return false }
+    if ta == TAG_UNDEF || ta == TAG_NULL { return true }
+    if ta == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == TAG_STR { return a.as_str() == b.as_str() }
+    if ta == TAG_INT || ta == TAG_NEG_ZERO || ta == TAG_FLOAT {
+        return mg_num_f64(a) == mg_num_f64(b)
+    }
+    return a.same_ref(b)
+}
+
+fn mg_seq_cursor(value JsVal) JsVal {
+    if value.tag() != TAG_NEG_ZERO && mg_num_f64(value.share()) == -1.0d {
+        return JsVal.of_int(-1)
+    }
+    return session_seq(value)
+}
+
+// Prototype-key-safe ordered map backed by JS array of `[key, value]` pairs.
+fn mg_map_find(entries JsVal, key Str) int {
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        if mg_str(entries.arr_get(i).arr_get(0)) == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn mg_map_has(entries JsVal, key Str) bool {
+    return mg_map_find(entries, key) >= 0
+}
+
+fn mg_map_get(entries JsVal, key Str) JsVal {
+    var idx = mg_map_find(entries.share(), key)
+    if idx < 0 { return JsVal.of_undefined() }
+    return entries.arr_get(idx).arr_get(1)
+}
+
+fn mg_map_set(entries JsVal, key Str, val JsVal) void {
+    var idx = mg_map_find(entries.share(), key.clone())
+    if idx >= 0 {
+        entries.arr_get(idx).arr_set(1, val)
+        return
+    }
+    var pair = JsVal.of_array()
+    pair.arr_push(JsVal.of_str(key))
+    pair.arr_push(val)
+    entries.arr_push(pair)
+}
+
+fn mg_map_delete(entries JsVal, key Str) void {
+    var idx = mg_map_find(entries.share(), key)
+    if idx < 0 { return }
+    entries.arr_splice_remove_one(idx)
+}
+
+fn mg_map_keys_copy(entries JsVal) List<Str> {
+    var keys = List<Str>.new()
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        keys.push(mg_str(entries.arr_get(i).arr_get(0)))
+        i = i + 1
+    }
+    return keys
+}
+
+fn mg_map_clear(entries JsVal) void {
+    while entries.arr_len() > 0 {
+        entries.arr_splice_remove_one(entries.arr_len() - 1)
+    }
+}
+
+// String set backed by JS array of unique strings.
+fn mg_set_has(s JsVal, key Str) bool {
+    var n = s.arr_len()
+    var i = 0
+    while i < n {
+        if mg_str(s.arr_get(i)) == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn mg_set_add(s JsVal, key Str) void {
+    if !mg_set_has(s.share(), key.clone()) {
+        s.arr_push(JsVal.of_str(key))
+    }
+}
+
+fn mg_set_delete(s JsVal, key Str) void {
+    var n = s.arr_len()
+    var i = 0
+    while i < n {
+        if mg_str(s.arr_get(i)) == key {
+            s.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Ref set backed by JS array of JsVal references.
+fn mg_ref_set_remove(s JsVal, target JsVal) void {
+    var n = s.arr_len()
+    var i = 0
+    while i < n {
+        if s.arr_get(i).same_ref(target.share()) {
+            s.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn mg_find_summary(summaries JsVal, sid Str) JsVal {
+    var n = summaries.arr_len()
+    var i = 0
+    while i < n {
+        var s = summaries.arr_get(i)
+        if mg_str(mg_gp(s.share(), "sessionId")) == sid {
+            return s
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn mg_find_catalog_child(store JsVal, child_id Str) JsVal {
+    if store.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    var vals = mg_call_0(mg_gp(store.share(), "values"), store)
+    var cat = mg_gp(vals, "subagentCatalog")
+    if cat.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var n = cat.arr_len()
+    var i = 0
+    while i < n {
+        var entry = cat.arr_get(i)
+        if mg_str(mg_gp(entry.share(), "id")) == child_id {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn mg_workspace_attach_sid(err JsVal) JsVal {
+    if mg_str(mg_gp(err.share(), "code")) == "session/workspace-attach-failed" {
+        return mg_gp(mg_gp(err, "details"), "sessionId")
+    }
+    return JsVal.of_undefined()
+}
+
+fn mg_mark_dirty(st JsVal) void {
+    var notifier = mg_gp(st, "notifier")
+    var _r = mg_call_0(mg_gp(notifier.share(), "markDirty"), notifier)
+}
+
+fn mg_effective_blank(st JsVal, summary JsVal) bool {
+    var blank = mg_bool(mg_gp(summary.share(), "blank"))
+    if !blank { return false }
+    var sid = mg_str(mg_gp(summary, "sessionId"))
+    return !mg_set_has(mg_gp(st, "engagedSessions"), sid)
+}
+
+fn mg_retained_ids(st JsVal, summaries JsVal) JsVal {
+    var out = JsVal.of_array()
+    var sn = summaries.arr_len()
+    var i = 0
+    while i < sn {
+        mg_set_add(out.share(), mg_str(mg_gp(summaries.arr_get(i), "sessionId")))
+        i = i + 1
+    }
+    var s_keys = mg_map_keys_copy(mg_gp(st.share(), "sessions"))
+    i = 0
+    while i < s_keys.len() {
+        mg_set_add(out.share(), s_keys.get(i).clone())
+        i = i + 1
+    }
+    var a_keys = mg_map_keys_copy(mg_gp(st, "addresses"))
+    i = 0
+    while i < a_keys.len() {
+        mg_set_add(out.share(), a_keys.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn mg_prune_engagement(st JsVal, sid Str, retained JsVal) void {
+    if !mg_set_has(retained, sid.clone()) {
+        mg_set_delete(mg_gp(st, "engagedSessions"), sid)
+    }
+}
+
+fn mg_subagent_address(st JsVal, sid Str) JsVal {
+    var retained = mg_map_get(mg_gp(st.share(), "addresses"), sid.clone())
+    if retained.tag() != TAG_UNDEF {
+        return retained
+    }
+    var pstores = mg_gp(st.share(), "projectionStores")
+    var pkeys = mg_map_keys_copy(pstores.share())
+    var i = 0
+    while i < pkeys.len() {
+        var parent_id = pkeys.get(i).clone()
+        var child = mg_find_catalog_child(mg_map_get(pstores.share(), parent_id.clone()), sid.clone())
+        if child.tag() != TAG_UNDEF {
+            var mode = mg_str(mg_gp(child, "mode"))
+            if mode != "external" {
+                var addr = JsVal.of_object()
+                addr.set_str("parentSessionId", JsVal.of_str(parent_id))
+                addr.set_str("childSessionId", JsVal.of_str(sid))
+                addr.set_str("mode", JsVal.of_str(mode))
+                return addr
+            }
+        }
+        i = i + 1
+    }
+    var summary = mg_find_summary(mg_gp(st, "summaries"), sid.clone())
+    if summary.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var origin = mg_str(mg_gp(summary.share(), "origin"))
+    var parent_v = mg_gp(summary, "parentSessionId")
+    if origin != "subagent" || parent_v.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var addr = JsVal.of_object()
+    addr.set_str("parentSessionId", parent_v)
+    addr.set_str("childSessionId", JsVal.of_str(sid))
+    addr.set_str("mode", JsVal.of_str("unknown"))
+    return addr
+}
+
+fn mg_apply_mutation(summaries JsVal, mutation JsVal) JsVal {
+    var kind = mg_str(mg_gp(mutation.share(), "kind"))
+    if kind == "upsert" || kind == "placeholder" {
+        var ms = mg_gp(mutation, "summary")
+        var sid = mg_str(mg_gp(ms.share(), "sessionId"))
+        var existing = mg_find_summary(summaries.share(), sid.clone())
+        if existing.tag() == TAG_UNDEF {
+            var out = JsVal.of_array()
+            out.arr_push(ms)
+            var n = summaries.arr_len()
+            var i = 0
+            while i < n {
+                out.arr_push(summaries.arr_get(i))
+                i = i + 1
+            }
+            return out
+        }
+        var filled = mg_shallow_clone(existing.share())
+        var next_blank = mg_bool(mg_gp(existing.share(), "blank")) && mg_bool(mg_gp(ms.share(), "blank"))
+        filled.set_str("blank", JsVal.of_bool(next_blank))
+        if kind == "upsert" {
+            filled.set_str("agentAvailable", mg_gp(ms.share(), "agentAvailable"))
+            filled.set_str("running", mg_gp(ms.share(), "running"))
+            var fs = mg_gp(ms.share(), "formatStatus")
+            if fs.tag() != TAG_UNDEF {
+                filled.set_str("formatStatus", fs)
+            }
+        }
+        if mg_gp(existing.share(), "cwd").tag() == TAG_UNDEF && mg_gp(ms.share(), "cwd").tag() != TAG_UNDEF {
+            filled.set_str("cwd", mg_gp(ms.share(), "cwd"))
+        }
+        if mg_gp(existing.share(), "parentSessionId").tag() == TAG_UNDEF && mg_gp(ms.share(), "parentSessionId").tag() != TAG_UNDEF {
+            filled.set_str("parentSessionId", mg_gp(ms.share(), "parentSessionId"))
+        }
+        if mg_gp(existing.share(), "origin").tag() == TAG_UNDEF && mg_gp(ms.share(), "origin").tag() != TAG_UNDEF {
+            filled.set_str("origin", mg_gp(ms.share(), "origin"))
+        }
+        var same_cwd = mg_same_opt_val(mg_gp(filled.share(), "cwd"), mg_gp(existing.share(), "cwd"))
+        var same_par = mg_same_opt_val(mg_gp(filled.share(), "parentSessionId"), mg_gp(existing.share(), "parentSessionId"))
+        var same_ori = mg_same_opt_val(mg_gp(filled.share(), "origin"), mg_gp(existing.share(), "origin"))
+        var same_bl = mg_same_opt_val(mg_gp(filled.share(), "blank"), mg_gp(existing.share(), "blank"))
+        var same_aa = mg_same_opt_val(mg_gp(filled.share(), "agentAvailable"), mg_gp(existing.share(), "agentAvailable"))
+        var same_rn = mg_same_opt_val(mg_gp(filled.share(), "running"), mg_gp(existing.share(), "running"))
+        var same_fs = mg_same_opt_val(mg_gp(filled.share(), "formatStatus"), mg_gp(existing.share(), "formatStatus"))
+        if same_cwd && same_par && same_ori && same_bl && same_aa && same_rn && same_fs {
+            var copy = JsVal.of_array()
+            var n = summaries.arr_len()
+            var i = 0
+            while i < n {
+                copy.arr_push(summaries.arr_get(i))
+                i = i + 1
+            }
+            return copy
+        }
+        var out = JsVal.of_array()
+        var n = summaries.arr_len()
+        var i = 0
+        while i < n {
+            var s = summaries.arr_get(i)
+            if mg_str(mg_gp(s.share(), "sessionId")) == sid {
+                out.arr_push(filled.share())
+            } else {
+                out.arr_push(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if kind == "remove" {
+        var sid = mg_str(mg_gp(mutation, "sessionId"))
+        var out = JsVal.of_array()
+        var n = summaries.arr_len()
+        var i = 0
+        while i < n {
+            var s = summaries.arr_get(i)
+            if mg_str(mg_gp(s.share(), "sessionId")) != sid {
+                out.arr_push(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if kind == "status" {
+        var sid = mg_str(mg_gp(mutation.share(), "sessionId"))
+        var rn = mg_bool(mg_gp(mutation.share(), "running"))
+        var aa = mg_bool(mg_gp(mutation, "agentAvailable"))
+        var out = JsVal.of_array()
+        var n = summaries.arr_len()
+        var i = 0
+        while i < n {
+            var s = summaries.arr_get(i)
+            if mg_str(mg_gp(s.share(), "sessionId")) == sid {
+                var sb = mg_bool(mg_gp(s.share(), "blank"))
+                var changed = mg_bool(mg_gp(s.share(), "running")) != rn || mg_bool(mg_gp(s.share(), "agentAvailable")) != aa || (rn && sb)
+                if changed {
+                    var next = mg_shallow_clone(s)
+                    next.set_str("running", JsVal.of_bool(rn))
+                    next.set_str("agentAvailable", JsVal.of_bool(aa))
+                    next.set_str("blank", JsVal.of_bool(sb && !rn))
+                    out.arr_push(next)
+                } else {
+                    out.arr_push(s)
+                }
+            } else {
+                out.arr_push(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if kind == "activity" {
+        var sid = mg_str(mg_gp(mutation.share(), "sessionId"))
+        var ua = mg_gp(mutation, "updatedAt")
+        var ua_f = mg_num_f64(ua.share())
+        var out = JsVal.of_array()
+        var n = summaries.arr_len()
+        var i = 0
+        while i < n {
+            var s = summaries.arr_get(i)
+            if mg_str(mg_gp(s.share(), "sessionId")) == sid && ua_f > mg_num_f64(mg_gp(s.share(), "updatedAt")) {
+                var next = mg_shallow_clone(s)
+                next.set_str("updatedAt", ua.share())
+                out.arr_push(next)
+            } else {
+                out.arr_push(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if kind == "engaged" {
+        var sid = mg_str(mg_gp(mutation, "sessionId"))
+        var out = JsVal.of_array()
+        var n = summaries.arr_len()
+        var i = 0
+        while i < n {
+            var s = summaries.arr_get(i)
+            if mg_str(mg_gp(s.share(), "sessionId")) == sid && mg_bool(mg_gp(s.share(), "blank")) {
+                var next = mg_shallow_clone(s)
+                next.set_str("blank", JsVal.of_bool(false))
+                out.arr_push(next)
+            } else {
+                out.arr_push(s)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return summaries
+}
+
+fn mg_record_mutation(st JsVal, mutation JsVal) void {
+    if mg_bool(mg_gp(st.share(), "disposed")) {
+        return
+    }
+    var lm = mg_gp(st.share(), "listMutations")
+    if lm.tag() != TAG_NULL {
+        lm.arr_push(mutation.share())
+    }
+    var next = mg_apply_mutation(mg_gp(st.share(), "summaries"), mutation)
+    st.set_str("summaries", next)
+    mg_mark_dirty(st)
+}
+
+fn mg_projection_store(st JsVal, sid Str) JsVal {
+    var stores = mg_gp(st.share(), "projectionStores")
+    var existing = mg_map_get(stores.share(), sid.clone())
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    var store = create_projection_value_store()
+    var sst = JsVal.of_object()
+    sst.set_str("st", st)
+    sst.set_str("sessionId", JsVal.of_str(sid.clone()))
+    sst.set_str("store", store.share())
+    var _u = mg_call_1(mg_gp(store.share(), "subscribeAny"), store.share(), mg_mk_cb("proj_any", sst))
+    mg_map_set(stores, sid, store.share())
+    return store
+}
+
+fn mg_apply_list_block(st JsVal, sid Str, block JsVal) void {
+    var store = mg_projection_store(st, sid)
+    var kind_v = mg_gp(block.share(), "kind")
+    var kind = mg_str(kind_v.share())
+    if kind == "sequenced" {
+        var seq = mg_seq_cursor(mg_gp(block.share(), "asOfSeq"))
+        var vals = mg_gp(block, "values")
+        var keys = vals.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var _a = mg_call_3(mg_gp(store.share(), "apply"), store.share(), JsVal.of_str(k.clone()), mg_gp(vals.share(), k), seq.share())
+            i = i + 1
+        }
+        return
+    }
+    if kind == "cached" {
+        var _c = mg_call_1(mg_gp(store.share(), "applyCached"), store, mg_gp(block, "values"))
+        return
+    }
+    assert_never(kind_v, JsVal.of_str("session list projection block kind"))
+}
+
+fn mg_create_session(st JsVal, sid Str) JsVal {
+    var addr = mg_map_get(mg_gp(st.share(), "addresses"), sid.clone())
+    var opts = JsVal.of_object()
+    if addr.tag() != TAG_UNDEF {
+        opts.set_str("address", addr)
+    }
+    opts.set_str("onEngaged", mg_mk_cb("on_engaged", st.share()))
+    opts.set_str("projections", mg_projection_store(st.share(), sid.clone()))
+    return create_session(JsVal.of_str(sid), mg_gp(st, "remote"), opts)
+}
+
+fn mg_get_session(st JsVal, sid Str) JsVal {
+    var sessions = mg_gp(st.share(), "sessions")
+    var session = mg_map_get(sessions.share(), sid.clone())
+    if session.tag() == TAG_UNDEF {
+        session = mg_create_session(st.share(), sid.clone())
+        mg_map_set(sessions, sid.clone(), session.share())
+        var summary = mg_find_summary(mg_gp(st.share(), "summaries"), sid.clone())
+        if summary.tag() != TAG_UNDEF {
+            var eff = mg_effective_blank(st, summary.share())
+            var _hb = mg_call_1(mg_gp(session.share(), "handleBlank"), session.share(), JsVal.of_bool(eff))
+            var _hr = mg_call_1(mg_gp(session.share(), "handleRunning"), session.share(), mg_gp(summary, "running"))
+        } else {
+            var addr = mg_map_get(mg_gp(st.share(), "addresses"), sid.clone())
+            var child = JsVal.of_undefined()
+            if addr.tag() != TAG_UNDEF {
+                var pid = mg_str(mg_gp(addr, "parentSessionId"))
+                child = mg_find_catalog_child(mg_map_get(mg_gp(st, "projectionStores"), pid), sid)
+            }
+            if child.tag() != TAG_UNDEF && mg_str(mg_gp(child, "mode")) != "external" {
+                var _hb = mg_call_1(mg_gp(session.share(), "handleBlank"), session.share(), JsVal.of_bool(false))
+                var _hr = mg_call_1(mg_gp(session.share(), "handleRunning"), session.share(), JsVal.of_bool(false))
+            } else {
+                var _hb = mg_call_1(mg_gp(session.share(), "handleBlank"), session.share(), JsVal.of_bool(true))
+            }
+        }
+    }
+    return session
+}
+
+fn mg_start_session_disposal(st JsVal, session JsVal) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    var disposal = JsVal.of_undefined()
+    try {
+        disposal = mg_call_0(mg_gp(session.share(), "dispose"), session)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        disposal = promise_reject(err)
+    }
+    var p = promise_resolve(disposal)
+    var disps = mg_gp(st, "sessionDisposals")
+    disps.arr_push(p.share())
+    var dst = JsVal.of_object()
+    dst.set_str("disposals", disps)
+    dst.set_str("promise", p.share())
+    var rm_cb = mg_mk_cb("remove_disposal", dst)
+    var _ignored = promise_then(p.share(), rm_cb.share(), rm_cb)
+    return p
+}
+
+fn mg_all_settled(promises JsVal) JsVal {
+    var n = promises.arr_len()
+    if n == 0 {
+        return promise_resolve(JsVal.of_array())
+    }
+    var wrapped = JsVal.of_array()
+    var noop_cb = mg_mk_cb("noop", JsVal.of_undefined())
+    var i = 0
+    while i < n {
+        var wp = promise_then(promises.arr_get(i), noop_cb.share(), noop_cb.share())
+        wrapped.arr_push(wp)
+        i = i + 1
+    }
+    return promise_all(wrapped)
+}
+
+fn mg_drain_session_disposals(st JsVal) JsVal {
+    var disps = mg_gp(st.share(), "sessionDisposals")
+    if disps.arr_len() == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var snap = JsVal.of_array()
+    var i = 0
+    while i < disps.arr_len() {
+        snap.arr_push(disps.arr_get(i))
+        i = i + 1
+    }
+    return promise_then(mg_all_settled(snap), mg_mk_cb("drain_disposals_next", st), JsVal.of_undefined())
+}
+
+fn mg_build_list_snapshot(st JsVal) JsVal {
+    var summaries = mg_gp(st.share(), "summaries")
+    var pstores = mg_gp(st.share(), "projectionStores")
+    var merged = JsVal.of_array()
+    var sn = summaries.arr_len()
+    var i = 0
+    while i < sn {
+        var summary = summaries.arr_get(i)
+        var sid = mg_str(mg_gp(summary.share(), "sessionId"))
+        var store = mg_map_get(pstores.share(), sid)
+        var title = JsVal.of_undefined()
+        var pvals = JsVal.of_undefined()
+        if store.tag() != TAG_UNDEF {
+            title = mg_call_1(mg_gp(store.share(), "get"), store.share(), JsVal.of_str("title"))
+            pvals = mg_call_0(mg_gp(store.share(), "values"), store)
+        }
+        var meta = mg_gp(pvals.share(), "sessionListMetadata")
+        var meta_blank = mg_gp(meta.share(), "blank")
+        var meta_not_false = !(meta_blank.tag() == TAG_BOOL && !meta_blank.as_bool())
+        var eff_blank = mg_effective_blank(st.share(), summary.share()) && meta_not_false
+        var sum_ua = mg_num_f64(mg_gp(summary.share(), "updatedAt"))
+        var meta_lp = mg_gp(meta, "lastPromptAt")
+        var lp_f = 0.0d
+        if !is_nullable(meta_lp.share()) {
+            lp_f = mg_num_f64(meta_lp)
+        }
+        var max_ua = sum_ua
+        if lp_f > max_ua { max_ua = lp_f }
+        var row = mg_shallow_clone(summary)
+        row.set_str("blank", JsVal.of_bool(eff_blank))
+        row.set_str("updatedAt", JsVal.of_float(max_ua))
+        if title.tag() == TAG_STR && title.as_str().len() > 0 {
+            row.set_str("title", title)
+        }
+        if pvals.tag() != TAG_UNDEF {
+            row.set_str("projectionValues", pvals)
+        }
+        merged.arr_push(row)
+        i = i + 1
+    }
+    var fresh = flatten_lineage(merged)
+    var entry_cache = mg_gp(st.share(), "entryCache")
+    var items = JsVal.of_array()
+    var item_ids = JsVal.of_array()
+    var fn_len = fresh.arr_len()
+    i = 0
+    while i < fn_len {
+        var entry = fresh.arr_get(i)
+        var sid = mg_str(mg_gp(entry.share(), "sessionId"))
+        mg_set_add(item_ids.share(), sid.clone())
+        var prev = mg_map_get(entry_cache.share(), sid.clone())
+        var reuse = false
+        if prev.tag() != TAG_UNDEF {
+            var c1 = mg_same_opt_val(mg_gp(prev.share(), "updatedAt"), mg_gp(entry.share(), "updatedAt"))
+            var c2 = mg_same_opt_val(mg_gp(prev.share(), "running"), mg_gp(entry.share(), "running"))
+            var c3 = mg_same_opt_val(mg_gp(prev.share(), "blank"), mg_gp(entry.share(), "blank"))
+            var c4 = mg_same_opt_val(mg_gp(prev.share(), "parentSessionId"), mg_gp(entry.share(), "parentSessionId"))
+            var c5 = mg_same_opt_val(mg_gp(prev.share(), "cwd"), mg_gp(entry.share(), "cwd"))
+            var c6 = mg_same_opt_val(mg_gp(prev.share(), "origin"), mg_gp(entry.share(), "origin"))
+            var c7 = mg_same_opt_val(mg_gp(prev.share(), "title"), mg_gp(entry.share(), "title"))
+            var c8 = mg_same_opt_val(mg_gp(prev.share(), "depth"), mg_gp(entry.share(), "depth"))
+            var c9 = mg_same_opt_val(mg_gp(prev.share(), "formatStatus"), mg_gp(entry.share(), "formatStatus"))
+            var c10 = mg_gp(prev.share(), "projectionValues").same_ref(mg_gp(entry.share(), "projectionValues"))
+            reuse = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10
+        }
+        if reuse {
+            items.arr_push(prev)
+        } else {
+            mg_map_set(entry_cache.share(), sid, entry.share())
+            items.arr_push(entry)
+        }
+        i = i + 1
+    }
+    var ec_keys = mg_map_keys_copy(entry_cache.share())
+    i = 0
+    while i < ec_keys.len() {
+        var ek = ec_keys.get(i).clone()
+        if !mg_set_has(item_ids.share(), ek.clone()) {
+            mg_map_delete(entry_cache.share(), ek)
+        }
+        i = i + 1
+    }
+    var prev_items = mg_gp(st.share(), "itemsCache")
+    var same_order = items.arr_len() == prev_items.arr_len()
+    if same_order {
+        i = 0
+        while i < items.arr_len() {
+            var cur_it = items.arr_get(i)
+            if !cur_it.same_ref(prev_items.arr_get(i)) {
+                same_order = false
+                break
+            }
+            i = i + 1
+        }
+    }
+    if !same_order {
+        st.set_str("itemsCache", items)
+    }
+    var ploads = mg_gp(st.share(), "projectionLoads")
+    var pbs = JsVal.of_object()
+    var pk = mg_map_keys_copy(pstores.share())
+    i = 0
+    while i < pk.len() {
+        var sid = pk.get(i).clone()
+        var store = mg_map_get(pstores.share(), sid.clone())
+        var p_snap = JsVal.of_object()
+        p_snap.set_str("values", mg_call_0(mg_gp(store.share(), "values"), store))
+        p_snap.set_str("state", JsVal.of_str("idle"))
+        p_snap.set_str("error", JsVal.of_null())
+        var load = mg_map_get(ploads.share(), sid.clone())
+        if load.tag() != TAG_UNDEF {
+            p_snap.set_str("state", mg_gp(load.share(), "state"))
+            p_snap.set_str("error", mg_gp(load, "error"))
+        }
+        pbs.set_str(sid, p_snap)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("items", mg_gp(st.share(), "itemsCache"))
+    out.set_str("state", mg_gp(st.share(), "listState"))
+    out.set_str("phase", mg_gp(st.share(), "listPhase"))
+    out.set_str("error", mg_gp(st.share(), "listError"))
+    out.set_str("projectionsBySession", pbs)
+    return out
+}
+
+fn mg_refresh_projections(st JsVal, sid Str) JsVal {
+    var inflight = mg_gp(st.share(), "projectionInflight")
+    var existing = mg_map_get(inflight.share(), sid.clone())
+    if existing.tag() != TAG_UNDEF {
+        return mg_gp(existing, "promise")
+    }
+    var ploads = mg_gp(st.share(), "projectionLoads")
+    var cur_load = mg_map_get(ploads.share(), sid.clone())
+    if cur_load.tag() != TAG_UNDEF && mg_str(mg_gp(cur_load, "state")) == "ready" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var ctrl = create_abort_controller()
+    var sig = mg_gp(ctrl.share(), "signal")
+    var store = mg_projection_store(st.share(), sid.clone())
+    var init_vals = mg_call_0(mg_gp(store.share(), "values"), store.share())
+    var load_obj = JsVal.of_object()
+    load_obj.set_str("state", JsVal.of_str("loading"))
+    load_obj.set_str("error", JsVal.of_null())
+    mg_map_set(ploads, sid.clone(), load_obj)
+    mg_mark_dirty(st.share())
+
+    var pst = JsVal.of_object()
+    pst.set_str("st", st.share())
+    pst.set_str("sessionId", JsVal.of_str(sid.clone()))
+    pst.set_str("signal", sig.share())
+    pst.set_str("store", store)
+    pst.set_str("initialValues", init_vals)
+    var remote = mg_gp(st, "remote")
+    var sess_r = mg_gp(remote, "session")
+    var body = JsVal.of_object()
+    body.set_str("sessionId", JsVal.of_str(sid.clone()))
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = mg_call_2(mg_gp(sess_r.share(), "projections"), sess_r, body, sig)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        p = promise_reject(err)
+    }
+    var p2 = promise_then(promise_resolve(p), mg_mk_cb("rp_ok", pst.share()), mg_mk_cb("rp_err", pst.share()))
+    var op = promise_finally(p2, mg_mk_cb("rp_fin", pst))
+    var entry = JsVal.of_object()
+    entry.set_str("promise", op.share())
+    entry.set_str("controller", ctrl)
+    mg_map_set(inflight, sid, entry)
+    return op
+}
+
+fn mg_refresh_list(st JsVal) JsVal {
+    var existing = mg_gp(st.share(), "listInflight")
+    if existing.tag() != TAG_NULL {
+        return existing
+    }
+    st.set_str("listState", JsVal.of_str("loading"))
+    st.set_str("listError", JsVal.of_null())
+    var established = mg_gp(st.share(), "summaries")
+    var mutations = JsVal.of_array()
+    st.set_str("listMutations", mutations.share())
+    mg_mark_dirty(st.share())
+
+    var lst = JsVal.of_object()
+    lst.set_str("st", st.share())
+    lst.set_str("established", established)
+    lst.set_str("mutations", mutations)
+    var sess_r = mg_gp(mg_gp(st.share(), "remote"), "session")
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = mg_call_1(mg_gp(sess_r.share(), "list"), sess_r, JsVal.of_object())
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        p = promise_reject(err)
+    }
+    var p2 = promise_then(promise_resolve(p), mg_mk_cb("rl_ok", lst.share()), mg_mk_cb("rl_err", lst.share()))
+    var op = promise_finally(p2, mg_mk_cb("rl_fin", lst))
+    st.set_str("listInflight", op.share())
+    return op
+}
+
+fn mg_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "rebuild_list_snapshot" {
+        st.set_str("listSnapshotCache", mg_build_list_snapshot(st.share()))
+        return JsVal.of_undefined()
+    }
+    if op == "remove_disposal" {
+        mg_ref_set_remove(mg_gp(st.share(), "disposals"), mg_gp(st, "promise"))
+        return JsVal.of_undefined()
+    }
+    if op == "drain_disposals_next" {
+        return mg_drain_session_disposals(st)
+    }
+    if op == "proj_any" {
+        var inner = mg_gp(st.share(), "st")
+        var sid = mg_str(mg_gp(st.share(), "sessionId"))
+        var store = mg_gp(st, "store")
+        var vals = mg_call_0(mg_gp(store.share(), "values"), store)
+        var meta = mg_gp(vals, "sessionListMetadata")
+        var mb = mg_gp(meta, "blank")
+        if mb.tag() == TAG_BOOL && !mb.as_bool() {
+            var sess = mg_map_get(mg_gp(inner.share(), "sessions"), sid)
+            if sess.tag() != TAG_UNDEF {
+                var _hb = mg_call_1(mg_gp(sess.share(), "handleBlank"), sess, JsVal.of_bool(false))
+            }
+        }
+        mg_mark_dirty(inner)
+        return JsVal.of_undefined()
+    }
+    if op == "on_engaged" {
+        var engaged = mg_arg(args, 0)
+        if mg_bool(mg_gp(st.share(), "disposed")) {
+            return JsVal.of_undefined()
+        }
+        var sid = mg_str(mg_gp(engaged, "sessionId"))
+        var retained = mg_retained_ids(st.share(), mg_gp(st.share(), "summaries"))
+        if !mg_set_has(retained, sid.clone()) {
+            return JsVal.of_undefined()
+        }
+        var eng_set = mg_gp(st.share(), "engagedSessions")
+        if !mg_set_has(eng_set.share(), sid.clone()) {
+            mg_set_add(eng_set, sid.clone())
+            var mut_obj = JsVal.of_object()
+            mut_obj.set_str("kind", JsVal.of_str("engaged"))
+            mut_obj.set_str("sessionId", JsVal.of_str(sid.clone()))
+            mg_record_mutation(st.share(), mut_obj)
+        }
+        var sess = mg_map_get(mg_gp(st, "sessions"), sid)
+        if sess.tag() != TAG_UNDEF {
+            var _hb = mg_call_1(mg_gp(sess.share(), "handleBlank"), sess, JsVal.of_bool(false))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "resolveTarget" {
+        var target = mg_arg(args, 0)
+        var is_str = target.tag() == TAG_STR
+        var id = ""
+        var addr = JsVal.of_undefined()
+        if is_str {
+            id = target.as_str()
+            addr = mg_subagent_address(st.share(), id.clone())
+            var in_sess = mg_map_has(mg_gp(st.share(), "sessions"), id.clone())
+            var in_sum = mg_find_summary(mg_gp(st.share(), "summaries"), id.clone()).tag() != TAG_UNDEF
+            if !in_sess && !in_sum && addr.tag() == TAG_UNDEF {
+                throw_js_val(mg_make_err("sessions.retain: unknown session " + id))
+            }
+        } else {
+            id = mg_str(mg_gp(target.share(), "childSessionId"))
+            addr = target
+        }
+        if addr.tag() != TAG_UNDEF {
+            mg_map_set(mg_gp(st.share(), "addresses"), id.clone(), addr.share())
+        }
+        var sess = mg_map_get(mg_gp(st, "sessions"), id.clone())
+        if sess.tag() != TAG_UNDEF {
+            var _cs = mg_call_1(mg_gp(sess.share(), "configureSubagent"), sess, addr)
+        }
+        return JsVal.of_str(id)
+    }
+    if op == "subagentAddress" {
+        return mg_subagent_address(st, mg_str(mg_arg(args, 0)))
+    }
+    if op == "drop" {
+        var sid = mg_str(mg_arg(args, 0))
+        var expected = mg_arg(args, 1)
+        var sessions = mg_gp(st.share(), "sessions")
+        var cur = mg_map_get(sessions.share(), sid.clone())
+        if cur.tag() == TAG_UNDEF || !cur.same_ref(expected) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        mg_map_delete(sessions, sid.clone())
+        mg_map_delete(mg_gp(st.share(), "addresses"), sid.clone())
+        var ret = mg_retained_ids(st.share(), mg_gp(st.share(), "summaries"))
+        mg_prune_engagement(st.share(), sid, ret)
+        return mg_start_session_disposal(st, cur)
+    }
+    if op == "dispose" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        st.set_str("listMutations", JsVal.of_null())
+        st.set_str("listInflight", JsVal.of_null())
+        mg_map_clear(mg_gp(st.share(), "engagedSessions"))
+        var inflight = mg_gp(st.share(), "projectionInflight")
+        var r_promises = JsVal.of_array()
+        var ikeys = mg_map_keys_copy(inflight.share())
+        var i = 0
+        while i < ikeys.len() {
+            var rec = mg_map_get(inflight.share(), ikeys.get(i).clone())
+            var ctrl = mg_gp(rec.share(), "controller")
+            var _ab = mg_call_0(mg_gp(ctrl.share(), "abort"), ctrl)
+            r_promises.arr_push(mg_gp(rec, "promise"))
+            i = i + 1
+        }
+        mg_map_clear(inflight)
+        return promise_then(promise_all(r_promises), mg_mk_cb("dispose_after_reads", st), JsVal.of_undefined())
+    }
+    if op == "dispose_after_reads" {
+        var sessions = mg_gp(st.share(), "sessions")
+        var skeys = mg_map_keys_copy(sessions.share())
+        var list_s = JsVal.of_array()
+        var i = 0
+        while i < skeys.len() {
+            list_s.arr_push(mg_map_get(sessions.share(), skeys.get(i).clone()))
+            i = i + 1
+        }
+        mg_map_clear(sessions)
+        mg_map_clear(mg_gp(st.share(), "addresses"))
+        i = 0
+        while i < list_s.arr_len() {
+            var _d = mg_start_session_disposal(st.share(), list_s.arr_get(i))
+            i = i + 1
+        }
+        return mg_drain_session_disposals(st)
+    }
+    if op == "get" {
+        return mg_get_session(st, mg_str(mg_arg(args, 0)))
+    }
+    if op == "refreshProjections" {
+        return mg_refresh_projections(st, mg_str(mg_arg(args, 0)))
+    }
+    if op == "rp_ok" {
+        var sig = mg_gp(st.share(), "signal")
+        if mg_bool(mg_gp(sig, "aborted")) { return JsVal.of_undefined() }
+        var inner = mg_gp(st.share(), "st")
+        var sid = mg_str(mg_gp(st.share(), "sessionId"))
+        var store = mg_gp(st.share(), "store")
+        var init_vals = mg_gp(st, "initialValues")
+        var res = mg_arg(args, 0)
+        var ploads = mg_gp(inner.share(), "projectionLoads")
+        if mg_bool(mg_gp(res.share(), "ok")) {
+            var val = mg_gp(res, "value")
+            var next_state = "ready"
+            if val.tag() != TAG_NULL {
+                var kind_v = mg_gp(val.share(), "kind")
+                var kind = mg_str(kind_v.share())
+                if kind == "sequenced" {
+                    var b = JsVal.of_object()
+                    b.set_str("values", mg_gp(val.share(), "values"))
+                    b.set_str("asOfSeq", mg_seq_cursor(mg_gp(val, "asOfSeq")))
+                    var _s = mg_call_1(mg_gp(store.share(), "seed"), store, b)
+                } else if kind == "migration-required" {
+                    next_state = "migration-required"
+                    var _c = mg_call_1(mg_gp(store.share(), "applyCached"), store, mg_gp(val, "values"))
+                } else {
+                    assert_never(kind_v, JsVal.of_str("session projections result"))
+                }
+            } else {
+                var cur_vals = mg_call_0(mg_gp(store.share(), "values"), store.share())
+                if cur_vals.same_ref(init_vals) {
+                    var _cl = mg_call_0(mg_gp(store.share(), "clear"), store)
+                }
+            }
+            var lo = JsVal.of_object()
+            lo.set_str("state", JsVal.of_str(next_state))
+            lo.set_str("error", JsVal.of_null())
+            mg_map_set(ploads, sid, lo)
+        } else {
+            var lo = JsVal.of_object()
+            lo.set_str("state", JsVal.of_str("error"))
+            lo.set_str("error", mg_gp(res, "error"))
+            mg_map_set(ploads, sid, lo)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rp_err" {
+        var sig = mg_gp(st.share(), "signal")
+        if mg_bool(mg_gp(sig, "aborted")) { return JsVal.of_undefined() }
+        var err = mg_arg(args, 0)
+        if !is_remote_failure(err.share()) {
+            return promise_reject(err)
+        }
+        var inner = mg_gp(st.share(), "st")
+        var sid = mg_str(mg_gp(st, "sessionId"))
+        var lo = JsVal.of_object()
+        lo.set_str("state", JsVal.of_str("error"))
+        lo.set_str("error", err)
+        mg_map_set(mg_gp(inner, "projectionLoads"), sid, lo)
+        return JsVal.of_undefined()
+    }
+    if op == "rp_fin" {
+        var sig = mg_gp(st.share(), "signal")
+        if !mg_bool(mg_gp(sig, "aborted")) {
+            var inner = mg_gp(st.share(), "st")
+            var sid = mg_str(mg_gp(st, "sessionId"))
+            mg_map_delete(mg_gp(inner.share(), "projectionInflight"), sid)
+            mg_mark_dirty(inner)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "refreshList" {
+        return mg_refresh_list(st)
+    }
+    if op == "rl_ok" {
+        var inner = mg_gp(st.share(), "st")
+        var established = mg_gp(st.share(), "established")
+        var mutations = mg_gp(st, "mutations")
+        var cur_lm = mg_gp(inner.share(), "listMutations")
+        if !cur_lm.same_ref(mutations.share()) {
+            return JsVal.of_undefined()
+        }
+        var res = mg_arg(args, 0)
+        if !mg_bool(mg_gp(res.share(), "ok")) {
+            inner.set_str("listState", JsVal.of_str("error"))
+            inner.set_str("listError", mg_gp(res, "error"))
+            return JsVal.of_undefined()
+        }
+        var items = mg_gp(mg_gp(res, "value"), "items")
+        var baseline = JsVal.of_array()
+        if mg_str(mg_gp(inner.share(), "listPhase")) == "pending" {
+            var i = 0
+            while i < items.arr_len() {
+                baseline.arr_push(items.arr_get(i))
+                i = i + 1
+            }
+        } else {
+            baseline = merge_ordered_baseline(established, items.share(), mg_mk_cb("summary_key", JsVal.of_undefined()))
+        }
+        var removed_since = JsVal.of_array()
+        var mi = 0
+        while mi < mutations.arr_len() {
+            var m = mutations.arr_get(mi)
+            if mg_str(mg_gp(m.share(), "kind")) == "remove" {
+                mg_set_add(removed_since.share(), mg_str(mg_gp(m, "sessionId")))
+            }
+            mi = mi + 1
+        }
+        var eng_set = mg_gp(inner.share(), "engagedSessions")
+        var bi = 0
+        while bi < baseline.arr_len() {
+            var s = baseline.arr_get(bi)
+            var sid = mg_str(mg_gp(s.share(), "sessionId"))
+            if mg_bool(mg_gp(s, "running")) && !mg_set_has(removed_since.share(), sid.clone()) {
+                mg_set_add(eng_set.share(), sid)
+            }
+            bi = bi + 1
+        }
+        var next_sums = baseline
+        mi = 0
+        while mi < mutations.arr_len() {
+            next_sums = mg_apply_mutation(next_sums, mutations.arr_get(mi))
+            mi = mi + 1
+        }
+        inner.set_str("summaries", next_sums.share())
+        var retained = mg_retained_ids(inner.share(), next_sums.share())
+        var ecopy = JsVal.of_array()
+        var ei = 0
+        while ei < eng_set.arr_len() {
+            ecopy.arr_push(eng_set.arr_get(ei))
+            ei = ei + 1
+        }
+        ei = 0
+        while ei < ecopy.arr_len() {
+            mg_prune_engagement(inner.share(), mg_str(ecopy.arr_get(ei)), retained.share())
+            ei = ei + 1
+        }
+        inner.set_str("listState", JsVal.of_str("idle"))
+        inner.set_str("listPhase", JsVal.of_str("ready"))
+        var sessions = mg_gp(inner.share(), "sessions")
+        var si = 0
+        while si < next_sums.arr_len() {
+            var s = next_sums.arr_get(si)
+            var sid = mg_str(mg_gp(s.share(), "sessionId"))
+            var sess = mg_map_get(sessions.share(), sid)
+            if sess.tag() != TAG_UNDEF {
+                var eff = mg_effective_blank(inner.share(), s.share())
+                var _hb = mg_call_1(mg_gp(sess.share(), "handleBlank"), sess.share(), JsVal.of_bool(eff))
+                var _hr = mg_call_1(mg_gp(sess.share(), "handleRunning"), sess, mg_gp(s, "running"))
+            }
+            si = si + 1
+        }
+        var ii = 0
+        while ii < items.arr_len() {
+            var s = items.arr_get(ii)
+            var pblk = mg_gp(s.share(), "projections")
+            if pblk.tag() != TAG_UNDEF {
+                mg_apply_list_block(inner.share(), mg_str(mg_gp(s, "sessionId")), pblk)
+            }
+            ii = ii + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "summary_key" {
+        return mg_gp(mg_arg(args, 0), "sessionId")
+    }
+    if op == "rl_err" {
+        var err = mg_arg(args, 0)
+        if !is_remote_failure(err.share()) {
+            return promise_reject(err)
+        }
+        var inner = mg_gp(st.share(), "st")
+        var mutations = mg_gp(st, "mutations")
+        var cur_lm = mg_gp(inner.share(), "listMutations")
+        if !cur_lm.same_ref(mutations) {
+            return JsVal.of_undefined()
+        }
+        inner.set_str("listState", JsVal.of_str("error"))
+        inner.set_str("listError", err)
+        return JsVal.of_undefined()
+    }
+    if op == "rl_fin" {
+        var inner = mg_gp(st.share(), "st")
+        var mutations = mg_gp(st, "mutations")
+        var cur_lm = mg_gp(inner.share(), "listMutations")
+        if cur_lm.same_ref(mutations) {
+            inner.set_str("listMutations", JsVal.of_null())
+            inner.set_str("listInflight", JsVal.of_null())
+            mg_mark_dirty(inner)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "search" {
+        var query = mg_arg(args, 0)
+        var sig = mg_arg(args, 1)
+        var sess_r = mg_gp(mg_gp(st, "remote"), "session")
+        var body = JsVal.of_object()
+        body.set_str("query", query)
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = mg_call_2(mg_gp(sess_r.share(), "search"), sess_r, body, sig)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw { return promise_reject(err) }
+        return promise_then(promise_resolve(p), mg_mk_cb("search_ok", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "search_ok" {
+        var res = mg_arg(args, 0)
+        if !mg_bool(mg_gp(res.share(), "ok")) {
+            return res
+        }
+        var val = mg_gp(res, "value")
+        var src_items = mg_gp(val.share(), "items")
+        var items = JsVal.of_array()
+        var i = 0
+        while i < src_items.arr_len() {
+            items.arr_push(src_items.arr_get(i))
+            i = i + 1
+        }
+        var ov = JsVal.of_object()
+        ov.set_str("items", items)
+        ov.set_str("hasMore", mg_gp(val, "hasMore"))
+        var out = JsVal.of_object()
+        out.set_str("ok", JsVal.of_bool(true))
+        out.set_str("value", ov)
+        return out
+    }
+    if op == "create" {
+        var opts = mg_arg(args, 0)
+        if is_nullable(opts.share()) { opts = JsVal.of_object() }
+        var payload = JsVal.of_object()
+        var wid = mg_gp(opts.share(), "workspaceId")
+        var cwd = mg_gp(opts.share(), "cwd")
+        if wid.tag() != TAG_UNDEF {
+            payload.set_str("workspaceId", wid)
+        } else if cwd.tag() != TAG_UNDEF {
+            payload.set_str("cwd", cwd.share())
+        }
+        var osid = mg_gp(opts.share(), "sessionId")
+        if osid.tag() != TAG_UNDEF { payload.set_str("sessionId", osid) }
+        var ap = mg_gp(opts, "agentPreset")
+        if ap.tag() != TAG_UNDEF { payload.set_str("agentPreset", ap) }
+
+        var cst = JsVal.of_object()
+        cst.set_str("st", st.share())
+        cst.set_str("cwd", cwd)
+        var sess_r = mg_gp(mg_gp(st, "remote"), "session")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = mg_call_1(mg_gp(sess_r.share(), "create"), sess_r, payload)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw { return promise_reject(err) }
+        return promise_then(promise_resolve(p), mg_mk_cb("create_ok", cst), JsVal.of_undefined())
+    }
+    if op == "create_ok" {
+        var res = mg_arg(args, 0)
+        var inner = mg_gp(st.share(), "st")
+        var cwd = mg_gp(st, "cwd")
+        if mg_bool(mg_gp(res.share(), "ok")) {
+            var sum = JsVal.of_object()
+            sum.set_str("agentAvailable", JsVal.of_bool(true))
+            sum.set_str("sessionId", mg_gp(mg_gp(res.share(), "value"), "sessionId"))
+            sum.set_str("updatedAt", mgr_now())
+            sum.set_str("running", JsVal.of_bool(false))
+            sum.set_str("blank", JsVal.of_bool(true))
+            if cwd.tag() != TAG_UNDEF { sum.set_str("cwd", cwd) }
+            var mut_obj = JsVal.of_object()
+            mut_obj.set_str("kind", JsVal.of_str("placeholder"))
+            mut_obj.set_str("summary", sum)
+            mg_record_mutation(inner, mut_obj)
+        } else {
+            var pub_sid = mg_workspace_attach_sid(mg_gp(res.share(), "error"))
+            if pub_sid.tag() != TAG_UNDEF {
+                var sum = JsVal.of_object()
+                sum.set_str("agentAvailable", JsVal.of_bool(true))
+                sum.set_str("sessionId", pub_sid)
+                sum.set_str("updatedAt", mgr_now())
+                sum.set_str("running", JsVal.of_bool(false))
+                sum.set_str("blank", JsVal.of_bool(true))
+                var mut_obj = JsVal.of_object()
+                mut_obj.set_str("kind", JsVal.of_str("placeholder"))
+                mut_obj.set_str("summary", sum)
+                mg_record_mutation(inner, mut_obj)
+            }
+        }
+        return res
+    }
+    if op == "fork" {
+        var opts = mg_arg(args, 0)
+        var src_sid = mg_str(mg_gp(opts.share(), "sessionId"))
+        var src = mg_find_summary(mg_gp(st.share(), "summaries"), src_sid.clone())
+        var payload = JsVal.of_object()
+        payload.set_str("sessionId", JsVal.of_str(src_sid))
+        var at_seq = mg_gp(opts.share(), "atSeq")
+        if at_seq.tag() != TAG_UNDEF { payload.set_str("atSeq", at_seq) }
+        var allow_mig = mg_gp(opts, "allowMigration")
+        if allow_mig.tag() != TAG_UNDEF { payload.set_str("allowMigration", allow_mig) }
+        var fst = JsVal.of_object()
+        fst.set_str("st", st.share())
+        fst.set_str("sourceCwd", mg_gp(src, "cwd"))
+        var sess_r = mg_gp(mg_gp(st, "remote"), "session")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = mg_call_1(mg_gp(sess_r.share(), "fork"), sess_r, payload)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw { return promise_reject(err) }
+        return promise_then(promise_resolve(p), mg_mk_cb("fork_ok", fst), JsVal.of_undefined())
+    }
+    if op == "fork_ok" {
+        var res = mg_arg(args, 0)
+        var inner = mg_gp(st.share(), "st")
+        var src_cwd = mg_gp(st, "sourceCwd")
+        var child_id = JsVal.of_undefined()
+        if mg_bool(mg_gp(res.share(), "ok")) {
+            child_id = mg_gp(mg_gp(res.share(), "value"), "sessionId")
+        } else {
+            child_id = mg_workspace_attach_sid(mg_gp(res.share(), "error"))
+        }
+        if child_id.tag() != TAG_UNDEF {
+            var sum = JsVal.of_object()
+            sum.set_str("agentAvailable", JsVal.of_bool(true))
+            sum.set_str("sessionId", child_id)
+            sum.set_str("updatedAt", mgr_now())
+            sum.set_str("running", JsVal.of_bool(false))
+            sum.set_str("blank", JsVal.of_bool(true))
+            if src_cwd.tag() != TAG_UNDEF { sum.set_str("cwd", src_cwd) }
+            var mut_obj = JsVal.of_object()
+            mut_obj.set_str("kind", JsVal.of_str("placeholder"))
+            mut_obj.set_str("summary", sum)
+            mg_record_mutation(inner, mut_obj)
+        }
+        return res
+    }
+    if op == "rename" {
+        var sid = mg_arg(args, 0)
+        var title = mg_arg(args, 1)
+        var body = JsVal.of_object()
+        body.set_str("sessionId", sid.share())
+        body.set_str("title", title)
+        var rst = JsVal.of_object()
+        rst.set_str("st", st.share())
+        rst.set_str("sessionId", sid)
+        var sess_r = mg_gp(mg_gp(st, "remote"), "session")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = mg_call_1(mg_gp(sess_r.share(), "rename"), sess_r, body)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw { return promise_reject(err) }
+        return promise_then(promise_resolve(p), mg_mk_cb("rename_ok", rst), JsVal.of_undefined())
+    }
+    if op == "rename_ok" {
+        var res = mg_arg(args, 0)
+        if mg_bool(mg_gp(res.share(), "ok")) {
+            var val = mg_gp(res.share(), "value")
+            var store = mg_projection_store(mg_gp(st.share(), "st"), mg_str(mg_gp(st, "sessionId")))
+            var seq = session_seq(mg_gp(val.share(), "seq"))
+            var _a = mg_call_3(mg_gp(store.share(), "apply"), store, JsVal.of_str("title"), mg_gp(val, "title"), seq)
+        }
+        return res
+    }
+    if op == "subscribe" {
+        var notifier = mg_gp(st, "notifier")
+        return mg_call_1(mg_gp(notifier.share(), "subscribe"), notifier, mg_arg(args, 0))
+    }
+    if op == "getListSnapshot" {
+        var notifier = mg_gp(st.share(), "notifier")
+        var _f = mg_call_0(mg_gp(notifier.share(), "ensureFresh"), notifier)
+        return mg_gp(st, "listSnapshotCache")
+    }
+    if op == "projectionValues" {
+        var store = mg_map_get(mg_gp(st, "projectionStores"), mg_str(mg_arg(args, 0)))
+        if store.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+        return mg_call_0(mg_gp(store.share(), "values"), store)
+    }
+    if op == "handleControlFrame" {
+        var frame = mg_arg(args, 0)
+        if mg_str(mg_gp(frame.share(), "type")) == "baseline" {
+            var baseline = mg_gp(frame, "value")
+            var projs = mg_gp(baseline, "projections")
+            var pkeys = projs.own_enumerable_string_keys()
+            var i = 0
+            while i < pkeys.len() {
+                var sid = pkeys.get(i).clone()
+                var blk = mg_gp(projs.share(), sid.clone())
+                var store = mg_projection_store(st.share(), sid)
+                var seed_b = mg_shallow_clone(blk.share())
+                seed_b.set_str("asOfSeq", mg_seq_cursor(mg_gp(blk, "asOfSeq")))
+                var _s = mg_call_1(mg_gp(store.share(), "seed"), store, seed_b)
+                i = i + 1
+            }
+            mg_mark_dirty(st)
+            return JsVal.of_undefined()
+        }
+        var sid = mg_str(mg_gp(frame.share(), "sessionId"))
+        var store = mg_projection_store(st.share(), sid)
+        var seq = session_seq(mg_gp(frame.share(), "seq"))
+        var changes = mg_gp(frame, "changes")
+        var ci = 0
+        while ci < changes.arr_len() {
+            var ch = changes.arr_get(ci)
+            var _a = mg_call_3(mg_gp(store.share(), "apply"), store.share(), mg_gp(ch.share(), "key"), mg_gp(ch, "val"), seq.share())
+            ci = ci + 1
+        }
+        mg_mark_dirty(st)
+        return JsVal.of_undefined()
+    }
+    if op == "handleSessionAdded" {
+        var summary = mg_arg(args, 0)
+        var mut_obj = JsVal.of_object()
+        mut_obj.set_str("kind", JsVal.of_str("upsert"))
+        mut_obj.set_str("summary", summary.share())
+        mg_record_mutation(st.share(), mut_obj)
+        var sid = mg_str(mg_gp(summary.share(), "sessionId"))
+        if !mg_bool(mg_gp(st.share(), "disposed")) && mg_bool(mg_gp(summary.share(), "running")) {
+            mg_set_add(mg_gp(st.share(), "engagedSessions"), sid.clone())
+        }
+        var sess = mg_map_get(mg_gp(st.share(), "sessions"), sid.clone())
+        if sess.tag() != TAG_UNDEF {
+            var eff = mg_effective_blank(st.share(), summary.share())
+            var _hb = mg_call_1(mg_gp(sess.share(), "handleBlank"), sess, JsVal.of_bool(eff))
+        }
+        var pblk = mg_gp(summary, "projections")
+        if pblk.tag() != TAG_UNDEF {
+            mg_apply_list_block(st, sid, pblk)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "handleSessionRemoved" {
+        var sid = mg_str(mg_arg(args, 0))
+        var has_addr = mg_subagent_address(st.share(), sid.clone()).tag() != TAG_UNDEF
+        var sum = mg_find_summary(mg_gp(st.share(), "summaries"), sid.clone())
+        var is_sub_sum = sum.tag() != TAG_UNDEF && mg_str(mg_gp(sum, "origin")) == "subagent"
+        var durable_sub = has_addr || is_sub_sum
+        var mut_obj = JsVal.of_object()
+        if durable_sub {
+            mut_obj.set_str("kind", JsVal.of_str("status"))
+            mut_obj.set_str("sessionId", JsVal.of_str(sid.clone()))
+            mut_obj.set_str("running", JsVal.of_bool(false))
+            mut_obj.set_str("agentAvailable", JsVal.of_bool(false))
+        } else {
+            mut_obj.set_str("kind", JsVal.of_str("remove"))
+            mut_obj.set_str("sessionId", JsVal.of_str(sid.clone()))
+        }
+        mg_record_mutation(st.share(), mut_obj)
+        var sess = mg_map_get(mg_gp(st.share(), "sessions"), sid.clone())
+        if sess.tag() != TAG_UNDEF {
+            if durable_sub {
+                var _hr = mg_call_1(mg_gp(sess.share(), "handleRunning"), sess, JsVal.of_bool(false))
+            } else {
+                var _hrm = mg_call_0(mg_gp(sess.share(), "handleRemoved"), sess)
+            }
+        }
+        var pstores = mg_gp(st.share(), "projectionStores")
+        var store = mg_map_get(pstores.share(), sid.clone())
+        var cat_len = 0
+        if store.tag() != TAG_UNDEF {
+            var cat = mg_gp(mg_call_0(mg_gp(store.share(), "values"), store), "subagentCatalog")
+            if cat.tag() == TAG_ARRAY { cat_len = cat.arr_len() }
+        }
+        if !durable_sub && cat_len == 0 {
+            mg_map_delete(pstores, sid.clone())
+        }
+        var ret = mg_retained_ids(st.share(), mg_gp(st.share(), "summaries"))
+        mg_prune_engagement(st.share(), sid.clone(), ret)
+        var inflight = mg_gp(st.share(), "projectionInflight")
+        var inf = mg_map_get(inflight.share(), sid.clone())
+        if inf.tag() != TAG_UNDEF {
+            var ctrl = mg_gp(inf, "controller")
+            var _ab = mg_call_0(mg_gp(ctrl.share(), "abort"), ctrl)
+        }
+        mg_map_delete(inflight, sid.clone())
+        mg_map_delete(mg_gp(st, "projectionLoads"), sid)
+        return JsVal.of_undefined()
+    }
+    if op == "handleSessionStatus" {
+        var sid = mg_str(mg_arg(args, 0))
+        var running = mg_bool(mg_arg(args, 1))
+        if !mg_bool(mg_gp(st.share(), "disposed")) && running {
+            mg_set_add(mg_gp(st.share(), "engagedSessions"), sid.clone())
+        }
+        var mut_obj = JsVal.of_object()
+        mut_obj.set_str("kind", JsVal.of_str("status"))
+        mut_obj.set_str("sessionId", JsVal.of_str(sid.clone()))
+        mut_obj.set_str("running", JsVal.of_bool(running))
+        mut_obj.set_str("agentAvailable", JsVal.of_bool(true))
+        mg_record_mutation(st.share(), mut_obj)
+        var sess = mg_map_get(mg_gp(st, "sessions"), sid)
+        if sess.tag() != TAG_UNDEF {
+            var _hr = mg_call_1(mg_gp(sess.share(), "handleRunning"), sess, JsVal.of_bool(running))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "handleSessionActivity" {
+        var mut_obj = JsVal.of_object()
+        mut_obj.set_str("kind", JsVal.of_str("activity"))
+        mut_obj.set_str("sessionId", mg_arg(args, 0))
+        mut_obj.set_str("updatedAt", mg_arg(args, 1))
+        mg_record_mutation(st, mut_obj)
+        return JsVal.of_undefined()
+    }
+    if op == "handleSessionError" {
+        var sid = mg_str(mg_arg(args, 0))
+        var sess = mg_map_get(mg_gp(st, "sessions"), sid)
+        if sess.tag() != TAG_UNDEF {
+            var _he = mg_call_1(mg_gp(sess.share(), "handleAgentError"), sess, mg_arg(args, 1))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "handleConnected" {
+        var pstores = mg_gp(st.share(), "projectionStores")
+        var pkeys = mg_map_keys_copy(pstores.share())
+        var i = 0
+        while i < pkeys.len() {
+            var store = mg_map_get(pstores.share(), pkeys.get(i).clone())
+            var _cl = mg_call_0(mg_gp(store.share(), "clear"), store)
+            i = i + 1
+        }
+        st.set_str("listMutations", JsVal.of_null())
+        st.set_str("listInflight", JsVal.of_null())
+        var _rl = mg_refresh_list(st.share())
+        var parents = JsVal.of_array()
+        var ploads = mg_gp(st.share(), "projectionLoads")
+        var plkeys = mg_map_keys_copy(ploads.share())
+        i = 0
+        while i < plkeys.len() {
+            mg_set_add(parents.share(), plkeys.get(i).clone())
+            i = i + 1
+        }
+        var addrs = mg_gp(st.share(), "addresses")
+        var skeys = mg_map_keys_copy(mg_gp(st.share(), "sessions"))
+        i = 0
+        while i < skeys.len() {
+            var addr = mg_map_get(addrs.share(), skeys.get(i).clone())
+            if addr.tag() != TAG_UNDEF {
+                mg_set_add(parents.share(), mg_str(mg_gp(addr, "parentSessionId")))
+            }
+            i = i + 1
+        }
+        var inflight = mg_gp(st.share(), "projectionInflight")
+        var ikeys = mg_map_keys_copy(inflight.share())
+        i = 0
+        while i < ikeys.len() {
+            var rec = mg_map_get(inflight.share(), ikeys.get(i).clone())
+            var ctrl = mg_gp(rec, "controller")
+            var _ab = mg_call_0(mg_gp(ctrl.share(), "abort"), ctrl)
+            i = i + 1
+        }
+        mg_map_clear(inflight)
+        mg_map_clear(ploads)
+        i = 0
+        while i < parents.arr_len() {
+            var _rp = mg_refresh_projections(st.share(), mg_str(parents.arr_get(i)))
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type MgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mg_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mg_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), MgCb { op: op, st: st })
+}
+
+/// Construct a `SessionManager` instance (`new SessionManager(remote)`).
+pub fn create_session_manager(remote JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("remote", remote)
+    st.set_str("sessions", JsVal.of_array())
+    st.set_str("sessionDisposals", JsVal.of_array())
+    st.set_str("engagedSessions", JsVal.of_array())
+    st.set_str("disposed", JsVal.of_bool(false))
+    st.set_str("projectionStores", JsVal.of_array())
+    st.set_str("summaries", JsVal.of_array())
+    st.set_str("listState", JsVal.of_str("idle"))
+    st.set_str("listPhase", JsVal.of_str("pending"))
+    st.set_str("listError", JsVal.of_null())
+    st.set_str("listInflight", JsVal.of_null())
+    st.set_str("listMutations", JsVal.of_null())
+    st.set_str("addresses", JsVal.of_array())
+    st.set_str("projectionLoads", JsVal.of_array())
+    st.set_str("projectionInflight", JsVal.of_array())
+    st.set_str("entryCache", JsVal.of_array())
+    st.set_str("itemsCache", JsVal.of_array())
+    st.set_str("listSnapshotCache", JsVal.of_undefined())
+
+    var notifier = create_notifier(mg_mk_cb("rebuild_list_snapshot", st.share()))
+    st.set_str("notifier", notifier)
+    st.set_str("listSnapshotCache", mg_build_list_snapshot(st.share()))
+
+    var obj = JsVal.of_object()
+    obj.set_str("resolveTarget", mg_mk_cb("resolveTarget", st.share()))
+    obj.set_str("subagentAddress", mg_mk_cb("subagentAddress", st.share()))
+    obj.set_str("drop", mg_mk_cb("drop", st.share()))
+    obj.set_str("dispose", mg_mk_cb("dispose", st.share()))
+    obj.set_str("get", mg_mk_cb("get", st.share()))
+    obj.set_str("refreshProjections", mg_mk_cb("refreshProjections", st.share()))
+    obj.set_str("refreshList", mg_mk_cb("refreshList", st.share()))
+    obj.set_str("search", mg_mk_cb("search", st.share()))
+    obj.set_str("create", mg_mk_cb("create", st.share()))
+    obj.set_str("fork", mg_mk_cb("fork", st.share()))
+    obj.set_str("rename", mg_mk_cb("rename", st.share()))
+    obj.set_str("subscribe", mg_mk_cb("subscribe", st.share()))
+    obj.set_str("getListSnapshot", mg_mk_cb("getListSnapshot", st.share()))
+    obj.set_str("projectionValues", mg_mk_cb("projectionValues", st.share()))
+    obj.set_str("handleControlFrame", mg_mk_cb("handleControlFrame", st.share()))
+    obj.set_str("handleSessionAdded", mg_mk_cb("handleSessionAdded", st.share()))
+    obj.set_str("handleSessionRemoved", mg_mk_cb("handleSessionRemoved", st.share()))
+    obj.set_str("handleSessionStatus", mg_mk_cb("handleSessionStatus", st.share()))
+    obj.set_str("handleSessionActivity", mg_mk_cb("handleSessionActivity", st.share()))
+    obj.set_str("handleSessionError", mg_mk_cb("handleSessionError", st.share()))
+    obj.set_str("handleConnected", mg_mk_cb("handleConnected", st))
+    return obj
+}
