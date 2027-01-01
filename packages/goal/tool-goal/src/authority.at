@@ -1,0 +1,158 @@
+// Pure Auto `@deepseek-ai/dsh-tool-goal/authority` mirrored from
+// `packages/goal/tool-goal/src/authority.ts`
+// (blob 034c5c3a098e4765c773403f5f7be36a13cbc6c2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use dsh_llm.error.js_new_harness_error
+
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 8
+
+pub fn tg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+pub fn tg_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+pub fn tg_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+pub fn tg_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+pub fn tg_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tg_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn tg_num(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn tg_reject(message Str, code Str) void {
+    throw_js_val(js_new_harness_error(message, code, JsVal.of_undefined()))
+}
+
+/// Resolve and authenticate the calling agent and its open-turn driver boundary.
+pub fn goal_tool_execution(ctx_js JsVal, exec JsVal) JsVal {
+    var agent = tg_gp(exec, "agent")
+    if agent.tag() != TAG_OBJECT {
+        tg_reject("goal tools require a calling agent", "GOAL_TOOL_AGENT_REQUIRED")
+    }
+    var agents = tg_gp(ctx_js, "agents")
+    var live = tg_call_1(tg_gp(agents.share(), "get"), agents.share(), tg_gp(agent.share(), "id"))
+    var ci = tg_call_0(tg_gp(agents.share(), "currentInitiator"), agents.share())
+    if !(js_strict_equal(live, agent.share())) || tg_str(tg_gp(agent.share(), "status")) != "running" || !(js_strict_equal(ci, agent.share())) {
+        tg_reject("goal tools require the exact live calling agent inside its active driver", "GOAL_TOOL_DRIVER_REQUIRED")
+    }
+    var session = tg_gp(agent.share(), "session")
+    var events = tg_call_0(tg_gp(session.share(), "snapshotEvents"), session.share())
+    var boundary = tg_call_1(tg_gp(agents.share(), "turnBoundaryOf"), agents, session)
+    var start_seq = tg_gp(boundary, "openTurnStartSeq")
+    if start_seq.tag() == 0 || start_seq.tag() == TAG_NULL {
+        tg_reject("goal tools require an open model turn", "GOAL_TOOL_DRIVER_REQUIRED")
+    }
+    var out = JsVal.of_object()
+    out.set_str("agent", agent)
+    out.set_str("events", events)
+    out.set_str("openTurnStartSeq", start_seq)
+    return out
+}
+
+fn tg_has_direct_human_input(ctx_js JsVal, execution JsVal) bool {
+    var agent = tg_gp(execution.share(), "agent")
+    var agents = tg_gp(ctx_js, "agents")
+    var live = tg_call_1(tg_gp(agents.share(), "get"), agents, tg_gp(agent.share(), "id"))
+    if !(js_strict_equal(live, agent.share())) { return false }
+    var origin = tg_str(tg_gp(tg_gp(tg_gp(agent, "session"), "header"), "origin"))
+    if origin == "subagent" { return false }
+    var events = tg_gp(execution.share(), "events")
+    if events.tag() != TAG_ARRAY { return false }
+    var seq = tg_num(tg_gp(execution, "openTurnStartSeq")) + 1
+    while seq < events.arr_len() {
+        var ev = events.arr_get(seq)
+        if ev.tag() == TAG_OBJECT && tg_str(tg_gp(ev.share(), "type")) == "user/message" {
+            var sk = tg_str(tg_gp(tg_gp(tg_gp(ev, "data"), "source"), "kind"))
+            if sk == "user" { return true }
+        }
+        seq = seq + 1
+    }
+    return false
+}
+
+fn tg_is_matching_goal_round(execution JsVal, goal JsVal) bool {
+    var events = tg_gp(execution.share(), "events")
+    if events.tag() != TAG_ARRAY { return false }
+    var gid = tg_gp(goal.share(), "id")
+    var grev = tg_num(tg_gp(goal.share(), "revision"))
+    var ground = tg_num(tg_gp(goal, "roundsStarted"))
+    var seq = tg_num(tg_gp(execution, "openTurnStartSeq")) + 1
+    while seq < events.arr_len() {
+        var ev = events.arr_get(seq)
+        if ev.tag() == TAG_OBJECT && tg_str(tg_gp(ev.share(), "type")) == "user/message" {
+            var src = tg_gp(tg_gp(ev, "data"), "source")
+            if tg_str(tg_gp(src.share(), "kind")) == "goal" {
+                if js_strict_equal(tg_gp(src.share(), "goalId"), gid.share()) && tg_num(tg_gp(src.share(), "revision")) == grev && tg_num(tg_gp(src, "round")) == ground {
+                    return true
+                }
+            }
+        }
+        seq = seq + 1
+    }
+    return false
+}
+
+/// Require authority originating in a human message accepted by a runtime root.
+pub fn require_direct_human(ctx_js JsVal, execution JsVal) void {
+    if tg_has_direct_human_input(ctx_js, execution) { return }
+    tg_reject("this goal operation requires a direct human turn on a top-level agent", "GOAL_TOOL_AUTHORITY_REQUIRED")
+}
+
+/// Resolve completion authority from either direct human input or the exact goal round.
+pub fn completion_authority(ctx_js JsVal, execution JsVal) JsVal {
+    if tg_has_direct_human_input(ctx_js.share(), execution.share()) {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("direct-human"))
+        return out
+    }
+    var goals = tg_gp(ctx_js, "goals")
+    var goal = tg_call_1(tg_gp(goals.share(), "get"), goals, tg_gp(execution.share(), "agent"))
+    if goal.tag() == TAG_OBJECT && tg_is_matching_goal_round(execution, goal.share()) {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("goal-round"))
+        out.set_str("goal", goal)
+        return out
+    }
+    tg_reject("complete and blocked require a direct human turn or the current goal round", "GOAL_TOOL_AUTHORITY_REQUIRED")
+    return JsVal.of_undefined()
+}

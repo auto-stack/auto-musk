@@ -1,0 +1,284 @@
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_tool_goal.index.PLUGIN_NAME
+use dsh_tool_goal.index.apply
+use dsh_tool_goal.index.inject_services
+use dsh_tool_goal.wrapup.render_wrapup_context
+use schemastery.index.js_json_stringify
+
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "order" { return JsVal.of_int(100) }
+    if op == "section" {
+        st.set_str("section", sp_arg(args, 0))
+        return register_js_function("ds", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: JsVal.of_undefined() })
+    }
+    if op == "register" {
+        var tool = sp_arg(args, 0)
+        gp(st, "tools").set_str(gp(tool.share(), "name").as_str(), tool)
+        return register_js_function("dt", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: JsVal.of_undefined() })
+    }
+    if op == "ag_get" { return gp(st, "agent") }
+    if op == "ag_ci" { return gp(st, "agent") }
+    if op == "ag_tb" {
+        var o = JsVal.of_object()
+        o.set_str("openTurnStartSeq", JsVal.of_int(0))
+        return o
+    }
+    if op == "snap" { return gp(st, "events") }
+    if op == "g_get" { return gp(st, "goal") }
+    if op == "g_create" {
+        var req = sp_arg(args, 1)
+        var g = JsVal.of_object()
+        g.set_str("id", JsVal.of_str("g1"))
+        g.set_str("revision", JsVal.of_int(1))
+        g.set_str("objective", gp(req.share(), "objective"))
+        g.set_str("phase", JsVal.of_str("active"))
+        g.set_str("roundsStarted", JsVal.of_int(0))
+        var mr = gp(req, "maxGoalRounds")
+        if mr.tag() == 0 { mr = JsVal.of_int(5) }
+        g.set_str("maxGoalRounds", mr)
+        g.set_str("activation", JsVal.of_str("armed"))
+        st.set_str("goal", g.share())
+        return g
+    }
+    if op == "g_complete" {
+        var g = gp(st, "goal")
+        g.set_str("phase", JsVal.of_str("complete"))
+        g.set_str("activation", JsVal.of_str("disarmed"))
+        return g
+    }
+    if op == "defer" {
+        gp(st, "deferred").arr_push(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "cap_ok" {
+        gp(st, "res").set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "cap_err" {
+        gp(st, "res").set_str("err", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_harness(src_obj JsVal, rounds_started int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("tools", JsVal.of_object())
+    st.set_str("deferred", JsVal.of_array())
+    st.set_str("goal", JsVal.of_undefined())
+
+    var turn = JsVal.of_object()
+    turn.set_str("type", JsVal.of_str("turn/start"))
+    var data = JsVal.of_object()
+    data.set_str("source", src_obj)
+    var um = JsVal.of_object()
+    um.set_str("type", JsVal.of_str("user/message"))
+    um.set_str("data", data)
+    var events = JsVal.of_array()
+    events.arr_push(turn)
+    events.arr_push(um)
+    st.set_str("events", events)
+
+    var hdr = JsVal.of_object()
+    hdr.set_str("origin", JsVal.of_str("root"))
+    var sess = JsVal.of_object()
+    sess.set_str("header", hdr)
+    sess.set_str("snapshotEvents", register_js_function("sn", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "snap", st: st.share() }))
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("a1"))
+    agent.set_str("status", JsVal.of_str("running"))
+    agent.set_str("session", sess)
+    st.set_str("agent", agent.share())
+
+    var sp = JsVal.of_object()
+    sp.set_str("getSectionOrder", register_js_function("ord", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "order", st: st.share() }))
+    sp.set_str("section", register_js_function("sec", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "section", st: st.share() }))
+    var tools = JsVal.of_object()
+    tools.set_str("register", register_js_function("reg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "register", st: st.share() }))
+    var agents = JsVal.of_object()
+    agents.set_str("get", register_js_function("agg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "ag_get", st: st.share() }))
+    agents.set_str("currentInitiator", register_js_function("agci", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "ag_ci", st: st.share() }))
+    agents.set_str("turnBoundaryOf", register_js_function("agtb", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "ag_tb", st: st.share() }))
+    var goals = JsVal.of_object()
+    goals.set_str("get", register_js_function("gg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "g_get", st: st.share() }))
+    goals.set_str("create", register_js_function("gc", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "g_create", st: st.share() }))
+    goals.set_str("complete", register_js_function("gcm", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "g_complete", st: st.share() }))
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("systemPrompt", sp)
+    ctx.set_str("tools", tools)
+    ctx.set_str("agents", agents)
+    ctx.set_str("goals", goals)
+    st.set_str("ctx", ctx)
+
+    var exec = JsVal.of_object()
+    exec.set_str("agent", agent)
+    exec.set_str("deferContext", register_js_function("dc", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "defer", st: st.share() }))
+    st.set_str("exec", exec)
+    st.set_str("roundsStarted", JsVal.of_int(rounds_started))
+    return st
+}
+
+fn call_tool_raw(h JsVal, name Str, args JsVal) JsVal {
+    var tool = gp(gp(h.share(), "tools"), name)
+    var cap = JsVal.of_object()
+    cap.set_str("res", JsVal.of_object())
+    var a = List<JsVal>.new()
+    a.push(args.move)
+    a.push(gp(h, "exec"))
+    var caught = ""
+    var p = JsVal.of_undefined()
+    try { p = proxy_apply(gp(tool, "execute"), JsVal.of_undefined(), a) } catch m { caught = m }
+    if caught != "" {
+        gp(cap.share(), "res").set_str("err", take_thrown_val(caught))
+        return gp(cap, "res")
+    }
+    var _q = promise_then(
+        p,
+        register_js_function("ok", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "cap_ok", st: cap.share() }),
+        register_js_function("er", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "cap_err", st: cap.share() }),
+    )
+    drain_microtasks()
+    return gp(cap, "res")
+}
+
+fn call_tool(h JsVal, name Str, args JsVal) JsVal {
+    return gp(call_tool_raw(h, name, args), "val")
+}
+
+fn case_1_wrapup_and_metadata() void {
+    var w_ok = render_wrapup_context("Ship v1", JsVal.of_undefined())
+    var w_blk = render_wrapup_context("Ship v1", JsVal.of_str("missing key"))
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var h = make_harness(src, 0)
+    var cfg = JsVal.of_object()
+    cfg.set_str("blockedAfterConsecutiveRounds", JsVal.of_int(4))
+    var _d = apply(gp(h.share(), "ctx"), cfg)
+    var inj = inject_services()
+    var inj_arr = JsVal.of_array()
+    var i = 0
+    while i < inj.len() { inj_arr.arr_push(JsVal.of_str(inj.get(i).clone())); i = i + 1 }
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_wrapup_and_metadata"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("wrapup_and_metadata"))
+    tr.set_str("pluginName", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("inject", inj_arr)
+    tr.set_str("guidance", gp(gp(h, "section"), "text"))
+    tr.set_str("wrapComplete", gp(w_ok.arr_get(0), "text"))
+    tr.set_str("wrapBlocked", gp(w_blk.arr_get(0), "text"))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_1_wrapup_and_metadata")
+}
+
+fn case_2_create_and_get_goal() void {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var h = make_harness(src, 0)
+    var _d = apply(gp(h.share(), "ctx"), JsVal.of_object())
+    var empty = call_tool(h.share(), "get_goal", JsVal.of_object())
+    var cargs = JsVal.of_object()
+    cargs.set_str("objective", JsVal.of_str("Ship tool-goal"))
+    cargs.set_str("max_goal_rounds", JsVal.of_int(6))
+    var created = call_tool(h.share(), "create_goal", cargs)
+    var got = call_tool(h, "get_goal", JsVal.of_object())
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_create_and_get_goal"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("create_and_get_goal"))
+    tr.set_str("empty", empty)
+    tr.set_str("created", created)
+    tr.set_str("got", got)
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_2_create_and_get_goal")
+}
+
+fn case_3_goal_round_complete_and_threshold() void {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("goal"))
+    src.set_str("goalId", JsVal.of_str("g1"))
+    src.set_str("revision", JsVal.of_int(1))
+    src.set_str("round", JsVal.of_int(2))
+    var h = make_harness(src, 2)
+    var g = JsVal.of_object()
+    g.set_str("id", JsVal.of_str("g1"))
+    g.set_str("revision", JsVal.of_int(1))
+    g.set_str("objective", JsVal.of_str("Verify threshold"))
+    g.set_str("phase", JsVal.of_str("active"))
+    g.set_str("roundsStarted", JsVal.of_int(2))
+    g.set_str("maxGoalRounds", JsVal.of_int(5))
+    g.set_str("activation", JsVal.of_str("armed"))
+    h.set_str("goal", g)
+    var cfg = JsVal.of_object()
+    cfg.set_str("blockedAfterConsecutiveRounds", JsVal.of_int(3))
+    var _d = apply(gp(h.share(), "ctx"), cfg)
+
+    var blk_args = JsVal.of_object()
+    blk_args.set_str("goal_id", JsVal.of_str("g1"))
+    blk_args.set_str("revision", JsVal.of_int(1))
+    blk_args.set_str("action", JsVal.of_str("blocked"))
+    blk_args.set_str("blocked_reason", JsVal.of_str("stuck"))
+    var blk_res = call_tool_raw(h.share(), "update_goal", blk_args)
+    var blk_code = ""
+    var blk_err = gp(blk_res, "err")
+    if blk_err.tag() == TAG_OBJECT { blk_code = gp(blk_err, "code").as_str() }
+
+    var cmp_args = JsVal.of_object()
+    cmp_args.set_str("goal_id", JsVal.of_str("g1"))
+    cmp_args.set_str("revision", JsVal.of_int(1))
+    cmp_args.set_str("action", JsVal.of_str("complete"))
+    var done = call_tool(h.share(), "update_goal", cmp_args)
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_goal_round_complete_and_threshold"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("goal_round_complete_and_threshold"))
+    tr.set_str("blockedCode", JsVal.of_str(blk_code))
+    tr.set_str("donePhase", gp(gp(done, "goal"), "phase"))
+    tr.set_str("deferredCount", JsVal.of_int(gp(h, "deferred").arr_len()))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_3_goal_round_complete_and_threshold")
+}
+
+fn main() void {
+    case_1_wrapup_and_metadata()
+    case_2_create_and_get_goal()
+    case_3_goal_round_complete_and_threshold()
+    print("ALL_SPEC_PASS|3")
+}

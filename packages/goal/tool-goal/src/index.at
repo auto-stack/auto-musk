@@ -1,0 +1,533 @@
+// Pure Auto `@deepseek-ai/dsh-tool-goal` mirrored from
+// `packages/goal/tool-goal/src/index.ts`
+// (blob c7a4fb1cfe5b7bceaa391fdc2b7a1977e4960818) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Reuses pure Auto `dsh_llm`, `dsh_goal`, and `dsh_tools`.
+
+use authority.completion_authority
+use authority.goal_tool_execution
+use authority.require_direct_human
+use authority.tg_call_0
+use authority.tg_call_1
+use authority.tg_call_2
+use authority.tg_call_3
+use authority.tg_gp
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.misc.js_strict_equal
+use dsh_goal.runtime.goal_id
+use dsh_llm.error.js_new_harness_error
+use dsh_llm.message.bound_context_summary
+use dsh_llm.message.create_user_message
+use dsh_tools.schema.define_tool
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use wrapup.render_wrapup_context
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+pub const PLUGIN_NAME Str = "tool-goal"
+
+const GET_DESCRIPTION Str = "Read the current session goal, including the id and revision that update_goal requires."
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("agents")
+    out.push("goals")
+    out.push("tools")
+    out.push("systemPrompt")
+    return out
+}
+
+/// Schemastery config for the goal-tool policy.
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("blockedAfterConsecutiveRounds", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(3)).raw)
+    return schema_object(dict)
+}
+
+fn tg_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn tg_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12
+}
+
+fn tg_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && tg_is_ws(s.char_at(lo).to_codepoint()) { lo = lo + 1 }
+    var hi = n
+    while hi > lo && tg_is_ws(s.char_at(hi - 1).to_codepoint()) { hi = hi - 1 }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn tg_is_safe_pos_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() >= 1 }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        var i = f.to(i64)
+        return f >= 1.0d && f <= 9007199254740991.0d && i.to(f64) == f
+    }
+    return false
+}
+
+fn tg_as_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn tg_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn tg_guidance(blocked_after int) Str {
+    var s = "create_goal may infer goal intent from a direct human request in any language. "
+    s = s + "After session resume or fork, an active goal is disarmed: when "
+    s = s + "a human asks to continue or resume in any wording or language, use update_goal action "
+    s = s + "resume to rearm it. Mark complete only when the objective is actually achieved. Mark "
+    s = s + "blocked only after the same blocking condition persists for at least " + blocked_after.to(Str) + " "
+    s = s + "consecutive goal rounds, and report that concrete condition in blocked_reason; difficulty, uncertainty, "
+    s = s + "or useful remaining work is not blocked."
+    return s
+}
+
+fn tg_create_description() Str {
+    var s = "Create a persisted goal that keeps this session working across automatic continuation rounds. "
+    s = s + "Use it when the direct human request is a long-running objective, even if the user did not say \"goal\"; "
+    s = s + "not for single-turn work."
+    return s
+}
+
+fn tg_resolve_blocked_after(config JsVal) int {
+    var raw = tg_gp(config, "blockedAfterConsecutiveRounds")
+    if raw.tag() == TAG_UNDEF { return 3 }
+    if !(tg_is_safe_pos_int(raw.share())) {
+        throw_plain_error("TypeError", "blockedAfterConsecutiveRounds must be a positive safe integer")
+    }
+    return tg_as_int(raw)
+}
+
+fn tg_has_text(v JsVal) bool {
+    return v.tag() == TAG_STR && v.as_str().len() > 0
+}
+
+fn tg_has_round_cap(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() != 0 }
+    if v.tag() == TAG_FLOAT { return v.as_f64() != 0.0d }
+    return false
+}
+
+fn tg_goal_ref(gid_v JsVal, rev_v JsVal) JsVal {
+    var gid = tg_str(gid_v)
+    if gid.len() == 0 || gid != tg_trim(gid.clone()) || !(tg_is_safe_pos_int(rev_v.share())) {
+        throw_js_val(js_new_harness_error("goal_id must be non-empty and revision must be a positive safe integer", "GOAL_TOOL_INVALID_UPDATE", JsVal.of_undefined()))
+    }
+    var r = JsVal.of_object()
+    r.set_str("id", JsVal.of_str(goal_id(gid)))
+    r.set_str("revision", JsVal.of_int(tg_as_int(rev_v)))
+    return r
+}
+
+fn tg_goal_value(goal JsVal) JsVal {
+    var out = JsVal.of_object()
+    if goal.tag() != TAG_OBJECT {
+        out.set_str("goal", JsVal.of_null())
+        return out
+    }
+    var g = JsVal.of_object()
+    g.set_str("id", tg_gp(goal.share(), "id"))
+    g.set_str("revision", tg_gp(goal.share(), "revision"))
+    g.set_str("objective", tg_gp(goal.share(), "objective"))
+    g.set_str("phase", tg_gp(goal.share(), "phase"))
+    g.set_str("roundsStarted", tg_gp(goal.share(), "roundsStarted"))
+    g.set_str("maxGoalRounds", tg_gp(goal.share(), "maxGoalRounds"))
+    var br = tg_gp(goal.share(), "blockedReason")
+    if br.tag() == TAG_OBJECT {
+        var b = JsVal.of_object()
+        b.set_str("code", tg_gp(br.share(), "code"))
+        b.set_str("message", tg_gp(br, "message"))
+        g.set_str("blockedReason", b)
+    }
+    out.set_str("goal", g)
+    out.set_str("activation", tg_gp(goal, "activation"))
+    return out
+}
+
+fn tg_present(title Str, kind Str, raw_input JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("card", JsVal.of_str("generic"))
+    out.set_str("title", JsVal.of_str(title))
+    out.set_str("kind", JsVal.of_str(kind))
+    if raw_input.tag() != TAG_UNDEF {
+        out.set_str("rawInput", raw_input)
+    }
+    return out
+}
+
+fn tg_cap_first(s Str) Str {
+    if s.len() == 0 { return "" }
+    var c0 = s.char_at(0).to_codepoint()
+    if c0 >= 97 && c0 <= 122 {
+        var upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        var idx = c0 - 97
+        return upper.slice(idx, idx + 1).to(Str) + s.slice(1, s.len()).to(Str)
+    }
+    return s
+}
+
+fn tg_req_str_prop() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("type", JsVal.of_str("string"))
+    p.set_str("required", JsVal.of_bool(true))
+    return p
+}
+
+fn tg_req_int_prop() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("type", JsVal.of_str("integer"))
+    p.set_str("required", JsVal.of_bool(true))
+    return p
+}
+
+fn tg_goal_value_schema() JsVal {
+    var null_goal = JsVal.of_object()
+    null_goal.set_str("type", JsVal.of_str("null"))
+    null_goal.set_str("required", JsVal.of_bool(true))
+    var b1_props = JsVal.of_object()
+    b1_props.set_str("goal", null_goal)
+    var b1 = JsVal.of_object()
+    b1.set_str("type", JsVal.of_str("object"))
+    b1.set_str("additionalProperties", JsVal.of_bool(false))
+    b1.set_str("properties", b1_props)
+
+    var phases = JsVal.of_array()
+    phases.arr_push(JsVal.of_str("active"))
+    phases.arr_push(JsVal.of_str("paused"))
+    phases.arr_push(JsVal.of_str("blocked"))
+    phases.arr_push(JsVal.of_str("complete"))
+    var phase_p = tg_req_str_prop()
+    phase_p.set_str("enum", phases)
+
+    var br_props = JsVal.of_object()
+    br_props.set_str("code", tg_req_str_prop())
+    br_props.set_str("message", tg_req_str_prop())
+    var br_p = JsVal.of_object()
+    br_p.set_str("type", JsVal.of_str("object"))
+    br_p.set_str("additionalProperties", JsVal.of_bool(false))
+    br_p.set_str("properties", br_props)
+
+    var g_props = JsVal.of_object()
+    g_props.set_str("id", tg_req_str_prop())
+    g_props.set_str("revision", tg_req_int_prop())
+    g_props.set_str("objective", tg_req_str_prop())
+    g_props.set_str("phase", phase_p)
+    g_props.set_str("roundsStarted", tg_req_int_prop())
+    g_props.set_str("maxGoalRounds", tg_req_int_prop())
+    g_props.set_str("blockedReason", br_p)
+    var g_obj = JsVal.of_object()
+    g_obj.set_str("type", JsVal.of_str("object"))
+    g_obj.set_str("additionalProperties", JsVal.of_bool(false))
+    g_obj.set_str("required", JsVal.of_bool(true))
+    g_obj.set_str("properties", g_props)
+
+    var acts = JsVal.of_array()
+    acts.arr_push(JsVal.of_str("armed"))
+    acts.arr_push(JsVal.of_str("disarmed"))
+    var act_p = tg_req_str_prop()
+    act_p.set_str("enum", acts)
+
+    var b2_props = JsVal.of_object()
+    b2_props.set_str("goal", g_obj)
+    b2_props.set_str("activation", act_p)
+    var b2 = JsVal.of_object()
+    b2.set_str("type", JsVal.of_str("object"))
+    b2.set_str("additionalProperties", JsVal.of_bool(false))
+    b2.set_str("properties", b2_props)
+
+    var one_of = JsVal.of_array()
+    one_of.arr_push(b1)
+    one_of.arr_push(b2)
+    var s = JsVal.of_object()
+    s.set_str("oneOf", one_of)
+    return s
+}
+
+fn tg_output_spec() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("schema", tg_goal_value_schema())
+    o.set_str("render", register_js_function("tg_render", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "render", st: JsVal.of_undefined() }))
+    return o
+}
+
+fn tg_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "render" {
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(js_json_stringify(tg_arg(args, 1))))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "get_exec" {
+        var ctx_js = tg_gp(st, "ctx")
+        var execution = goal_tool_execution(ctx_js.share(), tg_arg(args, 1))
+        var goals = tg_gp(ctx_js, "goals")
+        var goal = tg_call_1(tg_gp(goals.share(), "get"), goals, tg_gp(execution, "agent"))
+        return promise_resolve(tg_goal_value(goal))
+    }
+    if op == "get_present" {
+        return tg_present("Read current goal", "read", JsVal.of_undefined())
+    }
+    if op == "create_exec" {
+        var a = tg_arg(args, 0)
+        var ctx_js = tg_gp(st, "ctx")
+        var execution = goal_tool_execution(ctx_js.share(), tg_arg(args, 1))
+        require_direct_human(ctx_js.share(), execution.share())
+        var req = JsVal.of_object()
+        req.set_str("objective", tg_gp(a.share(), "objective"))
+        var mr = tg_gp(a, "max_goal_rounds")
+        if mr.tag() != TAG_UNDEF { req.set_str("maxGoalRounds", mr) }
+        var goals = tg_gp(ctx_js, "goals")
+        var goal = tg_call_2(tg_gp(goals.share(), "create"), goals, tg_gp(execution, "agent"), req)
+        return promise_resolve(tg_goal_value(goal))
+    }
+    if op == "create_present" {
+        return tg_present("Create goal", "other", tg_gp(tg_arg(args, 0), "objective"))
+    }
+    if op == "update_exec" {
+        var a = tg_arg(args, 0)
+        var exec = tg_arg(args, 1)
+        var ctx_js = tg_gp(st.share(), "ctx")
+        var blocked_after = tg_as_int(tg_gp(st, "blockedAfter"))
+        var execution = goal_tool_execution(ctx_js.share(), exec.share())
+        var ref = tg_goal_ref(tg_gp(a.share(), "goal_id"), tg_gp(a.share(), "revision"))
+        var action = tg_str(tg_gp(a.share(), "action"))
+        var goals = tg_gp(ctx_js.share(), "goals")
+        if action == "edit" {
+            require_direct_human(ctx_js, execution.share())
+            var req = JsVal.of_object()
+            var obj_v = tg_gp(a.share(), "objective")
+            if tg_has_text(obj_v.share()) { req.set_str("objective", obj_v) }
+            var mr = tg_gp(a, "max_goal_rounds")
+            if tg_has_round_cap(mr.share()) { req.set_str("maxGoalRounds", mr) }
+            var goal = tg_call_3(tg_gp(goals.share(), "edit"), goals, tg_gp(execution, "agent"), ref, req)
+            return promise_resolve(tg_goal_value(goal))
+        }
+        if action == "pause" || action == "resume" {
+            require_direct_human(ctx_js, execution.share())
+            var agent = tg_gp(execution, "agent")
+            var current = tg_call_1(tg_gp(goals.share(), "get"), goals.share(), agent.share())
+            if action == "resume" && current.tag() == TAG_OBJECT && js_strict_equal(tg_gp(current.share(), "id"), tg_gp(ref.share(), "id")) && tg_as_int(tg_gp(current.share(), "revision")) == tg_as_int(tg_gp(ref.share(), "revision")) && tg_str(tg_gp(current, "phase")) == "paused" {
+                throw_js_val(js_new_harness_error("the model cannot resume a paused goal; the user must resume it", "GOAL_TOOL_RESUME_PAUSED", JsVal.of_undefined()))
+            }
+            var goal = JsVal.of_undefined()
+            if action == "pause" {
+                goal = tg_call_2(tg_gp(goals.share(), "pause"), goals, agent, ref)
+            } else {
+                goal = tg_call_2(tg_gp(goals.share(), "resume"), goals, agent, ref)
+            }
+            return promise_resolve(tg_goal_value(goal))
+        }
+        var authority = completion_authority(ctx_js, execution.share())
+        var br_v = tg_gp(a, "blocked_reason")
+        if action == "blocked" && (br_v.tag() != TAG_STR || tg_trim(br_v.as_str()).len() == 0) {
+            throw_js_val(js_new_harness_error("blocked_reason is required with action blocked", "GOAL_TOOL_INVALID_UPDATE", JsVal.of_undefined()))
+        }
+        var auth_kind = tg_str(tg_gp(authority.share(), "kind"))
+        if action == "blocked" && auth_kind == "goal-round" {
+            var started = tg_as_int(tg_gp(tg_gp(authority, "goal"), "roundsStarted"))
+            if started < blocked_after {
+                throw_js_val(js_new_harness_error("blocked requires at least " + blocked_after.to(Str) + " consecutive goal rounds; current round is " + started.to(Str), "GOAL_TOOL_BLOCK_THRESHOLD", JsVal.of_undefined()))
+            }
+        }
+        var goal = JsVal.of_undefined()
+        if action == "complete" {
+            goal = tg_call_2(tg_gp(goals.share(), "complete"), goals, tg_gp(execution, "agent"), ref)
+        } else {
+            var reason = JsVal.of_object()
+            reason.set_str("code", JsVal.of_str("model-reported"))
+            reason.set_str("message", br_v.share())
+            goal = tg_call_3(tg_gp(goals.share(), "block"), goals, tg_gp(execution, "agent"), ref, reason)
+        }
+        if auth_kind == "goal-round" {
+            var obj_s = tg_str(tg_gp(goal.share(), "objective"))
+            var wrap = JsVal.of_undefined()
+            if action == "complete" {
+                wrap = render_wrapup_context(obj_s.clone(), JsVal.of_undefined())
+            } else {
+                wrap = render_wrapup_context(obj_s.clone(), br_v)
+            }
+            var src = JsVal.of_object()
+            src.set_str("kind", JsVal.of_str("tool-goal"))
+            src.set_str("form", JsVal.of_str("notice"))
+            src.set_str("summary", JsVal.of_str(bound_context_summary(action + ": " + obj_s)))
+            var msg_in = JsVal.of_object()
+            msg_in.set_str("content", wrap)
+            msg_in.set_str("source", src)
+            var _dc = tg_call_1(tg_gp(exec.share(), "deferContext"), exec, create_user_message(msg_in))
+        }
+        return promise_resolve(tg_goal_value(goal))
+    }
+    if op == "update_present" {
+        var a = tg_arg(args, 0)
+        var action = tg_str(tg_gp(a.share(), "action"))
+        var label = ""
+        if action == "blocked" {
+            label = "Mark goal"
+        } else {
+            label = tg_cap_first(action.clone()) + " goal"
+        }
+        var raw_in = tg_gp(a.share(), "goal_id")
+        if action == "blocked" && tg_has_text(tg_gp(a.share(), "blocked_reason")) {
+            raw_in = tg_gp(a, "blocked_reason")
+        } else if action == "edit" && tg_has_text(tg_gp(a.share(), "objective")) {
+            raw_in = tg_gp(a, "objective")
+        } else if action == "edit" && tg_has_round_cap(tg_gp(a.share(), "max_goal_rounds")) {
+            raw_in = tg_gp(a, "max_goal_rounds")
+        }
+        return tg_present(label, "other", raw_in)
+    }
+    if op == "dispose" {
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var disposers = tg_gp(st.share(), "disposers")
+        st.set_str("disposers", JsVal.of_array())
+        var di = 0
+        while di < disposers.arr_len() {
+            var dfn = disposers.arr_get(di)
+            if dfn.tag() == TAG_FUNC {
+                var _dr = tg_call_0(dfn, JsVal.of_undefined())
+            }
+            di = di + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tg_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Register `get_goal`, `create_goal`, `update_goal`, and the `tool:goal` system-prompt section.
+pub fn apply(ctx_js JsVal, config JsVal) JsVal {
+    var blocked_after = tg_resolve_blocked_after(config)
+    var env = JsVal.of_object()
+    env.set_str("ctx", ctx_js.share())
+    env.set_str("blockedAfter", JsVal.of_int(blocked_after))
+    env.set_str("unloaded", JsVal.of_bool(false))
+    var disposers = JsVal.of_array()
+    env.set_str("disposers", disposers.share())
+
+    var sp = tg_gp(ctx_js.share(), "systemPrompt")
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:goal"))
+    sec.set_str("order", tg_call_1(tg_gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_GOAL")))
+    sec.set_str("text", JsVal.of_str(tg_guidance(blocked_after)))
+    disposers.arr_push(tg_call_1(tg_gp(sp.share(), "section"), sp, sec))
+
+    var tools = tg_gp(ctx_js, "tools")
+
+    var get_opts = JsVal.of_object()
+    get_opts.set_str("name", JsVal.of_str("get_goal"))
+    get_opts.set_str("description", JsVal.of_str(GET_DESCRIPTION))
+    get_opts.set_str("parameters", JsVal.of_object())
+    get_opts.set_str("output", tg_output_spec())
+    get_opts.set_str("execute", register_js_function("tg_ge", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "get_exec", st: env.share() }))
+    get_opts.set_str("presentCall", register_js_function("tg_gp", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "get_present", st: env.share() }))
+    disposers.arr_push(tg_call_1(tg_gp(tools.share(), "register"), tools.share(), define_tool(get_opts)))
+
+    var create_params = JsVal.of_object()
+    var obj_p = JsVal.of_object()
+    obj_p.set_str("type", JsVal.of_str("string"))
+    obj_p.set_str("required", JsVal.of_bool(true))
+    obj_p.set_str("description", JsVal.of_str("Concise user-facing objective inferred from the direct human request."))
+    create_params.set_str("objective", obj_p)
+    var max_p = JsVal.of_object()
+    max_p.set_str("type", JsVal.of_str("number"))
+    max_p.set_str("description", JsVal.of_str("Optional positive safe-integer limit on automatic continuation rounds."))
+    create_params.set_str("max_goal_rounds", max_p)
+
+    var create_opts = JsVal.of_object()
+    create_opts.set_str("name", JsVal.of_str("create_goal"))
+    create_opts.set_str("description", JsVal.of_str(tg_create_description()))
+    create_opts.set_str("parameters", create_params)
+    create_opts.set_str("output", tg_output_spec())
+    create_opts.set_str("execute", register_js_function("tg_ce", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "create_exec", st: env.share() }))
+    create_opts.set_str("presentCall", register_js_function("tg_cp", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "create_present", st: env.share() }))
+    disposers.arr_push(tg_call_1(tg_gp(tools.share(), "register"), tools.share(), define_tool(create_opts)))
+
+    var update_params = JsVal.of_object()
+    var gid_p = JsVal.of_object()
+    gid_p.set_str("type", JsVal.of_str("string"))
+    gid_p.set_str("required", JsVal.of_bool(true))
+    gid_p.set_str("description", JsVal.of_str("Exact id returned by get_goal."))
+    update_params.set_str("goal_id", gid_p)
+    var rev_p = JsVal.of_object()
+    rev_p.set_str("type", JsVal.of_str("number"))
+    rev_p.set_str("required", JsVal.of_bool(true))
+    rev_p.set_str("description", JsVal.of_str("Exact positive revision returned by get_goal."))
+    update_params.set_str("revision", rev_p)
+    var acts = JsVal.of_array()
+    acts.arr_push(JsVal.of_str("edit"))
+    acts.arr_push(JsVal.of_str("pause"))
+    acts.arr_push(JsVal.of_str("resume"))
+    acts.arr_push(JsVal.of_str("complete"))
+    acts.arr_push(JsVal.of_str("blocked"))
+    var act_p = JsVal.of_object()
+    act_p.set_str("type", JsVal.of_str("string"))
+    act_p.set_str("required", JsVal.of_bool(true))
+    act_p.set_str("enum", acts)
+    act_p.set_str("description", JsVal.of_str("edit, pause, and resume require a direct top-level human request. complete and blocked are also allowed during an automatic continuation of this goal; blocked is rejected before the configured minimum round count."))
+    update_params.set_str("action", act_p)
+    var uobj_p = JsVal.of_object()
+    uobj_p.set_str("type", JsVal.of_str("string"))
+    uobj_p.set_str("description", JsVal.of_str("Replacement objective; valid only with action edit."))
+    update_params.set_str("objective", uobj_p)
+    var umr_p = JsVal.of_object()
+    umr_p.set_str("type", JsVal.of_str("number"))
+    umr_p.set_str("description", JsVal.of_str("Replacement cap; valid only with action edit."))
+    update_params.set_str("max_goal_rounds", umr_p)
+    var ubr_p = JsVal.of_object()
+    ubr_p.set_str("type", JsVal.of_str("string"))
+    ubr_p.set_str("description", JsVal.of_str("Required only with action blocked: the concrete condition that persisted across rounds and blocks progress."))
+    update_params.set_str("blocked_reason", ubr_p)
+
+    var update_opts = JsVal.of_object()
+    update_opts.set_str("name", JsVal.of_str("update_goal"))
+    update_opts.set_str("description", JsVal.of_str("Update the current goal."))
+    update_opts.set_str("parameters", update_params)
+    update_opts.set_str("output", tg_output_spec())
+    update_opts.set_str("execute", register_js_function("tg_ue", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "update_exec", st: env.share() }))
+    update_opts.set_str("presentCall", register_js_function("tg_up", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "update_present", st: env.share() }))
+    disposers.arr_push(tg_call_1(tg_gp(tools.share(), "register"), tools, define_tool(update_opts)))
+
+    return register_js_function("tg_dispose", FN_REGULAR, false, JsVal.of_undefined(), TgCb { op: "dispose", st: env })
+}
