@@ -111,10 +111,10 @@ class Plan264ToolWorkspaceDependenciesTest(unittest.TestCase):
                 "if src_v.tag() != TAG_STR",
             ),
             (
-                "skip_legacy_components_norm",
+                "leak_legacy_components_field",
                 "packages/skill/tool-workspace-dependencies/src/index.at",
-                "if legacy { versions = comps }",
-                "if false { versions = comps }",
+                'out.set_str("desktopVersion", dv)',
+                'out.set_str("desktopVersion", dv); if legacy { out.set_str("components", JsVal.of_object()) }',
             ),
             (
                 "wrong_tool_name",
