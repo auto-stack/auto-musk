@@ -1,0 +1,170 @@
+// Pure Auto `@deepseek-ai/dsh-util-time` (`duration`) mirrored from
+// `packages/util/time/src/duration.ts`
+// (blob 7543d299dc48cfa84b275a625b814f7ae2fcc005) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+
+const TAG_INT int = 3
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+const FN_REGULAR int = 0
+
+const MS_PER_SECOND_F64 f64 = 1000.0d
+const SECONDS_PER_DAY_I64 i64 = 86400i64
+const SECONDS_PER_HOUR_I64 i64 = 3600i64
+const SECONDS_PER_MINUTE_I64 i64 = 60i64
+const MAX_SPAN_MS_F64 f64 = 9007199254740991.0d
+
+var _dur_proto_box List<JsVal> = List<JsVal>.new()
+
+fn dur_make_err(name Str, msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), name + ": " + msg + "\n    at Duration (<native>:1:1)")
+    var _d1 = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str(name), true, false, true)
+    var _d2 = define_data_descriptor(e.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    return e
+}
+
+fn dur_floor_f64(x f64) f64 {
+    var tr i64 = x.to(i64)
+    if x < tr.to(f64) {
+        return (tr - 1i64).to(f64)
+    }
+    return tr.to(f64)
+}
+
+fn dur_is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn dur_to_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    return v.as_f64()
+}
+
+fn dur_num_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(Str)
+    }
+    if t == TAG_NEG_ZERO {
+        return "0"
+    }
+    if t == TAG_NAN {
+        return "NaN"
+    }
+    if t == TAG_POS_INF {
+        return "Infinity"
+    }
+    if t == TAG_NEG_INF {
+        return "-Infinity"
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(Str)
+    }
+    return "undefined"
+}
+
+fn dur_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dur_decompose_span(span f64) JsVal {
+    if span < 0.0d {
+        throw_js_val(dur_make_err("RangeError", "a negative duration has no whole-part decomposition"))
+    }
+    var total_sec_f f64 = dur_floor_f64(span / MS_PER_SECOND_F64)
+    var total_sec i64 = total_sec_f.to(i64)
+    var days i64 = total_sec / SECONDS_PER_DAY_I64
+    var rem i64 = total_sec % SECONDS_PER_DAY_I64
+    var hours i64 = rem / SECONDS_PER_HOUR_I64
+    rem = rem % SECONDS_PER_HOUR_I64
+    var minutes i64 = rem / SECONDS_PER_MINUTE_I64
+    var seconds i64 = rem % SECONDS_PER_MINUTE_I64
+    var ms_rem f64 = span - total_sec_f * MS_PER_SECOND_F64
+
+    var out = JsVal.of_object()
+    out.set_str("days", JsVal.of_float(days.to(f64)))
+    out.set_str("hours", JsVal.of_int(hours.to(int)))
+    out.set_str("minutes", JsVal.of_int(minutes.to(int)))
+    out.set_str("seconds", JsVal.of_int(seconds.to(int)))
+    out.set_str("milliseconds", JsVal.of_float(ms_rem))
+    var _f = out.share().freeze()
+    return out
+}
+
+type DurCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, _args List<JsVal>) JsVal {
+        if .op == "decompose" {
+            var span_v = dur_gp(this_arg, "span")
+            return dur_decompose_span(dur_to_f64(span_v))
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DurCb { op: .op.clone() }
+        return c
+    }
+}
+
+/// Shared prototype for `Duration` instances.
+pub fn js_duration_proto() JsVal {
+    if _dur_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("decompose", register_js_function("decompose", FN_REGULAR, false, JsVal.of_undefined(), DurCb { op: "decompose" }))
+        _dur_proto_box.push(p)
+    }
+    return _dur_proto_box.get(0).share()
+}
+
+/// One span of time in milliseconds (`Duration`).
+pub type Duration {
+    pub raw JsVal
+
+    static fn from_milliseconds(milliseconds JsVal) Duration {
+        if !dur_is_finite_num(milliseconds.share()) {
+            throw_js_val(dur_make_err("TypeError", "duration milliseconds must be finite, got " + dur_num_str(milliseconds)))
+        }
+        var f = dur_to_f64(milliseconds.share())
+        var abs_f = f
+        if abs_f < 0.0d {
+            abs_f = -abs_f
+        }
+        if abs_f > MAX_SPAN_MS_F64 {
+            throw_js_val(dur_make_err("TypeError", "duration milliseconds must not exceed 9007199254740991 so its parts stay exact, got " + dur_num_str(milliseconds)))
+        }
+        var inst = JsVal.of_object()
+        inst.set_proto(js_duration_proto())
+        var _d = define_data_descriptor(inst.share(), JsKey.str("span"), JsVal.of_float(f), false, false, false)
+        var _fr = inst.share().freeze()
+        return Duration { raw: inst }
+    }
+
+    fn decompose() JsVal {
+        var span_v = dur_gp(.raw.share(), "span")
+        return dur_decompose_span(dur_to_f64(span_v))
+    }
+}
