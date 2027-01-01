@@ -1,0 +1,1090 @@
+// Pure Auto `@deepseek-ai/dsh-typert-loader` mirrored from
+// `packages/typert/loader/src/index.ts`
+// (blob cd4e582c737d4feb4bc83aba05044ebee6704b28) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.enqueue_microtask
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// The package.json exports key naming a package's host-face typert artifact.
+pub const TYPERT_HOST_EXPORT Str = "./typert"
+
+/// Cordis plugin name.
+pub const PLUGIN_NAME Str = "typert-loader"
+
+/// Services required before registration: the registry this plugin feeds and the Loader it observes.
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("typert")
+    out.push("loader")
+    return out
+}
+
+/// Type marker for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Build the Config validation schema metadata mirroring `z.object({ packages: z.array(z.string().min(1)).default([]) })`.
+pub fn config_schema() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("kind", JsVal.of_str("object"))
+    var fields = JsVal.of_object()
+    var pkgs = JsVal.of_object()
+    pkgs.set_str("kind", JsVal.of_str("array"))
+    pkgs.set_str("default", JsVal.of_array())
+    var item = JsVal.of_object()
+    item.set_str("kind", JsVal.of_str("string"))
+    item.set_str("min", JsVal.of_int(1))
+    pkgs.set_str("inner", item)
+    fields.set_str("packages", pkgs)
+    s.set_str("fields", fields)
+    return s
+}
+
+/// Optional host seam for filesystem package resolution and dynamic import.
+/// Shape: `{ resolvePackageJson?(pkgName, baseUrl) -> string, readFileSync?(path) -> string, importModule?(fileUrl) -> Promise<object> }`
+var _tl_host_box List<JsVal> = List<JsVal>.new()
+
+fn tl_get_host() JsVal {
+    if _tl_host_box.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return _tl_host_box.get(0).share()
+}
+
+pub fn set_typert_loader_host(host JsVal) void {
+    _tl_host_box.clear()
+    _tl_host_box.push(host.share())
+}
+
+pub fn reset_typert_loader_host() void {
+    _tl_host_box.clear()
+}
+
+fn tl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tl_own_data_field(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    var jk = JsKey.str(key)
+    if !(obj.has_own(jk)) || obj.prop_is_accessor(jk) {
+        return JsVal.of_undefined()
+    }
+    return obj.get_prop(jk)
+}
+
+fn tl_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg, ""))
+}
+
+fn tl_throw_with_cause(msg Str, cause JsVal) void {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("cause", cause)
+    throw_js_val(err)
+}
+
+fn tl_err_msg(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var m = tl_gp(err.share(), "message")
+        if m.tag() == TAG_STR {
+            return m.as_str()
+        }
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    if err.tag() == TAG_INT {
+        return err.as_int().to(Str)
+    }
+    if err.tag() == TAG_BOOL {
+        if err.as_bool() { return "true" }
+        return "false"
+    }
+    if err.tag() == TAG_NULL { return "null" }
+    if err.tag() == TAG_UNDEF { return "undefined" }
+    return js_json_stringify(err)
+}
+
+fn tl_to_error(err JsVal) JsVal {
+    if err.tag() == TAG_OBJECT {
+        var n = tl_gp(err.share(), "name")
+        var m = tl_gp(err.share(), "message")
+        if n.tag() == TAG_STR && m.tag() == TAG_STR {
+            return err
+        }
+    }
+    return new_error_with_stack(tl_err_msg(err), "")
+}
+
+fn tl_aggregate_error(failures JsVal, msg Str) JsVal {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("name", JsVal.of_str("AggregateError"))
+    err.set_str("errors", failures)
+    return err
+}
+
+fn tl_is_member_kind(kind Str) bool {
+    return kind == "property" || kind == "method" || kind == "getter" || kind == "setter" || kind == "call" || kind == "construct" || kind == "index"
+}
+
+fn tl_is_obj_not_arr(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn tl_is_int_ge_1(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() >= 1
+    }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if (f - f) != 0.0d { return false }
+        var iv = f.to(i64)
+        return iv.to(f64) == f && iv >= 1
+    }
+    return false
+}
+
+fn tl_str_index_of(s Str, ch Str, start int) int {
+    var n = s.len()
+    var i = start
+    while i < n {
+        if s.slice(i, i + 1).to(Str) == ch {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tl_dirname(p Str) Str {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        var c = p.slice(i, i + 1).to(Str)
+        if c == "/" || c == "\\" {
+            last = i
+        }
+        i = i + 1
+    }
+    if last < 0 { return "." }
+    if last == 0 { return p.slice(0, 1).to(Str) }
+    return p.slice(0, last).to(Str)
+}
+
+fn tl_join_path(dir Str, rel Str) Str {
+    var r = rel
+    if r.len() >= 2 && r.slice(0, 2).to(Str) == "./" {
+        r = r.slice(2, r.len()).to(Str)
+    }
+    if dir.len() == 0 { return r }
+    var last = dir.slice(dir.len() - 1, dir.len()).to(Str)
+    if last == "/" || last == "\\" {
+        return dir + r
+    }
+    return dir + "/" + r
+}
+
+fn tl_path_to_file_url(p Str) Str {
+    var norm = ""
+    var i = 0
+    while i < p.len() {
+        var c = p.slice(i, i + 1).to(Str)
+        if c == "\\" {
+            norm = norm + "/"
+        } else {
+            norm = norm + c
+        }
+        i = i + 1
+    }
+    if norm.len() >= 2 && norm.slice(1, 2).to(Str) == ":" {
+        return "file:///" + norm
+    }
+    if norm.len() > 0 && norm.slice(0, 1).to(Str) == "/" {
+        return "file://" + norm
+    }
+    return "file:///" + norm
+}
+
+fn tl_str_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn tl_js_str_set_has(set_obj JsVal, key Str) bool {
+    return set_obj.has_own(JsKey.str(key))
+}
+
+fn tl_js_str_set_add(set_obj JsVal, key Str) void {
+    set_obj.set_str(key, JsVal.of_bool(true))
+}
+
+fn tl_js_str_set_del(set_obj JsVal, key Str) void {
+    var _d = set_obj.delete_own(JsKey.str(key))
+}
+
+fn tl_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn tl_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn tl_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn tl_mk_fn(fn_name Str, kind Str, box JsVal) JsVal {
+    return register_js_function(fn_name, FN_REGULAR, false, JsVal.of_undefined(), TlCb { kind: kind, data: box.share() })
+}
+
+/// Resolve the `./typert` export to a relative path, accepting the string and one-level conditional forms.
+pub fn typert_export_of(pkg_name Str, exports_field JsVal) JsVal {
+    if exports_field.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var target = tl_gp(exports_field, TYPERT_HOST_EXPORT)
+    if target.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    if target.tag() == TAG_STR {
+        return target
+    }
+    if target.tag() == TAG_OBJECT {
+        var fallback = tl_gp(target, "default")
+        if fallback.tag() == TAG_STR {
+            return fallback
+        }
+    }
+    tl_throw("typert-loader: " + pkg_name + " exports[\"" + TYPERT_HOST_EXPORT + "\"] must be a string or an object with a string default")
+    return JsVal.of_undefined()
+}
+
+fn tl_require_object(pkg_name Str, value JsVal, subject Str) JsVal {
+    if !tl_is_obj_not_arr(value.share()) {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " must be an object")
+    }
+    return value
+}
+
+fn tl_require_array(pkg_name Str, value JsVal, subject Str) JsVal {
+    if value.tag() != TAG_ARRAY {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " must be an array")
+    }
+    return value
+}
+
+fn tl_require_string(pkg_name Str, obj JsVal, key Str, subject Str) Str {
+    var v = tl_gp(obj, key)
+    if v.tag() != TAG_STR || v.as_str().len() == 0 {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " has a missing or empty " + key)
+        return ""
+    }
+    return v.as_str()
+}
+
+fn tl_require_optional_string(pkg_name Str, obj JsVal, key Str, subject Str) void {
+    var v = tl_gp(obj, key)
+    if v.tag() != TAG_UNDEF && v.tag() != TAG_STR {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + "." + key + " must be a string")
+    }
+}
+
+fn tl_require_documentation(pkg_name Str, obj JsVal, subject Str) void {
+    var _tags = tl_require_array(pkg_name, tl_gp(obj.share(), "tags"), subject + ".tags")
+    var d = tl_gp(obj.share(), "description")
+    if d.tag() != TAG_UNDEF && d.tag() != TAG_STR {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + ".description must be a string")
+    }
+    var sm = tl_gp(obj.share(), "summary")
+    if sm.tag() != TAG_UNDEF && sm.tag() != TAG_STR {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + ".summary must be a string")
+    }
+    var jd = tl_gp(obj, "jsDoc")
+    if jd.tag() != TAG_UNDEF && jd.tag() != TAG_STR {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + ".jsDoc must be a string")
+    }
+}
+
+fn tl_require_members(pkg_name Str, value JsVal, subject Str) void {
+    var arr = tl_require_array(pkg_name, value, subject + ".members")
+    var i = 0
+    while i < arr.arr_len() {
+        var member = tl_require_object(pkg_name, arr.arr_get(i), subject + " member")
+        var mname = tl_require_string(pkg_name, member.share(), "name", subject + " member")
+        var _msig = tl_require_string(pkg_name, member.share(), "signature", subject + " member")
+        var kind = tl_gp(member, "kind")
+        if kind.tag() != TAG_STR || !tl_is_member_kind(kind.as_str()) {
+            tl_throw("typert-loader: " + pkg_name + " " + subject + " member \"" + mname + "\" has invalid kind")
+        }
+        i = i + 1
+    }
+}
+
+fn tl_require_types(pkg_name Str, value JsVal, subject Str) void {
+    var arr = tl_require_array(pkg_name, value, subject + ".types")
+    var i = 0
+    while i < arr.arr_len() {
+        var t = tl_require_object(pkg_name, arr.arr_get(i), subject + " type")
+        var _tname = tl_require_string(pkg_name, t.share(), "name", subject + " type")
+        var _tdecl = tl_require_string(pkg_name, t, "declaration", subject + " type")
+        i = i + 1
+    }
+}
+
+fn tl_require_schema_projection(pkg_name Str, obj JsVal, subject Str) void {
+    var create_fn = tl_gp(obj.share(), "create")
+    if create_fn.tag() != TAG_FUNC {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " has no create() factory")
+    }
+    var desc = tl_own_data_field(obj.share(), "description")
+    if desc.tag() != TAG_UNDEF && desc.tag() != TAG_STR {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + ".description must be a string")
+    }
+    var jse = tl_own_data_field(obj.share(), "jsonSchemaError")
+    if jse.tag() != TAG_UNDEF && jse.tag() != TAG_STR {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + ".jsonSchemaError must be a string")
+    }
+    var schema = tl_own_data_field(obj, "jsonSchema")
+    if schema.tag() != TAG_UNDEF {
+        var _s = tl_require_object(pkg_name, schema, subject + ".jsonSchema")
+    }
+}
+
+fn tl_require_strict_codec(pkg_name Str, value JsVal, subject Str) void {
+    var codec = tl_require_object(pkg_name, value, subject)
+    var mode = tl_gp(codec.share(), "mode")
+    if mode.tag() != TAG_STR || mode.as_str() != "strict" {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " must use a strict codec")
+    }
+    var _tsym = tl_require_string(pkg_name, codec.share(), "typeSymbol", subject)
+    var dec = tl_gp(codec.share(), "decode")
+    if dec.tag() != TAG_UNDEF && dec.tag() != TAG_FUNC {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " decode must be a function")
+    }
+    var enc = tl_gp(codec.share(), "encode")
+    if enc.tag() != TAG_UNDEF && enc.tag() != TAG_FUNC {
+        tl_throw("typert-loader: " + pkg_name + " " + subject + " encode must be a function")
+    }
+    tl_require_schema_projection(pkg_name, codec, subject)
+}
+
+fn tl_require_invocation(pkg_name Str, value JsVal) void {
+    var inv = tl_require_object(pkg_name, value, "invocation")
+    var id = tl_require_string(pkg_name, inv.share(), "id", "invocation")
+    var _svc = tl_require_string(pkg_name, inv.share(), "service", "invocation")
+    var _ns = tl_require_string(pkg_name, inv.share(), "namespace", "invocation")
+    var _meth = tl_require_string(pkg_name, inv.share(), "method", "invocation")
+    tl_require_optional_string(pkg_name, inv.share(), "description", "invocation \"" + id + "\"")
+    var mode = tl_gp(inv.share(), "mode")
+    if mode.tag() != TAG_UNDEF && (mode.tag() != TAG_STR || mode.as_str() != "stream") {
+        tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" mode must be \"stream\" when present")
+    }
+    var receiver = tl_require_object(pkg_name, tl_gp(inv.share(), "invocation"), "invocation \"" + id + "\" receiver")
+    var rkind_v = tl_gp(receiver.share(), "kind")
+    var rkind = ""
+    if rkind_v.tag() == TAG_STR { rkind = rkind_v.as_str() }
+    var rwire = ""
+    if rkind == "context" {
+        var _rctx = tl_require_string(pkg_name, receiver.share(), "context", "invocation \"" + id + "\" Context receiver")
+        rwire = tl_require_string(pkg_name, receiver.share(), "wire", "invocation \"" + id + "\" Context receiver")
+        tl_require_strict_codec(pkg_name, tl_gp(receiver, "codec"), "invocation \"" + id + "\" Context codec")
+    } else if rkind != "direct" {
+        tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" receiver kind must be \"direct\" or \"context\"")
+    }
+    var wires = JsVal.of_object()
+    var params_map = JsVal.of_object()
+    var lookup_count = 0
+    var params_arr = tl_require_array(pkg_name, tl_gp(inv.share(), "parameters"), "invocation \"" + id + "\" parameters")
+    var pi = 0
+    while pi < params_arr.arr_len() {
+        var param = tl_require_object(pkg_name, params_arr.arr_get(pi), "invocation \"" + id + "\" parameter")
+        var _pname = tl_require_string(pkg_name, param.share(), "name", "invocation \"" + id + "\" parameter")
+        var wire = tl_require_string(pkg_name, param.share(), "wire", "invocation \"" + id + "\" parameter")
+        tl_require_optional_string(pkg_name, param.share(), "description", "invocation \"" + id + "\" parameter")
+        if tl_js_str_set_has(wires.share(), wire) {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" repeats wire field \"" + wire + "\"")
+        }
+        tl_js_str_set_add(wires.share(), wire)
+        var psrc = tl_gp(param.share(), "source")
+        var psrc_s = ""
+        if psrc.tag() == TAG_STR { psrc_s = psrc.as_str() }
+        if psrc_s == "lookup" {
+            lookup_count = lookup_count + 1
+            var _lk = tl_require_string(pkg_name, param.share(), "lookup", "invocation \"" + id + "\" lookup parameter")
+        } else if psrc_s == "json" {
+            var lk_v = tl_gp(param.share(), "lookup")
+            if lk_v.tag() != TAG_UNDEF {
+                tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" JSON parameter declares a lookup")
+            }
+        } else {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" parameter source must be \"json\" or \"lookup\"")
+        }
+        params_map.set_str(wire, param.share())
+        tl_require_strict_codec(pkg_name, tl_gp(param.share(), "codec"), "invocation \"" + id + "\" parameter codec")
+        var sc = tl_gp(param, "strictCodec")
+        if sc.tag() != TAG_UNDEF {
+            tl_require_strict_codec(pkg_name, sc, "invocation \"" + id + "\" strict input codec")
+        }
+        pi = pi + 1
+    }
+    var cancel_v = tl_gp(inv.share(), "cancellation")
+    if cancel_v.tag() != TAG_UNDEF {
+        var cancel = tl_require_object(pkg_name, cancel_v, "invocation \"" + id + "\" cancellation")
+        var cp = tl_gp(cancel, "parameter")
+        if cp.tag() != TAG_STR || cp.as_str() != "signal" {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" cancellation parameter must be \"signal\"")
+        }
+    }
+    var scope_v = tl_gp(inv.share(), "scope")
+    if scope_v.tag() != TAG_UNDEF {
+        if rkind != "direct" {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" Context receiver cannot declare a direct scope projection")
+        }
+        var scope = tl_require_object(pkg_name, scope_v, "invocation \"" + id + "\" scope")
+        var sctx = tl_require_string(pkg_name, scope.share(), "context", "invocation \"" + id + "\" scope")
+        var swire = tl_require_string(pkg_name, scope, "wire", "invocation \"" + id + "\" scope")
+        var found_p = JsVal.of_undefined()
+        if params_map.has_own(JsKey.str(swire)) {
+            found_p = params_map.get_prop(JsKey.str(swire))
+        }
+        var found_src = tl_gp(found_p.share(), "source")
+        var found_lk = tl_gp(found_p, "lookup")
+        if lookup_count != 1 || found_src.tag() != TAG_STR || found_src.as_str() != "lookup" || found_lk.tag() != TAG_STR || found_lk.as_str() != sctx {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" scope wire \"" + swire + "\" must select its only lookup parameter")
+        }
+    }
+    if rkind == "context" && tl_js_str_set_has(wires, rwire) {
+        tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" repeats Context wire field \"" + rwire + "\"")
+    }
+    tl_require_strict_codec(pkg_name, tl_gp(inv.share(), "result"), "invocation \"" + id + "\" result codec")
+    var inp_v = tl_gp(inv.share(), "input")
+    var invoke_v = tl_gp(inv.share(), "invoke")
+    if inp_v.tag() != TAG_UNDEF || invoke_v.tag() != TAG_UNDEF {
+        if rkind != "direct" {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" input/invoke require a direct receiver")
+        }
+        if inp_v.tag() != TAG_FUNC {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" has no input() selector")
+        }
+        if invoke_v.tag() != TAG_FUNC {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" has no invoke() function")
+        }
+    }
+    var loc_v = tl_gp(inv, "sourceLocation")
+    if loc_v.tag() != TAG_UNDEF {
+        var loc = tl_require_object(pkg_name, loc_v, "invocation \"" + id + "\" sourceLocation")
+        var _file = tl_require_string(pkg_name, loc.share(), "file", "invocation \"" + id + "\" sourceLocation")
+        if !tl_is_int_ge_1(tl_gp(loc.share(), "line")) {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" sourceLocation.line must be a positive integer")
+        }
+        if !tl_is_int_ge_1(tl_gp(loc, "column")) {
+            tl_throw("typert-loader: " + pkg_name + " invocation \"" + id + "\" sourceLocation.column must be a positive integer")
+        }
+    }
+}
+
+/// Narrow a dynamically imported typert module's `TYPERT` export to a contribution owned by `pkg_name`.
+pub fn validate_typert_manifest(pkg_name Str, exported JsVal) JsVal {
+    if exported.tag() != TAG_OBJECT {
+        tl_throw("typert-loader: " + pkg_name + " exports \"" + TYPERT_HOST_EXPORT + "\" but its module has no TYPERT manifest object")
+    }
+    var manifest = exported.share()
+    var mpkg = tl_gp(manifest.share(), "package")
+    if mpkg.tag() != TAG_STR || mpkg.as_str() != pkg_name {
+        var mpkg_json = "undefined"
+        if mpkg.tag() != TAG_UNDEF {
+            mpkg_json = js_json_stringify(mpkg)
+        }
+        tl_throw("typert-loader: " + pkg_name + " TYPERT manifest names package " + mpkg_json + " — the manifest must be owned by the package that exports it")
+    }
+    var face = tl_gp(manifest.share(), "face")
+    if face.tag() != TAG_STR || face.as_str() != "host" {
+        tl_throw("typert-loader: " + pkg_name + " exports \"" + TYPERT_HOST_EXPORT + "\" but TYPERT.face is not \"host\"")
+    }
+    var schemas = tl_gp(manifest.share(), "schemas")
+    if schemas.tag() != TAG_ARRAY {
+        tl_throw("typert-loader: " + pkg_name + " TYPERT.schemas must be an array")
+    }
+    var si = 0
+    while si < schemas.arr_len() {
+        var sv = schemas.arr_get(si)
+        if sv.tag() != TAG_OBJECT {
+            tl_throw("typert-loader: " + pkg_name + " TYPERT.schemas contains a non-object schema")
+        }
+        var sname = tl_require_string(pkg_name, sv.share(), "name", "schema")
+        var create_fn = tl_gp(sv, "create")
+        if create_fn.tag() != TAG_FUNC {
+            tl_throw("typert-loader: " + pkg_name + " TYPERT schema \"" + sname + "\" has no create() factory")
+        }
+        si = si + 1
+    }
+    var model = tl_require_object(pkg_name, tl_gp(manifest.share(), "model"), "TYPERT.model")
+    var services = tl_require_array(pkg_name, tl_gp(model.share(), "services"), "TYPERT.model.services")
+    var events = tl_require_array(pkg_name, tl_gp(model.share(), "events"), "TYPERT.model.events")
+    var objects = tl_require_array(pkg_name, tl_gp(model, "objects"), "TYPERT.model.objects")
+    var vi = 0
+    while vi < services.arr_len() {
+        var svc = tl_require_object(pkg_name, services.arr_get(vi), "service")
+        tl_require_documentation(pkg_name, svc.share(), "service")
+        var skey = tl_require_string(pkg_name, svc.share(), "key", "service")
+        var _sexp = tl_require_string(pkg_name, svc.share(), "exportName", "service")
+        tl_require_members(pkg_name, tl_gp(svc.share(), "members"), "service \"" + skey + "\"")
+        tl_require_types(pkg_name, tl_gp(svc, "types"), "service \"" + skey + "\"")
+        vi = vi + 1
+    }
+    var ei = 0
+    while ei < events.arr_len() {
+        var ev = tl_require_object(pkg_name, events.arr_get(ei), "event")
+        tl_require_documentation(pkg_name, ev.share(), "event")
+        var ename = tl_require_string(pkg_name, ev.share(), "name", "event")
+        var _esig = tl_require_string(pkg_name, ev.share(), "signature", "event \"" + ename + "\"")
+        var emode = tl_gp(ev, "mode")
+        if emode.tag() != TAG_UNDEF && emode.tag() != TAG_STR {
+            tl_throw("typert-loader: " + pkg_name + " event \"" + ename + "\" mode must be a string")
+        }
+        ei = ei + 1
+    }
+    var oi = 0
+    while oi < objects.arr_len() {
+        var obj = tl_require_object(pkg_name, objects.arr_get(oi), "object")
+        tl_require_documentation(pkg_name, obj.share(), "object")
+        var oname = tl_require_string(pkg_name, obj.share(), "name", "object")
+        var _oexp = tl_require_string(pkg_name, obj.share(), "exportName", "object")
+        tl_require_members(pkg_name, tl_gp(obj.share(), "members"), "object \"" + oname + "\"")
+        tl_require_types(pkg_name, tl_gp(obj, "types"), "object \"" + oname + "\"")
+        oi = oi + 1
+    }
+    var invs = tl_require_array(pkg_name, tl_gp(manifest, "invocations"), "TYPERT.invocations")
+    var ii = 0
+    while ii < invs.arr_len() {
+        tl_require_invocation(pkg_name, invs.arr_get(ii))
+        ii = ii + 1
+    }
+    return exported
+}
+
+fn tl_qualifies(st JsVal, entry_name Str) bool {
+    var configured = tl_gp(st.share(), "configured")
+    if tl_js_str_set_has(configured, entry_name) {
+        return true
+    }
+    var ctx_js = tl_gp(st, "ctx")
+    var loader = tl_gp(ctx_js, "loader")
+    if is_nullable(loader.share()) {
+        return false
+    }
+    var entries_fn = tl_gp(loader.share(), "entries")
+    if entries_fn.tag() != TAG_FUNC {
+        return false
+    }
+    var entries = tl_call_0(entries_fn, loader)
+    if entries.tag() == TAG_ARRAY {
+        var i = 0
+        while i < entries.arr_len() {
+            var entry = entries.arr_get(i)
+            var opts = tl_gp(entry.share(), "options")
+            var oname = tl_gp(opts, "name")
+            var fiber = tl_gp(entry.share(), "fiber")
+            var disabled = tl_gp(entry, "disabled")
+            var is_dis = disabled.tag() == TAG_BOOL && disabled.as_bool()
+            if oname.tag() == TAG_STR && oname.as_str() == entry_name && fiber.tag() != TAG_UNDEF && !is_dis {
+                return true
+            }
+            i = i + 1
+        }
+    }
+    return false
+}
+
+fn tl_resolve_artifact(st JsVal, pkg_name Str) JsVal {
+    var artifact_path = tl_gp(st.share(), "artifactPath")
+    var jk = JsKey.str(pkg_name)
+    if artifact_path.has_own(jk) {
+        return artifact_path.get_prop(jk)
+    }
+    var configured = tl_gp(st.share(), "configured")
+    var is_cfg = tl_js_str_set_has(configured, pkg_name)
+    var first_slash = tl_str_index_of(pkg_name, "/", 0)
+    if first_slash >= 0 && (pkg_name.slice(0, 1).to(Str) != "@" || tl_str_index_of(pkg_name, "/", first_slash + 1) >= 0) {
+        if is_cfg {
+            tl_throw("typert-loader: configured package \"" + pkg_name + "\" cannot be resolved from the config tree — add it to the composition package dependencies or remove it from packages")
+        }
+        artifact_path.set_str(pkg_name, JsVal.of_null())
+        return JsVal.of_null()
+    }
+    var ctx_js = tl_gp(st.share(), "ctx")
+    var base_url = tl_gp(st.share(), "baseUrl").as_str()
+    var pkg_path = ""
+    var pkg_obj = JsVal.of_undefined()
+    var resolve_ok = true
+    var resolve_err = JsVal.of_undefined()
+    var get_fn = tl_gp(ctx_js.share(), "get")
+    var packages = JsVal.of_undefined()
+    if get_fn.tag() == TAG_FUNC {
+        packages = tl_call_1(get_fn, ctx_js, JsVal.of_str("pluginPackages"))
+    }
+    if packages.tag() == TAG_OBJECT {
+        var pof = tl_gp(packages.share(), "packageOf")
+        if pof.tag() == TAG_FUNC {
+            try {
+                var rp = tl_call_2(pof, packages, JsVal.of_str(pkg_name), JsVal.of_str(base_url))
+                if is_nullable(rp.share()) {
+                    tl_throw("package is absent from the active resolver")
+                }
+                var mp = tl_gp(rp.share(), "manifestPath")
+                if mp.tag() == TAG_STR {
+                    pkg_path = mp.as_str()
+                } else {
+                    resolve_ok = false
+                    resolve_err = new_error_with_stack("package manifestPath is missing", "")
+                }
+                pkg_obj = tl_gp(rp, "manifest")
+            } catch m {
+                resolve_ok = false
+                resolve_err = take_thrown_val(m)
+            }
+        }
+    } else {
+        var host = tl_gp(st.share(), "host")
+        var rpj = tl_gp(host.share(), "resolvePackageJson")
+        if rpj.tag() == TAG_FUNC {
+            try {
+                var p = tl_call_2(rpj, host, JsVal.of_str(pkg_name), JsVal.of_str(base_url))
+                if p.tag() == TAG_STR {
+                    pkg_path = p.as_str()
+                } else {
+                    resolve_ok = false
+                    resolve_err = new_error_with_stack("cannot resolve package.json", "")
+                }
+            } catch m {
+                resolve_ok = false
+                resolve_err = take_thrown_val(m)
+            }
+        } else {
+            resolve_ok = false
+            resolve_err = new_error_with_stack("no host package resolver configured", "")
+        }
+    }
+    if !resolve_ok {
+        if is_cfg {
+            tl_throw_with_cause(
+                "typert-loader: configured package \"" + pkg_name + "\" cannot be resolved from the config tree — add it to the composition package dependencies or remove it from packages",
+                resolve_err,
+            )
+        }
+        artifact_path.set_str(pkg_name, JsVal.of_null())
+        return JsVal.of_null()
+    }
+    if pkg_obj.tag() != TAG_OBJECT {
+        var host2 = tl_gp(st, "host")
+        var rfs = tl_gp(host2.share(), "readFileSync")
+        if rfs.tag() != TAG_FUNC {
+            tl_throw("typert-loader: host readFileSync is not configured for " + pkg_path)
+        }
+        var raw_txt = tl_call_1(rfs, host2, JsVal.of_str(pkg_path))
+        if raw_txt.tag() != TAG_STR {
+            tl_throw("typert-loader: failed to read " + pkg_path)
+        }
+        pkg_obj = tl_parse_json(raw_txt.as_str())
+    }
+    var mname_v = tl_gp(pkg_obj.share(), "name")
+    var manifest_name = pkg_name
+    if mname_v.tag() == TAG_STR {
+        manifest_name = mname_v.as_str()
+    }
+    var rel_v = typert_export_of(manifest_name, tl_gp(pkg_obj, "exports"))
+    if rel_v.tag() == TAG_UNDEF {
+        if is_cfg {
+            tl_throw("typert-loader: configured package \"" + pkg_name + "\" does not export \"" + TYPERT_HOST_EXPORT + "\"")
+        }
+        artifact_path.set_str(pkg_name, JsVal.of_null())
+        return JsVal.of_null()
+    }
+    var resolved = JsVal.of_object()
+    resolved.set_str("packageName", JsVal.of_str(manifest_name))
+    resolved.set_str("path", JsVal.of_str(tl_join_path(tl_dirname(pkg_path), rel_v.as_str())))
+    artifact_path.set_str(pkg_name, resolved.share())
+    return resolved
+}
+
+fn tl_parse_json(raw Str) JsVal {
+    var host = tl_get_host()
+    var pj = tl_gp(host.share(), "parseJson")
+    if pj.tag() == TAG_FUNC {
+        return tl_call_1(pj, host, JsVal.of_str(raw))
+    }
+    tl_throw("typert-loader: host parseJson is not configured")
+    return JsVal.of_undefined()
+}
+
+fn tl_load_manifest(st JsVal, pkg_name Str, path Str) JsVal {
+    var manifests = tl_gp(st.share(), "manifests")
+    var jk = JsKey.str(pkg_name)
+    if manifests.has_own(jk) {
+        return manifests.get_prop(jk)
+    }
+    var host = tl_gp(st, "host")
+    var imp = tl_gp(host.share(), "importModule")
+    var file_url = tl_path_to_file_url(path)
+    var import_p = JsVal.of_undefined()
+    if imp.tag() == TAG_FUNC {
+        try {
+            import_p = tl_call_1(imp, host, JsVal.of_str(file_url))
+        } catch m {
+            var e = take_thrown_val(m)
+            import_p = promise_reject(e)
+        }
+    } else {
+        import_p = promise_reject(new_error_with_stack("host importModule is not configured", ""))
+    }
+    var ok_box = JsVal.of_object()
+    ok_box.set_str("pkgName", JsVal.of_str(pkg_name))
+    var err_box = JsVal.of_object()
+    err_box.set_str("pkgName", JsVal.of_str(pkg_name))
+    err_box.set_str("path", JsVal.of_str(path))
+    var loading = promise_then(
+        import_p,
+        tl_mk_fn("tlLoadOk", "tl_load_ok", ok_box),
+        tl_mk_fn("tlLoadErr", "tl_load_err", err_box),
+    )
+    manifests.set_str(pkg_name, loading.share())
+    return loading
+}
+
+fn tl_process_one(st JsVal, entry_name Str) JsVal {
+    var registered = tl_gp(st.share(), "registered")
+    var pending = tl_gp(st.share(), "pending")
+    var jk = JsKey.str(entry_name)
+    if !tl_qualifies(st.share(), entry_name) {
+        if registered.has_own(jk) {
+            var dispose_fn = registered.get_prop(jk)
+            var _d = registered.delete_own(jk)
+            if dispose_fn.tag() == TAG_FUNC {
+                return tl_call_0(dispose_fn, JsVal.of_undefined())
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if registered.has_own(jk) || pending.has_own(jk) {
+        return JsVal.of_undefined()
+    }
+    var artifact = tl_resolve_artifact(st.share(), entry_name)
+    if artifact.tag() == TAG_NULL || artifact.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var pkg_name = tl_gp(artifact.share(), "packageName").as_str()
+    var path = tl_gp(artifact, "path").as_str()
+    var loading = tl_load_manifest(st.share(), pkg_name, path)
+    var reg_box = JsVal.of_object()
+    reg_box.set_str("st", st.share())
+    reg_box.set_str("entryName", JsVal.of_str(entry_name))
+    var load_task = promise_then(
+        loading,
+        tl_mk_fn("tlRegOk", "tl_reg_ok", reg_box),
+        JsVal.of_undefined(),
+    )
+    pending.set_str(entry_name, load_task.share())
+    var settle_box = JsVal.of_object()
+    settle_box.set_str("pending", pending)
+    settle_box.set_str("entryName", JsVal.of_str(entry_name))
+    var settle_fn = tl_mk_fn("tlSettle", "tl_settle", settle_box)
+    var _ignored = promise_then(load_task.share(), settle_fn.share(), settle_fn)
+    return load_task
+}
+
+fn tl_flush(st JsVal, on_err JsVal) JsVal {
+    var dirty = tl_gp(st.share(), "dirty")
+    var keys = dirty.own_enumerable_string_keys()
+    var tasks = JsVal.of_array()
+    var i = 0
+    while i < keys.len() {
+        var entry_name = keys.get(i).clone()
+        tl_js_str_set_del(dirty.share(), entry_name)
+        try {
+            var load_task = tl_process_one(st.share(), entry_name)
+            if load_task.tag() != TAG_UNDEF {
+                var c_box = JsVal.of_object()
+                c_box.set_str("onErr", on_err.share())
+                var wrapped = promise_then(
+                    load_task,
+                    JsVal.of_undefined(),
+                    tl_mk_fn("tlCatchErr", "tl_catch_err", c_box),
+                )
+                tasks.arr_push(wrapped)
+            }
+        } catch m {
+            var e = take_thrown_val(m)
+            var _r = tl_call_1(on_err.share(), JsVal.of_undefined(), tl_to_error(e))
+        }
+        i = i + 1
+    }
+    return tasks
+}
+
+fn tl_dispatch(kind Str, data JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if kind == "tl_load_ok" {
+        var pkg_name = tl_gp(data, "pkgName").as_str()
+        var loaded_mod = tl_arg(args, 0)
+        return validate_typert_manifest(pkg_name, tl_gp(loaded_mod, "TYPERT"))
+    }
+    if kind == "tl_load_err" {
+        var pkg_name = tl_gp(data.share(), "pkgName").as_str()
+        var path = tl_gp(data, "path").as_str()
+        var cause = tl_arg(args, 0)
+        tl_throw("typert-loader: " + pkg_name + " exports \"" + TYPERT_HOST_EXPORT + "\" but importing " + path + " failed: " + tl_err_msg(cause))
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_reg_ok" {
+        var st = tl_gp(data.share(), "st")
+        var entry_name = tl_gp(data, "entryName").as_str()
+        var manifest = tl_arg(args, 0)
+        var active = tl_gp(st.share(), "active").as_bool()
+        var registered = tl_gp(st.share(), "registered")
+        if !active || !tl_qualifies(st.share(), entry_name) || registered.has_own(JsKey.str(entry_name)) {
+            return JsVal.of_undefined()
+        }
+        var ctx_js = tl_gp(st, "ctx")
+        var typert = tl_gp(ctx_js, "typert")
+        var reg_fn = tl_gp(typert.share(), "register")
+        var disposer = tl_call_1(reg_fn, typert, manifest)
+        registered.set_str(entry_name, disposer)
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_settle" {
+        var pending = tl_gp(data.share(), "pending")
+        var entry_name = tl_gp(data, "entryName").as_str()
+        var _d = pending.delete_own(JsKey.str(entry_name))
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_catch_err" {
+        var on_err = tl_gp(data, "onErr")
+        var err = tl_arg(args, 0)
+        var _r = tl_call_1(on_err, JsVal.of_undefined(), tl_to_error(err))
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_push_failure" {
+        var failures = tl_gp(data, "failures")
+        failures.arr_push(tl_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_log_err" {
+        var ctx_js = tl_gp(data, "ctx")
+        var logger = tl_gp(ctx_js, "logger")
+        var err_fn = tl_gp(logger.share(), "error")
+        if err_fn.tag() == TAG_FUNC {
+            var _r = tl_call_1(err_fn, logger, tl_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_effect_cleanup" {
+        var st = tl_gp(data, "st")
+        st.set_str("active", JsVal.of_bool(false))
+        var dirty = tl_gp(st, "dirty")
+        var dk = dirty.own_enumerable_string_keys()
+        var i = 0
+        while i < dk.len() {
+            tl_js_str_set_del(dirty.share(), dk.get(i).clone())
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_effect_setup" {
+        var st = tl_gp(data, "st")
+        return tl_mk_fn("tlEffectCleanup", "tl_effect_cleanup", data)
+    }
+    if kind == "tl_microtask_flush" {
+        var st = tl_gp(data, "st")
+        st.set_str("flushQueued", JsVal.of_bool(false))
+        var is_active = tl_gp(st.share(), "active").as_bool()
+        if !is_active {
+            return JsVal.of_undefined()
+        }
+        var lb = JsVal.of_object()
+        lb.set_str("ctx", tl_gp(st.share(), "ctx"))
+        var _tasks = tl_flush(st, tl_mk_fn("tlLogErr", "tl_log_err", lb))
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_on_plugin" {
+        var st = tl_gp(data, "st")
+        var fiber = tl_arg(args, 0)
+        var entry = tl_gp(fiber, "entry")
+        var opts = tl_gp(entry, "options")
+        var ename_v = tl_gp(opts, "name")
+        if ename_v.tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        var dirty = tl_gp(st.share(), "dirty")
+        tl_js_str_set_add(dirty, ename_v.as_str())
+        if tl_gp(st.share(), "flushQueued").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("flushQueued", JsVal.of_bool(true))
+        enqueue_microtask(tl_mk_fn("tlMicrotaskFlush", "tl_microtask_flush", data))
+        return JsVal.of_undefined()
+    }
+    if kind == "tl_after_init" {
+        var failures = tl_gp(data, "failures")
+        if failures.arr_len() > 0 {
+            var msg = "typert-loader: " + failures.arr_len().to(Str) + " typert contributor(s) failed to register:"
+            var i = 0
+            while i < failures.arr_len() {
+                msg = msg + "\n  - " + tl_err_msg(failures.arr_get(i))
+                i = i + 1
+            }
+            throw_js_val(tl_aggregate_error(failures, msg))
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+/// Scan current Loader entries during activation, then follow entry mounts and unmounts for this plugin's lifetime.
+pub fn apply(ctx Context, config JsVal) JsVal {
+    var ctx_js = ctx.js_val.share()
+    var base_url = tl_gp(ctx_js.share(), "baseUrl")
+    if base_url.tag() != TAG_STR {
+        return promise_reject(new_error_with_stack("typert-loader: ctx.baseUrl is unset — the loader needs the config-tree anchor to resolve plugin packages", ""))
+    }
+    var configured = JsVal.of_object()
+    var pkgs = tl_gp(config, "packages")
+    if pkgs.tag() == TAG_ARRAY {
+        var pi = 0
+        while pi < pkgs.arr_len() {
+            var pv = pkgs.arr_get(pi)
+            if pv.tag() == TAG_STR {
+                tl_js_str_set_add(configured.share(), pv.as_str())
+            }
+            pi = pi + 1
+        }
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("baseUrl", base_url)
+    st.set_str("host", tl_get_host())
+    st.set_str("configured", configured.share())
+    st.set_str("registered", JsVal.of_object())
+    st.set_str("pending", JsVal.of_object())
+    st.set_str("artifactPath", JsVal.of_object())
+    st.set_str("manifests", JsVal.of_object())
+    st.set_str("dirty", JsVal.of_object())
+    st.set_str("flushQueued", JsVal.of_bool(false))
+    st.set_str("active", JsVal.of_bool(true))
+
+    var box = JsVal.of_object()
+    box.set_str("st", st.share())
+    var ef_fn = tl_gp(ctx_js.share(), "effect")
+    if ef_fn.tag() == TAG_FUNC {
+        var _ef = tl_call_2(
+            ef_fn,
+            ctx_js.share(),
+            tl_mk_fn("tlEffectSetup", "tl_effect_setup", box.share()),
+            JsVal.of_str("typert loader lifetime"),
+        )
+    }
+    var on_fn = tl_gp(ctx_js.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _un = tl_call_2(
+            on_fn,
+            ctx_js.share(),
+            JsVal.of_str("internal/plugin"),
+            tl_mk_fn("tlOnPlugin", "tl_on_plugin", box),
+        )
+    }
+    var dirty = tl_gp(st.share(), "dirty")
+    var cfg_keys = configured.own_enumerable_string_keys()
+    var ci = 0
+    while ci < cfg_keys.len() {
+        tl_js_str_set_add(dirty.share(), cfg_keys.get(ci).clone())
+        ci = ci + 1
+    }
+    var loader = tl_gp(ctx_js, "loader")
+    if !is_nullable(loader.share()) {
+        var entries_fn = tl_gp(loader.share(), "entries")
+        if entries_fn.tag() == TAG_FUNC {
+            var entries = tl_call_0(entries_fn, loader)
+            if entries.tag() == TAG_ARRAY {
+                var ei = 0
+                while ei < entries.arr_len() {
+                    var e = entries.arr_get(ei)
+                    var oname = tl_gp(tl_gp(e, "options"), "name")
+                    if oname.tag() == TAG_STR {
+                        tl_js_str_set_add(dirty.share(), oname.as_str())
+                    }
+                    ei = ei + 1
+                }
+            }
+        }
+    }
+    var failures = JsVal.of_array()
+    var fb = JsVal.of_object()
+    fb.set_str("failures", failures.share())
+    var tasks = tl_flush(st, tl_mk_fn("tlPushFailure", "tl_push_failure", fb.share()))
+    var all_p = promise_all(tasks)
+    return promise_then(all_p, tl_mk_fn("tlAfterInit", "tl_after_init", fb), JsVal.of_undefined())
+}
+
+type TlCb as JsCallable {
+    pub kind Str
+    pub data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tl_dispatch(.kind.clone(), .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TlCb { kind: .kind.clone(), data: .data.share() }
+        return c
+    }
+}
+
+

@@ -1,0 +1,459 @@
+// Behavioral parity spec for PLAN-258 (`@deepseek-ai/dsh-typert-loader`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_accessor
+use cosmokit.index.is_nullable
+use cosmokit.misc.accessor_call_count
+use cosmokit.misc.register_getter_throw
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_typert_loader.index.TYPERT_HOST_EXPORT
+use dsh_typert_loader.index.PLUGIN_NAME
+use dsh_typert_loader.index.inject_services
+use dsh_typert_loader.index.validate_typert_manifest
+use dsh_typert_loader.index.set_typert_loader_host
+use dsh_typert_loader.index.reset_typert_loader_host
+use dsh_typert_loader.index.apply
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+type SpecCb as JsCallable {
+    pub kind Str
+    pub data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .kind == "pkg_of_ok" {
+            var p = args.get(0).as_str()
+            if .data.has_own(JsKey.str(p)) {
+                return .data.get_prop(JsKey.str(p))
+            }
+            return JsVal.of_undefined()
+        }
+        return spec_dispatch(.kind.clone(), .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { kind: .kind.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn mk_spec_fn(fn_name Str, kind Str, data JsVal) JsVal {
+    return register_js_function(fn_name, FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: kind, data: data })
+}
+
+fn spec_dispatch(kind Str, data JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if kind == "noop" {
+        return JsVal.of_undefined()
+    }
+    if kind == "getter_boom" {
+        var cnt = gp(data, "hits").as_int()
+        data.set_str("hits", JsVal.of_int(cnt + 1))
+        return JsVal.of_str("never")
+    }
+    if kind == "reg_manifest" {
+        var regs = gp(data, "regs")
+        regs.arr_push(args.get(0).share())
+        return mk_spec_fn("dispose", "dispose_noop", data)
+    }
+    if kind == "dispose_noop" {
+        var cnt = gp(data, "disposes").as_int()
+        data.set_str("disposes", JsVal.of_int(cnt + 1))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if kind == "resolve_pkg" {
+        var p = args.get(0).as_str()
+        if p == "@fixture/ok" {
+            return JsVal.of_str("/fake/node_modules/@fixture/ok/package.json")
+        }
+        if p == "@fixture/bad" {
+            return JsVal.of_str("/fake/node_modules/@fixture/bad/package.json")
+        }
+        return JsVal.of_undefined()
+    }
+    if kind == "import_mod" {
+        var u = args.get(0).as_str()
+        var loaded_mod = JsVal.of_object()
+        if str_contains(u, "@fixture/ok") {
+            var m = JsVal.of_object()
+            m.set_str("package", JsVal.of_str("@fixture/ok"))
+            m.set_str("face", JsVal.of_str("host"))
+            var schemas = JsVal.of_array()
+            var sc = JsVal.of_object()
+            sc.set_str("name", JsVal.of_str("Item"))
+            sc.set_str("create", mk_spec_fn("create", "noop", JsVal.of_object()))
+            schemas.arr_push(sc)
+            m.set_str("schemas", schemas)
+            var model = JsVal.of_object()
+            model.set_str("services", JsVal.of_array())
+            model.set_str("events", JsVal.of_array())
+            model.set_str("objects", JsVal.of_array())
+            m.set_str("model", model)
+            m.set_str("invocations", JsVal.of_array())
+            loaded_mod.set_str("TYPERT", m)
+        } else if str_contains(u, "@fixture/cond") {
+            var m2 = JsVal.of_object()
+            m2.set_str("package", JsVal.of_str("@fixture/cond"))
+            m2.set_str("face", JsVal.of_str("host"))
+            var schemas2 = JsVal.of_array()
+            var sc2 = JsVal.of_object()
+            sc2.set_str("name", JsVal.of_str("Cond"))
+            sc2.set_str("create", mk_spec_fn("create", "noop", JsVal.of_object()))
+            schemas2.arr_push(sc2)
+            m2.set_str("schemas", schemas2)
+            var model2 = JsVal.of_object()
+            model2.set_str("services", JsVal.of_array())
+            model2.set_str("events", JsVal.of_array())
+            model2.set_str("objects", JsVal.of_array())
+            m2.set_str("model", model2)
+            m2.set_str("invocations", JsVal.of_array())
+            loaded_mod.set_str("TYPERT", m2)
+        }
+        return promise_resolve(loaded_mod)
+    }
+    if kind == "empty_entries" {
+        return JsVal.of_array()
+    }
+    return JsVal.of_undefined()
+}
+
+fn make_strict_codec(sym Str) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("mode", JsVal.of_str("strict"))
+    c.set_str("typeSymbol", JsVal.of_str(sym))
+    c.set_str("create", mk_spec_fn("create", "noop", JsVal.of_object()))
+    return c
+}
+
+fn make_base_manifest() JsVal {
+    var m = JsVal.of_object()
+    m.set_str("package", JsVal.of_str("pkg"))
+    m.set_str("face", JsVal.of_str("host"))
+    m.set_str("schemas", JsVal.of_array())
+    var model = JsVal.of_object()
+    model.set_str("services", JsVal.of_array())
+    model.set_str("events", JsVal.of_array())
+    model.set_str("objects", JsVal.of_array())
+    m.set_str("model", model)
+    m.set_str("invocations", JsVal.of_array())
+    return m
+}
+
+fn make_valid_inv() JsVal {
+    var inv = JsVal.of_object()
+    inv.set_str("id", JsVal.of_str("pkg#goals/create"))
+    inv.set_str("service", JsVal.of_str("goals"))
+    inv.set_str("namespace", JsVal.of_str("goals"))
+    inv.set_str("method", JsVal.of_str("create"))
+    var recv = JsVal.of_object()
+    recv.set_str("kind", JsVal.of_str("direct"))
+    inv.set_str("invocation", recv)
+    var params = JsVal.of_array()
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str("request"))
+    p.set_str("wire", JsVal.of_str("request"))
+    p.set_str("source", JsVal.of_str("json"))
+    p.set_str("codec", make_strict_codec("pkg#Request"))
+    params.arr_push(p)
+    inv.set_str("parameters", params)
+    inv.set_str("result", make_strict_codec("pkg#Result"))
+    var loc = JsVal.of_object()
+    loc.set_str("file", JsVal.of_str("src/index.ts"))
+    loc.set_str("line", JsVal.of_int(1))
+    loc.set_str("column", JsVal.of_int(1))
+    inv.set_str("sourceLocation", loc)
+    return inv
+}
+
+fn case_1_constants_and_manifest() void {
+    var inj = inject_services()
+    var bad_pkg = false
+    var m1 = make_base_manifest()
+    m1.set_str("package", JsVal.of_str("other"))
+    try {
+        var _r = validate_typert_manifest("pkg", m1)
+    } catch m {
+        bad_pkg = str_contains(err_msg(take_thrown_val(m)), "must be owned by the package that exports it")
+    }
+    var bad_face = false
+    var m2 = make_base_manifest()
+    m2.set_str("face", JsVal.of_str("client"))
+    try {
+        var _r = validate_typert_manifest("pkg", m2)
+    } catch m {
+        bad_face = str_contains(err_msg(take_thrown_val(m)), "TYPERT.face is not \"host\"")
+    }
+    var bad_schemas = false
+    var m3 = make_base_manifest()
+    m3.set_str("schemas", JsVal.of_object())
+    try {
+        var _r = validate_typert_manifest("pkg", m3)
+    } catch m {
+        bad_schemas = str_contains(err_msg(take_thrown_val(m)), "TYPERT.schemas must be an array")
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("exportKey", JsVal.of_str(TYPERT_HOST_EXPORT))
+    f1.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    f1.set_str("injectLen", JsVal.of_int(inj.len()))
+    f1.set_str("inject0", JsVal.of_str(inj.get(0).clone()))
+    f1.set_str("inject1", JsVal.of_str(inj.get(1).clone()))
+    emit("case_1_manifest_validation", 1, "constants", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badPkg", JsVal.of_bool(bad_pkg))
+    f2.set_str("badFace", JsVal.of_bool(bad_face))
+    f2.set_str("badSchemas", JsVal.of_bool(bad_schemas))
+    emit("case_1_manifest_validation", 2, "top_level_errors", f2)
+    print("CASE_PASS|case_1_manifest_validation")
+}
+
+fn case_2_invocations_and_lazy_projection() void {
+    var m = make_base_manifest()
+    var inv = make_valid_inv()
+    var res_codec = gp(inv.share(), "result")
+    var gid = register_getter_throw("lazy jsonSchema getter must not be invoked")
+    define_accessor(res_codec, JsKey.str("jsonSchema"), gid, -1, true, true)
+    var invs = JsVal.of_array()
+    invs.arr_push(inv.share())
+    m.set_str("invocations", invs)
+    var _ok = validate_typert_manifest("pkg", m)
+    var getter_called = accessor_call_count(gid)
+
+    var bad_source = false
+    var ms = make_base_manifest()
+    var inv_s = make_valid_inv()
+    var ps = gp(inv_s.share(), "parameters")
+    ps.arr_get(0).set_str("source", JsVal.of_str("future"))
+    var invs_s = JsVal.of_array()
+    invs_s.arr_push(inv_s)
+    ms.set_str("invocations", invs_s)
+    try {
+        var _r = validate_typert_manifest("pkg", ms)
+    } catch m {
+        bad_source = str_contains(err_msg(take_thrown_val(m)), "parameter source must be \"json\" or \"lookup\"")
+    }
+
+    var dup_wire = false
+    var mw = make_base_manifest()
+    var inv_w = make_valid_inv()
+    var pw = gp(inv_w.share(), "parameters")
+    var p2 = JsVal.of_object()
+    p2.set_str("name", JsVal.of_str("again"))
+    p2.set_str("wire", JsVal.of_str("request"))
+    p2.set_str("source", JsVal.of_str("json"))
+    p2.set_str("codec", make_strict_codec("pkg#Request"))
+    pw.arr_push(p2)
+    var invs_w = JsVal.of_array()
+    invs_w.arr_push(inv_w)
+    mw.set_str("invocations", invs_w)
+    try {
+        var _r = validate_typert_manifest("pkg", mw)
+    } catch m {
+        dup_wire = str_contains(err_msg(take_thrown_val(m)), "repeats wire field \"request\"")
+    }
+
+    var bad_line = false
+    var ml = make_base_manifest()
+    var inv_l = make_valid_inv()
+    gp(inv_l.share(), "sourceLocation").set_str("line", JsVal.of_int(0))
+    var invs_l = JsVal.of_array()
+    invs_l.arr_push(inv_l)
+    ml.set_str("invocations", invs_l)
+    try {
+        var _r = validate_typert_manifest("pkg", ml)
+    } catch m {
+        bad_line = str_contains(err_msg(take_thrown_val(m)), "sourceLocation.line must be a positive integer")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("getterCalled", JsVal.of_int(getter_called))
+    emit("case_2_invocation_validation", 1, "lazy_getter", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badSource", JsVal.of_bool(bad_source))
+    f2.set_str("dupWire", JsVal.of_bool(dup_wire))
+    f2.set_str("badLine", JsVal.of_bool(bad_line))
+    emit("case_2_invocation_validation", 2, "invocation_errors", f2)
+    print("CASE_PASS|case_2_invocation_validation")
+}
+
+fn provide_svc(ctx_js JsVal, svc_name Str, svc_val JsVal) void {
+    var pf = gp(ctx_js.share(), "provide")
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(svc_name))
+    args.push(svc_val)
+    var _r = proxy_apply(pf, ctx_js, args)
+}
+
+fn case_3_exports_and_apply() void {
+    var ctx0 = Context.new()
+    var p0 = apply(ctx0, JsVal.of_object())
+    drain_microtasks()
+    var unset_base = str_contains(err_msg(promise_reason(p0)), "ctx.baseUrl is unset")
+
+    var ctx1 = Context.new()
+    var _b1 = proxy_set(ctx1.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///fake/cordis.yml"), ctx1.js_val.share())
+    var reg_box = JsVal.of_object()
+    var regs = JsVal.of_array()
+    reg_box.set_str("regs", regs.share())
+    reg_box.set_str("disposes", JsVal.of_int(0))
+    var typert_svc = JsVal.of_object()
+    typert_svc.set_str("register", mk_spec_fn("register", "reg_manifest", reg_box.share()))
+    var loader_svc = JsVal.of_object()
+    loader_svc.set_str("entries", mk_spec_fn("entries", "empty_entries", JsVal.of_object()))
+    provide_svc(ctx1.js_val.share(), "typert", typert_svc)
+    provide_svc(ctx1.js_val.share(), "loader", loader_svc)
+
+    var cfg = JsVal.of_object()
+    var cfg_pkgs = JsVal.of_array()
+    cfg_pkgs.arr_push(JsVal.of_str("@fixture/ok"))
+    cfg_pkgs.arr_push(JsVal.of_str("@fixture/cond"))
+    cfg.set_str("packages", cfg_pkgs)
+
+    var host2 = JsVal.of_object()
+    host2.set_str("resolvePackageJson", mk_spec_fn("resolvePkg", "resolve_pkg", JsVal.of_object()))
+    host2.set_str("importModule", mk_spec_fn("importMod", "import_mod", JsVal.of_object()))
+
+    var pmap = JsVal.of_object()
+    var ok_entry = JsVal.of_object()
+    ok_entry.set_str("manifestPath", JsVal.of_str("/fake/node_modules/@fixture/ok/package.json"))
+    ok_entry.set_str("manifest", ok_manifest_copy())
+    pmap.set_str("@fixture/ok", ok_entry)
+
+    var cond_manifest = JsVal.of_object()
+    cond_manifest.set_str("name", JsVal.of_str("@fixture/cond"))
+    var cond_ex = JsVal.of_object()
+    var cond_obj = JsVal.of_object()
+    cond_obj.set_str("default", JsVal.of_str("./cond.host.js"))
+    cond_ex.set_str("./typert", cond_obj)
+    cond_manifest.set_str("exports", cond_ex)
+    var cond_entry = JsVal.of_object()
+    cond_entry.set_str("manifestPath", JsVal.of_str("/fake/node_modules/@fixture/cond/package.json"))
+    cond_entry.set_str("manifest", cond_manifest)
+    pmap.set_str("@fixture/cond", cond_entry)
+
+    var bad_manifest = JsVal.of_object()
+    bad_manifest.set_str("name", JsVal.of_str("@fixture/badexp"))
+    var bad_ex = JsVal.of_object()
+    bad_ex.set_str("./typert", JsVal.of_int(42))
+    bad_manifest.set_str("exports", bad_ex)
+    var bad_entry = JsVal.of_object()
+    bad_entry.set_str("manifestPath", JsVal.of_str("/fake/node_modules/@fixture/badexp/package.json"))
+    bad_entry.set_str("manifest", bad_manifest)
+    pmap.set_str("@fixture/badexp", bad_entry)
+
+    var pp = JsVal.of_object()
+    pp.set_str("packageOf", mk_spec_fn("packageOf", "pkg_of_ok", pmap))
+    provide_svc(ctx1.js_val.share(), "pluginPackages", pp.share())
+    set_typert_loader_host(host2)
+    var _p1 = apply(ctx1, cfg)
+    drain_microtasks()
+
+    var ok_reg = false
+    var cond_reg = false
+    var ri = 0
+    while ri < regs.arr_len() {
+        var rpkg = gp(regs.arr_get(ri), "package")
+        if rpkg.tag() == TAG_STR && rpkg.as_str() == "@fixture/ok" { ok_reg = true }
+        if rpkg.tag() == TAG_STR && rpkg.as_str() == "@fixture/cond" { cond_reg = true }
+        ri = ri + 1
+    }
+
+    var ctx_bad = Context.new()
+    var _b2 = proxy_set(ctx_bad.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///fake/cordis.yml"), ctx_bad.js_val.share())
+    provide_svc(ctx_bad.js_val.share(), "typert", JsVal.of_object())
+    var loader_bad = JsVal.of_object()
+    loader_bad.set_str("entries", mk_spec_fn("entries", "empty_entries", JsVal.of_object()))
+    provide_svc(ctx_bad.js_val.share(), "loader", loader_bad)
+    provide_svc(ctx_bad.js_val.share(), "pluginPackages", pp)
+    var cfg_bad = JsVal.of_object()
+    var bad_pkgs = JsVal.of_array()
+    bad_pkgs.arr_push(JsVal.of_str("@fixture/badexp"))
+    cfg_bad.set_str("packages", bad_pkgs)
+    var p_bad = apply(ctx_bad, cfg_bad)
+    drain_microtasks()
+    var bad_exp = str_contains(err_msg(promise_reason(p_bad)), "must be a string or an object with a string default")
+
+    var reg_count = regs.arr_len()
+    reset_typert_loader_host()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("okRegistered", JsVal.of_bool(ok_reg))
+    f1.set_str("condRegistered", JsVal.of_bool(cond_reg))
+    f1.set_str("badExport", JsVal.of_bool(bad_exp))
+    emit("case_3_exports_and_apply", 1, "exports", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unsetBase", JsVal.of_bool(unset_base))
+    f2.set_str("regCount", JsVal.of_int(reg_count))
+    emit("case_3_exports_and_apply", 2, "apply", f2)
+    print("CASE_PASS|case_3_exports_and_apply")
+}
+
+fn ok_manifest_copy() JsVal {
+    var m = JsVal.of_object()
+    m.set_str("name", JsVal.of_str("@fixture/ok"))
+    var ex = JsVal.of_object()
+    ex.set_str("./typert", JsVal.of_str("./typert.host.js"))
+    m.set_str("exports", ex)
+    return m
+}
+
+
+
+fn main() {
+    case_1_constants_and_manifest()
+    case_2_invocations_and_lazy_projection()
+    case_3_exports_and_apply()
+    print("ALL_SPEC_PASS|3")
+}
