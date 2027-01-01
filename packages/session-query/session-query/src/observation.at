@@ -1,0 +1,751 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` live/prepared observations mirrored from
+// `packages/session-query/session-query/src/observation.ts`
+// (blob 5254a40f0c2b29d8e1f895d6371530fbdf64fa9f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.sym_dispose
+use dsh_llm.error.is_js_error
+use dsh_session.types.session_log_offset
+use dsh_session.types.session_seq
+use config.SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE
+use config.session_query_error_create
+use config.throw_session_query_error
+use cold_read.read_cold_session_log
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn ob_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ob_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn ob_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ob_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ob_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = ObsCb { op: op, st: st }
+    return register_js_function(op.clone(), 3, false, JsVal.of_undefined(), cb)
+}
+
+fn ob_deep_clone(v JsVal, depth int) JsVal {
+    if depth > 64 {
+        return v
+    }
+    var t = v.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var out = JsVal.of_array()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            out.arr_push(ob_deep_clone(v.arr_get(i), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var out = JsVal.of_object()
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            out.set_str(k.clone(), ob_deep_clone(ob_gp(v.share(), k), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn ob_error_message(err JsVal) Str {
+    if is_js_error(err.share()) {
+        var mv = ob_gp(err, "message")
+        if mv.tag() == TAG_STR {
+            return mv.as_str()
+        }
+    }
+    return "unknown error"
+}
+
+fn ob_has_error_name(err JsVal, name Str) bool {
+    if !is_js_error(err.share()) {
+        return false
+    }
+    var nv = ob_gp(err, "name")
+    return nv.tag() == TAG_STR && nv.as_str() == name
+}
+
+fn ob_not_found(session_id Str, cause JsVal) JsVal {
+    var opts = JsVal.of_undefined()
+    if cause.tag() != TAG_UNDEFINED {
+        var o = JsVal.of_object()
+        o.set_str("cause", cause)
+        opts = o
+    }
+    return session_query_error_create("session \"" + session_id + "\" not found", "SESSION_QUERY_SESSION_NOT_FOUND", opts)
+}
+
+fn ob_throw_if_aborted(signal JsVal) void {
+    if signal.tag() == TAG_UNDEFINED || signal.tag() == TAG_NULL {
+        return
+    }
+    var ab = ob_gp(signal.share(), "aborted")
+    if !(ab.tag() == TAG_BOOL && ab.as_bool()) {
+        return
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", ob_gp(signal, "reason"))
+    throw_session_query_error("session observation was aborted", "SESSION_QUERY_ABORTED", opts)
+}
+
+fn ob_map_persistence_failure(session_id Str, err JsVal) JsVal {
+    if ob_has_error_name(err.share(), "SessionPersistenceNotFoundError") {
+        return ob_not_found(session_id, err)
+    }
+    if ob_has_error_name(err.share(), "SessionPersistenceCorruptionError") {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err.share())
+        return session_query_error_create("stored session \"" + session_id + "\" is corrupt: " + ob_error_message(err), "SESSION_QUERY_CORRUPT_SESSION", opts)
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err.share())
+    return session_query_error_create("failed to observe session \"" + session_id + "\": " + ob_error_message(err), "SESSION_QUERY_PERSISTENCE_FAILED", opts)
+}
+
+fn ob_ctx_get(ctx_js JsVal, service_name Str) JsVal {
+    var get_fn = ob_gp(ctx_js.share(), "get")
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(service_name))
+    return proxy_apply(get_fn, ctx_js, args)
+}
+
+fn ob_sessions_get(ctx_js JsVal, session_id JsVal) JsVal {
+    var sessions = ob_gp(ctx_js, "sessions")
+    var get_fn = ob_gp(sessions.share(), "get")
+    var args = List<JsVal>.new()
+    args.push(session_id.move)
+    return proxy_apply(get_fn, sessions, args)
+}
+
+fn ob_cache_find_idx(cache JsVal, sid Str) int {
+    var n = cache.arr_len()
+    var i = 0
+    while i < n {
+        if ob_str(ob_gp(cache.arr_get(i), "id")) == sid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ob_cache_delete(st JsVal, sid Str) void {
+    var cache = ob_gp(st.share(), "cache")
+    var n = cache.arr_len()
+    var next = JsVal.of_array()
+    var i = 0
+    while i < n {
+        var pair = cache.arr_get(i)
+        if ob_str(ob_gp(pair.share(), "id")) != sid {
+            next.arr_push(pair)
+        }
+        i = i + 1
+    }
+    st.set_str("cache", next)
+}
+
+fn ob_cache_set(st JsVal, sid Str, entry JsVal) void {
+    ob_cache_delete(st.share(), sid.clone())
+    var cache = ob_gp(st, "cache")
+    var pair = JsVal.of_object()
+    pair.set_str("id", JsVal.of_str(sid))
+    pair.set_str("entry", entry)
+    cache.arr_push(pair)
+}
+
+fn ob_evict_past_capacity(st JsVal, keep JsVal) void {
+    var cap = ob_gp(st.share(), "capacity").as_int()
+    var cache = ob_gp(st.share(), "cache")
+    if cache.arr_len() <= cap {
+        return
+    }
+    var kept_count = cache.arr_len()
+    var next = JsVal.of_array()
+    var i = 0
+    var n = cache.arr_len()
+    while i < n {
+        var pair = cache.arr_get(i)
+        var cand = ob_gp(pair.share(), "entry")
+        var is_keep = keep.tag() != TAG_UNDEFINED && cand.same_ref(keep.share())
+        var refs = ob_gp(cand, "refs").as_int()
+        if kept_count > cap && !is_keep && refs <= 0 {
+            kept_count = kept_count - 1
+        } else {
+            next.arr_push(pair)
+        }
+        i = i + 1
+    }
+    st.set_str("cache", next)
+}
+
+fn ob_same_val(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        if (ta == TAG_INT || ta == TAG_NEG_ZERO || ta == TAG_FLOAT) && (tb == TAG_INT || tb == TAG_NEG_ZERO || tb == TAG_FLOAT) {
+            var fa = 0.0d
+            var fb = 0.0d
+            if ta == TAG_INT {
+                fa = a.as_int().to(f64)
+            } else if ta == TAG_FLOAT {
+                fa = a.as_f64()
+            }
+            if tb == TAG_INT {
+                fb = b.as_int().to(f64)
+            } else if tb == TAG_FLOAT {
+                fb = b.as_f64()
+            }
+            return fa == fb
+        }
+        return false
+    }
+    if ta == TAG_STR {
+        return a.as_str() == b.as_str()
+    }
+    if ta == TAG_INT {
+        return a.as_int() == b.as_int()
+    }
+    return a.same_ref(b)
+}
+
+fn ob_cached_entry_strict(st JsVal, persistence_id JsVal, sid Str, revision JsVal) JsVal {
+    var cache = ob_gp(st.share(), "cache")
+    var idx = ob_cache_find_idx(cache.share(), sid.clone())
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var entry = ob_gp(cache.arr_get(idx), "entry")
+    var eid = ob_gp(entry.share(), "persistenceIdentity")
+    var erev = ob_gp(entry.share(), "revision")
+    if !ob_same_val(eid, persistence_id) || !ob_same_val(erev, revision) {
+        return JsVal.of_undefined()
+    }
+    ob_cache_set(st, sid, entry.share())
+    return entry
+}
+
+fn ob_store(st JsVal, sid Str, entry JsVal) void {
+    ob_cache_set(st.share(), sid, entry.share())
+    ob_evict_past_capacity(st, entry)
+}
+
+fn ob_prepared_lease(st JsVal, sid Str, entry JsVal, projections JsVal) JsVal {
+    var cur_refs = ob_gp(entry.share(), "refs").as_int()
+    entry.set_str("refs", JsVal.of_int(cur_refs + 1))
+    return ob_make_prepared_lease_obj(st, sid, entry, projections)
+}
+
+fn ob_make_prepared_lease_obj(st JsVal, sid Str, entry JsVal, projections JsVal) JsVal {
+    var lst = JsVal.of_object()
+    lst.set_str("reader", st)
+    lst.set_str("sessionId", JsVal.of_str(sid))
+    lst.set_str("entry", entry.share())
+    lst.set_str("projections", projections.share())
+    lst.set_str("disposed", JsVal.of_bool(false))
+
+    var session = ob_gp(entry.share(), "session")
+    var events = ob_gp(entry.share(), "events")
+    var cursor = JsVal.of_int(-1)
+    if ob_is_array(events.share()) && events.arr_len() > 0 {
+        cursor = ob_gp(events.arr_get(events.arr_len() - 1), "seq")
+    }
+    var obs = JsVal.of_object()
+    obs.set_str("source", JsVal.of_str("prepared"))
+    obs.set_str("header", ob_gp(session.share(), "header"))
+    obs.set_str("inheritedEventCount", ob_gp(session, "inheritedEventCount"))
+    obs.set_str("events", events)
+    obs.set_str("cursor", cursor)
+    obs.set_str("revision", ob_gp(entry, "revision"))
+    if projections.tag() != TAG_UNDEFINED {
+        obs.set_str("projections", projections)
+    }
+    obs.set_str("retain", ob_mk_cb("prep_retain", lst.share()))
+    obs.set_prop(JsKey.sym(sym_dispose()), ob_mk_cb("prep_dispose", lst))
+    return obs
+}
+
+type LiveObsHandler as JsProxyHandler {
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, _receiver JsVal) JsVal {
+        if !prop.is_sym() && prop.str_key == "events" {
+            var mat = ob_gp(.state.share(), "materialized")
+            if mat.tag() == TAG_UNDEFINED {
+                var session = ob_gp(.state.share(), "session")
+                var seq = ob_gp(.state.share(), "seq")
+                var snap_fn = ob_gp(session.share(), "snapshotEvents")
+                var sargs = List<JsVal>.new()
+                sargs.push(session_log_offset(JsVal.of_int(0)))
+                sargs.push(seq.move)
+                mat = proxy_apply(snap_fn, session, sargs)
+                .state.set_str("materialized", mat.share())
+            }
+            return mat
+        }
+        return target.get_prop(prop)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, _receiver JsVal) bool {
+        if !prop.is_sym() && prop.str_key == "events" {
+            return false
+        }
+        target.set_prop(prop, value)
+        return true
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if !prop.is_sym() && prop.str_key == "events" {
+            return true
+        }
+        return target.has_prop(prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = LiveObsHandler { state: .state.share() }
+        return h
+    }
+}
+
+fn ob_make_live_lease_obj(shared_st JsVal) JsVal {
+    var lst = JsVal.of_object()
+    lst.set_str("shared", shared_st.share())
+    lst.set_str("disposed", JsVal.of_bool(false))
+
+    var session = ob_gp(shared_st.share(), "session")
+    var seq = ob_gp(shared_st.share(), "seq").as_int()
+    var cursor = JsVal.of_int(-1)
+    if seq != 0 {
+        cursor = session_seq(JsVal.of_int(seq - 1))
+    }
+    var projections = ob_gp(shared_st.share(), "projections")
+    var target = JsVal.of_object()
+    target.set_str("source", JsVal.of_str("live"))
+    target.set_str("header", ob_gp(session.share(), "header"))
+    target.set_str("inheritedEventCount", ob_gp(session, "inheritedEventCount"))
+    target.set_str("cursor", cursor)
+    if projections.tag() != TAG_UNDEFINED {
+        target.set_str("projections", projections)
+    }
+    target.set_str("retain", ob_mk_cb("live_retain", lst.share()))
+    target.set_prop(JsKey.sym(sym_dispose()), ob_mk_cb("live_dispose", lst))
+    var h JsProxyHandler = LiveObsHandler { state: shared_st }
+    return create_proxy(target, h)
+}
+
+fn ob_live(ctx_js JsVal, session JsVal, projection_mode Str) JsVal {
+    var seq_v = ob_gp(session.share(), "seq")
+    var projections = JsVal.of_undefined()
+    if projection_mode != "none" {
+        var registry = ob_ctx_get(ctx_js, "sessionProjections")
+        if registry.tag() != TAG_UNDEFINED && registry.tag() != TAG_NULL {
+            try {
+                var snap_fn = ob_gp(registry.share(), "snapshot")
+                var sargs = List<JsVal>.new()
+                sargs.push(session.share())
+                projections = proxy_apply(snap_fn, registry, sargs)
+            } catch m {
+                var err = take_thrown_val(m)
+                var sid = ob_str(ob_gp(session, "id"))
+                var opts = JsVal.of_object()
+                opts.set_str("cause", err.share())
+                throw_session_query_error("failed to project session \"" + sid + "\": " + ob_error_message(err), "SESSION_QUERY_CORRUPT_SESSION", opts)
+                return JsVal.of_undefined()
+            }
+        }
+    }
+    var shared_st = JsVal.of_object()
+    shared_st.set_str("session", session)
+    shared_st.set_str("seq", seq_v)
+    shared_st.set_str("projections", projections)
+    shared_st.set_str("materialized", JsVal.of_undefined())
+    return ob_make_live_lease_obj(shared_st)
+}
+
+fn ob_prepared_projections(ctx_js JsVal, entry JsVal) JsVal {
+    var registry = ob_ctx_get(ctx_js.share(), "sessionProjections")
+    if registry.tag() == TAG_UNDEFINED || registry.tag() == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    var cache = ob_ctx_get(ctx_js, "sessionProjectionCache")
+    var session = ob_gp(entry.share(), "session")
+    var events = ob_gp(entry, "events")
+    if cache.tag() == TAG_UNDEFINED || cache.tag() == TAG_NULL {
+        var hfn = ob_gp(registry.share(), "hydrate")
+        var hargs = List<JsVal>.new()
+        hargs.push(session.move)
+        hargs.push(JsVal.of_object())
+        hargs.push(events.move)
+        hargs.push(session_log_offset(JsVal.of_int(0)))
+        return proxy_apply(hfn, registry, hargs)
+    }
+    var cfn = ob_gp(cache.share(), "hydratePrepared")
+    var cargs = List<JsVal>.new()
+    cargs.push(session.move)
+    cargs.push(events.move)
+    return proxy_apply(cfn, cache, cargs)
+}
+
+fn ob_acquire_step(ast JsVal) JsVal {
+    var reader = ob_gp(ast.share(), "reader")
+    var ctx_js = ob_gp(reader.share(), "ctx")
+    var sid_v = ob_gp(ast.share(), "sessionId")
+    var sid = ob_str(sid_v.share())
+    var sig = ob_gp(ast.share(), "signal")
+    var pmode = ob_str(ob_gp(ast.share(), "projectionMode"))
+    try {
+        ob_throw_if_aborted(sig.share())
+        var live = ob_sessions_get(ctx_js.share(), sid_v.share())
+        if live.tag() != TAG_UNDEFINED && live.tag() != TAG_NULL {
+            var obs = ob_live(ctx_js, live.share(), pmode)
+            var out = JsVal.of_object()
+            out.set_str("observation", obs)
+            out.set_str("session", live)
+            return promise_resolve(out)
+        }
+        var persistence = ob_ctx_get(ctx_js, "sessionPersistence")
+        if persistence.tag() == TAG_UNDEFINED || persistence.tag() == TAG_NULL {
+            return promise_reject(ob_not_found(sid, JsVal.of_undefined()))
+        }
+        ast.set_str("persistence", persistence.share())
+        var stat_fn = ob_gp(persistence.share(), "stat")
+        var sargs = List<JsVal>.new()
+        sargs.push(sid_v.move)
+        if sig.tag() != TAG_UNDEFINED {
+            var opts = JsVal.of_object()
+            opts.set_str("signal", sig)
+            sargs.push(opts.move)
+        }
+        var sp = promise_resolve(JsVal.of_undefined())
+        try {
+            sp = promise_resolve(proxy_apply(stat_fn, persistence, sargs))
+        } catch m {
+            sp = promise_reject(take_thrown_val(m))
+        }
+        return promise_then(sp, ob_mk_cb("after_stat_ok", ast.share()), ob_mk_cb("after_stat_err", ast))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+type ObsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .st.share()
+        if .op == "prep_retain" {
+            if ob_gp(st.share(), "disposed").as_bool() {
+                var sid = ob_str(ob_gp(st, "sessionId"))
+                throw_plain_error("Error", "session observation \"" + sid + "\" is disposed")
+                return JsVal.of_undefined()
+            }
+            var entry = ob_gp(st.share(), "entry")
+            entry.set_str("refs", JsVal.of_int(ob_gp(entry.share(), "refs").as_int() + 1))
+            return ob_make_prepared_lease_obj(ob_gp(st.share(), "reader"), ob_str(ob_gp(st.share(), "sessionId")), entry, ob_gp(st, "projections"))
+        }
+        if .op == "prep_dispose" {
+            if ob_gp(st.share(), "disposed").as_bool() {
+                return JsVal.of_undefined()
+            }
+            st.set_str("disposed", JsVal.of_bool(true))
+            var entry = ob_gp(st.share(), "entry")
+            var next_refs = ob_gp(entry.share(), "refs").as_int() - 1
+            entry.set_str("refs", JsVal.of_int(next_refs))
+            if next_refs == 0 {
+                ob_evict_past_capacity(ob_gp(st, "reader"), JsVal.of_undefined())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "live_retain" {
+            if ob_gp(st.share(), "disposed").as_bool() {
+                var shared_st = ob_gp(st, "shared")
+                var sid = ob_str(ob_gp(ob_gp(shared_st, "session"), "id"))
+                throw_plain_error("Error", "session observation \"" + sid + "\" is disposed")
+                return JsVal.of_undefined()
+            }
+            return ob_make_live_lease_obj(ob_gp(st, "shared"))
+        }
+        if .op == "live_dispose" {
+            st.set_str("disposed", JsVal.of_bool(true))
+            return JsVal.of_undefined()
+        }
+        if .op == "after_stat_err" {
+            var err = ob_arg(args, 0)
+            var sig = ob_gp(st.share(), "signal")
+            ob_throw_if_aborted(sig)
+            var sid = ob_str(ob_gp(st, "sessionId"))
+            throw_js_val(ob_map_persistence_failure(sid, err))
+            return JsVal.of_undefined()
+        }
+        if .op == "after_stat_ok" {
+            var snapshot = ob_arg(args, 0)
+            var sig = ob_gp(st.share(), "signal")
+            ob_throw_if_aborted(sig.share())
+            var sid_v = ob_gp(st.share(), "sessionId")
+            var sid = ob_str(sid_v.share())
+            if snapshot.tag() == TAG_UNDEFINED || snapshot.tag() == TAG_NULL {
+                throw_js_val(ob_not_found(sid, JsVal.of_undefined()))
+                return JsVal.of_undefined()
+            }
+            var snap_id = ob_str(ob_gp(ob_gp(snapshot.share(), "header"), "id"))
+            if snap_id != sid {
+                throw_session_query_error("session persistence returned \"" + snap_id + "\" for \"" + sid + "\"", "SESSION_QUERY_SOURCE_CONFLICT", JsVal.of_undefined())
+                return JsVal.of_undefined()
+            }
+            var reader = ob_gp(st.share(), "reader")
+            var ctx_js = ob_gp(reader.share(), "ctx")
+            var pmode = ob_str(ob_gp(st.share(), "projectionMode"))
+            var attached = ob_sessions_get(ctx_js.share(), sid_v.share())
+            if attached.tag() != TAG_UNDEFINED && attached.tag() != TAG_NULL {
+                var obs = ob_live(ctx_js, attached.share(), pmode)
+                var out = JsVal.of_object()
+                out.set_str("observation", obs)
+                out.set_str("session", attached)
+                return out
+            }
+            var persistence = ob_gp(st.share(), "persistence")
+            var pid = ob_gp(persistence.share(), "identity")
+            var rev = ob_gp(snapshot, "revision")
+            var entry = ob_cached_entry_strict(reader.share(), pid.share(), sid.clone(), rev.share())
+            if entry.tag() != TAG_UNDEFINED {
+                var projections = JsVal.of_undefined()
+                if pmode != "none" {
+                    try {
+                        projections = ob_prepared_projections(ctx_js, entry.share())
+                    } catch m {
+                        var err = take_thrown_val(m)
+                        var opts = JsVal.of_object()
+                        opts.set_str("cause", err.share())
+                        throw_session_query_error("failed to project session \"" + sid + "\": " + ob_error_message(err), "SESSION_QUERY_CORRUPT_SESSION", opts)
+                        return JsVal.of_undefined()
+                    }
+                }
+                var out = JsVal.of_object()
+                out.set_str("observation", ob_prepared_lease(reader, sid, entry.share(), projections))
+                out.set_str("session", ob_gp(entry, "session"))
+                return out
+            }
+            st.set_str("revision", rev)
+            st.set_str("persistenceIdentity", pid)
+            var lp = promise_resolve(JsVal.of_undefined())
+            try {
+                lp = read_cold_session_log(persistence, sid_v, sig)
+            } catch m {
+                lp = promise_reject(take_thrown_val(m))
+            }
+            return promise_then(lp, ob_mk_cb("after_load_ok", st.share()), ob_mk_cb("after_load_err", st))
+        }
+        if .op == "after_load_err" {
+            var err = ob_arg(args, 0)
+            ob_throw_if_aborted(ob_gp(st.share(), "signal"))
+            var sid = ob_str(ob_gp(st, "sessionId"))
+            throw_js_val(ob_map_persistence_failure(sid, err))
+            return JsVal.of_undefined()
+        }
+        if .op == "after_load_ok" {
+            var loaded = ob_arg(args, 0)
+            var sig = ob_gp(st.share(), "signal")
+            ob_throw_if_aborted(sig)
+            var reader = ob_gp(st.share(), "reader")
+            var ctx_js = ob_gp(reader.share(), "ctx")
+            var sid_v = ob_gp(st.share(), "sessionId")
+            var sid = ob_str(sid_v.share())
+            var pmode = ob_str(ob_gp(st.share(), "projectionMode"))
+            var attached = ob_sessions_get(ctx_js.share(), sid_v.share())
+            if attached.tag() != TAG_UNDEFINED && attached.tag() != TAG_NULL {
+                var obs = ob_live(ctx_js, attached.share(), pmode)
+                var out = JsVal.of_object()
+                out.set_str("observation", obs)
+                out.set_str("session", attached)
+                return out
+            }
+            var seed = ob_gp(loaded.share(), "events")
+            var sessions = ob_gp(ctx_js.share(), "sessions")
+            var prep_fn = ob_gp(sessions.share(), "prepare")
+            var prep_opts = JsVal.of_object()
+            prep_opts.set_str("seed", seed.share())
+            prep_opts.set_str("meta", ob_deep_clone(ob_gp(loaded.share(), "header"), 0))
+            prep_opts.set_str("inheritedEventCount", ob_gp(loaded.share(), "inheritedEventCount"))
+            prep_opts.set_str("eventState", ob_gp(loaded, "eventState"))
+            var pargs = List<JsVal>.new()
+            pargs.push(sid_v.share())
+            pargs.push(prep_opts.move)
+            var session = JsVal.of_undefined()
+            try {
+                session = proxy_apply(prep_fn, sessions, pargs)
+            } catch m {
+                var err = take_thrown_val(m)
+                var live_now = ob_sessions_get(ctx_js, sid_v)
+                if live_now.tag() != TAG_UNDEFINED && live_now.tag() != TAG_NULL {
+                    return ob_acquire_step(st)
+                }
+                var opts = JsVal.of_object()
+                opts.set_str("cause", err.share())
+                throw_session_query_error("stored session \"" + sid + "\" is corrupt: " + ob_error_message(err), "SESSION_QUERY_CORRUPT_SESSION", opts)
+                return JsVal.of_undefined()
+            }
+            seed.freeze()
+            var entry = JsVal.of_object()
+            entry.set_str("persistenceIdentity", ob_gp(st.share(), "persistenceIdentity"))
+            entry.set_str("revision", ob_gp(st, "revision"))
+            entry.set_str("session", session.share())
+            entry.set_str("events", seed)
+            entry.set_str("refs", JsVal.of_int(0))
+            ob_store(reader.share(), sid.clone(), entry.share())
+            var projections = JsVal.of_undefined()
+            if pmode != "none" {
+                try {
+                    projections = ob_prepared_projections(ctx_js, entry.share())
+                } catch m {
+                    var err = take_thrown_val(m)
+                    var opts = JsVal.of_object()
+                    opts.set_str("cause", err.share())
+                    throw_session_query_error("failed to project session \"" + sid + "\": " + ob_error_message(err), "SESSION_QUERY_CORRUPT_SESSION", opts)
+                    return JsVal.of_undefined()
+                }
+            }
+            var out = JsVal.of_object()
+            out.set_str("observation", ob_prepared_lease(reader, sid, entry, projections))
+            out.set_str("session", session)
+            return out
+        }
+        if .op == "read_method" {
+            var sid_v = ob_arg(args, 0)
+            var opts = ob_arg(args, 1)
+            var sig = ob_gp(opts.share(), "signal")
+            var pmode_v = ob_gp(opts, "projectionMode")
+            var pmode = "all"
+            if pmode_v.tag() == TAG_STR {
+                pmode = pmode_v.as_str()
+            }
+            var ast = JsVal.of_object()
+            ast.set_str("reader", st)
+            ast.set_str("sessionId", sid_v)
+            ast.set_str("signal", sig)
+            ast.set_str("projectionMode", JsVal.of_str(pmode))
+            return promise_then(ob_acquire_step(ast), ob_mk_cb("read_unwrap", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        if .op == "read_unwrap" {
+            return ob_gp(ob_arg(args, 0), "observation")
+        }
+        if .op == "inspect_method" {
+            var sid_v = ob_arg(args, 0)
+            var read_fn = ob_arg(args, 1)
+            var sig = ob_arg(args, 2)
+            var ast = JsVal.of_object()
+            ast.set_str("reader", st)
+            ast.set_str("sessionId", sid_v)
+            ast.set_str("signal", sig.share())
+            ast.set_str("projectionMode", JsVal.of_str("none"))
+            var ist = JsVal.of_object()
+            ist.set_str("readFn", read_fn)
+            ist.set_str("signal", sig)
+            return promise_then(ob_acquire_step(ast), ob_mk_cb("inspect_run", ist), JsVal.of_undefined())
+        }
+        if .op == "inspect_run" {
+            var pair = ob_arg(args, 0)
+            var obs = ob_gp(pair.share(), "observation")
+            var session = ob_gp(pair, "session")
+            var read_fn = ob_gp(st.share(), "readFn")
+            var sig = ob_gp(st, "signal")
+            var threw = false
+            var thrown = JsVal.of_undefined()
+            var result = JsVal.of_undefined()
+            try {
+                ob_throw_if_aborted(sig)
+                var rargs = List<JsVal>.new()
+                rargs.push(session.move)
+                result = proxy_apply(read_fn, JsVal.of_undefined(), rargs)
+            } catch m {
+                threw = true
+                thrown = take_thrown_val(m)
+            }
+            var disp_fn = proxy_get(obs.share(), JsKey.sym(sym_dispose()), obs.share())
+            var dargs = List<JsVal>.new()
+            var _d = proxy_apply(disp_fn, obs, dargs)
+            if threw {
+                throw_js_val(thrown)
+                return JsVal.of_undefined()
+            }
+            return result
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ObsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Builds point observations without a corpus listing preflight (`SessionObservationReader`).
+pub fn create_session_observation_reader(ctx_js JsVal, cache_capacity int) JsVal {
+    var cap = cache_capacity
+    if cap <= 0 {
+        cap = SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("capacity", JsVal.of_int(cap))
+    st.set_str("cache", JsVal.of_array())
+
+    var obj = JsVal.of_object()
+    obj.set_str("read", ob_mk_cb("read_method", st.share()))
+    obj.set_str("inspect", ob_mk_cb("inspect_method", st))
+    return obj
+}

@@ -1,0 +1,805 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-session-query` Batch 2 (PLAN-224, 12/12 closure).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_instanceof
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.sym_dispose
+use dsh_session_query.corpus.create_session_corpus
+use dsh_session_query.observation.create_session_observation_reader
+use dsh_session_query.index.create_session_query_engine
+use dsh_session_query.index.js_session_query_error_ctor
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+
+fn s_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn s_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn s_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn s_flush(n int) void {
+    var i = 0
+    while i < n {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn s_emit(case_id Str, step int, op Str, payload JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_id))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var ks = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        row.set_str(k.clone(), payload.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn s_make_header(id Str, created_at int, parent_opt JsVal) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("version", JsVal.of_int(4))
+    h.set_str("id", JsVal.of_str(id))
+    h.set_str("createdAt", JsVal.of_int(created_at))
+    h.set_str("isSeeded", JsVal.of_bool(false))
+    if parent_opt.tag() != TAG_UNDEFINED {
+        h.set_str("parentSession", parent_opt)
+    }
+    return h
+}
+
+fn s_user_ev(seq int, time int, id Str, text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(b)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var data = JsVal.of_object()
+    data.set_str("id", JsVal.of_str(id))
+    data.set_str("role", JsVal.of_str("user"))
+    data.set_str("content", content)
+    data.set_str("source", src)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("time", JsVal.of_int(time))
+    ev.set_str("surfaceOp", JsVal.of_str("append"))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn s_title_ev(seq int, time int, title Str) JsVal {
+    var mseqs = JsVal.of_array()
+    mseqs.arr_push(JsVal.of_int(0))
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("fallback"))
+    var data = JsVal.of_object()
+    data.set_str("title", JsVal.of_str(title))
+    data.set_str("messageSeqs", mseqs)
+    data.set_str("source", src)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("session/title"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("time", JsVal.of_int(time))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn s_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = QSpecCb { op: op, st: st }
+    return register_js_function(op.clone(), 3, false, JsVal.of_undefined(), cb)
+}
+
+fn s_make_live_session(id Str, created_at int, events JsVal, parent_opt JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("events", events.share())
+    st.set_str("snapshotCalls", JsVal.of_int(0))
+    var obj = JsVal.of_object()
+    obj.set_str("id", JsVal.of_str(id.clone()))
+    obj.set_str("header", s_make_header(id, created_at, parent_opt))
+    obj.set_str("inheritedEventCount", JsVal.of_int(0))
+    obj.set_str("seq", JsVal.of_int(events.arr_len()))
+    obj.set_str("snapshotEvents", s_mk_cb("live_snap", st.share()))
+    obj.set_str("__state", st)
+    return obj
+}
+
+fn s_make_fake_ctx(live_arr JsVal, persistence JsVal, projections JsVal) JsVal {
+    var map = JsVal.of_object()
+    var i = 0
+    while i < live_arr.arr_len() {
+        var ls = live_arr.arr_get(i)
+        map.set_str(s_str(s_gp(ls.share(), "id")), ls)
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("map", map.share())
+    st.set_str("liveArr", live_arr)
+    st.set_str("persistence", persistence)
+    st.set_str("projections", projections)
+    st.set_str("disposers", JsVal.of_array())
+    var sessions = JsVal.of_object()
+    sessions.set_str("get", s_mk_cb("sess_get", st.share()))
+    sessions.set_str("list", s_mk_cb("sess_list", st.share()))
+    sessions.set_str("prepare", s_mk_cb("sess_prepare", st.share()))
+    var ctx = JsVal.of_object()
+    ctx.set_str("sessions", sessions)
+    ctx.set_str("get", s_mk_cb("ctx_get", st.share()))
+    ctx.set_str("inject", s_mk_cb("ctx_inject", st.share()))
+    ctx.set_str("effect", s_mk_cb("ctx_effect", st))
+    return ctx
+}
+
+fn s_dispose(obs JsVal) void {
+    var dfn = proxy_get(obs.share(), JsKey.sym(sym_dispose()), obs.share())
+    var args = List<JsVal>.new()
+    var _r = proxy_apply(dfn, obs, args)
+}
+
+fn s_call(obj JsVal, method Str, args List<JsVal>) JsVal {
+    var fn_v = s_gp(obj.share(), method)
+    return proxy_apply(fn_v, obj, args)
+}
+
+fn s_map_prop(arr JsVal, key Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(s_gp(arr.arr_get(i), key.clone()))
+        i = i + 1
+    }
+    return out
+}
+
+fn s_map_hdr_id(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(s_gp(s_gp(arr.arr_get(i), "header"), "id"))
+        i = i + 1
+    }
+    return out
+}
+
+fn s_save_ok(p JsVal, st JsVal, key Str) void {
+    var dst = JsVal.of_object()
+    dst.set_str("st", st)
+    dst.set_str("key", JsVal.of_str(key))
+    var _p = promise_then(p, s_mk_cb("save_val", dst), JsVal.of_undefined())
+}
+
+fn s_save_err_code(p JsVal, st JsVal, key Str) void {
+    var dst = JsVal.of_object()
+    dst.set_str("st", st)
+    dst.set_str("key", JsVal.of_str(key))
+    var _p = promise_then(p, JsVal.of_undefined(), s_mk_cb("save_err", dst))
+}
+
+fn s_save_err_obj(p JsVal, st JsVal, key Str) void {
+    var dst = JsVal.of_object()
+    dst.set_str("st", st)
+    dst.set_str("key", JsVal.of_str(key))
+    var _p = promise_then(p, JsVal.of_undefined(), s_mk_cb("save_val", dst))
+}
+
+type QSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .st.share()
+        if .op == "save_val" {
+            s_gp(st.share(), "st").set_str(s_str(s_gp(st, "key")), s_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if .op == "save_err" {
+            s_gp(st.share(), "st").set_str(s_str(s_gp(st, "key")), s_gp(s_arg(args, 0), "code"))
+            return JsVal.of_undefined()
+        }
+        if .op == "live_snap" {
+            var calls = s_gp(st.share(), "snapshotCalls").as_int()
+            st.set_str("snapshotCalls", JsVal.of_int(calls + 1))
+            var evs = s_gp(st, "events")
+            var start_i = 0
+            var end_i = evs.arr_len()
+            if args.len() > 0 && args.get(0).tag() == TAG_INT {
+                start_i = args.get(0).as_int()
+            }
+            if args.len() > 1 && args.get(1).tag() == TAG_INT {
+                end_i = args.get(1).as_int()
+            }
+            var out = JsVal.of_array()
+            var i = start_i
+            while i < end_i && i < evs.arr_len() {
+                out.arr_push(evs.arr_get(i))
+                i = i + 1
+            }
+            return out
+        }
+        if .op == "sess_get" {
+            var sid = s_str(s_arg(args, 0))
+            var map = s_gp(st, "map")
+            if map.has_own(JsKey.str(sid.clone())) {
+                return s_gp(map, sid)
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "sess_list" {
+            return s_gp(st, "liveArr")
+        }
+        if .op == "sess_prepare" {
+            var sid = s_arg(args, 0)
+            var opts = s_arg(args, 1)
+            var seed = s_gp(opts.share(), "seed")
+            var obj = JsVal.of_object()
+            obj.set_str("id", sid)
+            obj.set_str("header", s_gp(opts.share(), "meta"))
+            obj.set_str("inheritedEventCount", s_gp(opts, "inheritedEventCount"))
+            obj.set_str("seq", JsVal.of_int(seed.arr_len()))
+            obj.set_str("snapshotEvents", s_mk_cb("prep_snap", seed))
+            return obj
+        }
+        if .op == "prep_snap" {
+            return st
+        }
+        if .op == "ctx_get" {
+            var name = s_str(s_arg(args, 0))
+            if name == "sessionPersistence" {
+                return s_gp(st, "persistence")
+            }
+            if name == "sessionProjections" {
+                return s_gp(st, "projections")
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ctx_inject" {
+            var pers = s_gp(st.share(), "persistence")
+            if pers.tag() != TAG_UNDEFINED && pers.tag() != TAG_NULL {
+                var child = JsVal.of_object()
+                child.set_str("sessionPersistence", pers)
+                child.set_str("effect", s_mk_cb("child_effect", st.share()))
+                var cb = s_arg(args, 1)
+                var cargs = List<JsVal>.new()
+                cargs.push(child.move)
+                var _r = proxy_apply(cb, JsVal.of_undefined(), cargs)
+            }
+            var fiber = JsVal.of_object()
+            fiber.set_str("dispose", s_mk_cb("fiber_dispose", st))
+            return fiber
+        }
+        if .op == "child_effect" {
+            var fn_v = s_arg(args, 0)
+            var a = List<JsVal>.new()
+            var disp = proxy_apply(fn_v, JsVal.of_undefined(), a)
+            s_gp(st, "disposers").arr_push(disp)
+            return JsVal.of_undefined()
+        }
+        if .op == "fiber_dispose" {
+            var disps = s_gp(st, "disposers")
+            var i = 0
+            while i < disps.arr_len() {
+                var d = disps.arr_get(i)
+                var a = List<JsVal>.new()
+                var _r = proxy_apply(d, JsVal.of_undefined(), a)
+                i = i + 1
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ctx_effect" {
+            return s_arg(args, 0)
+        }
+        if .op == "c1_list" {
+            var snap = JsVal.of_object()
+            snap.set_str("header", s_gp(st.share(), "header"))
+            snap.set_str("revision", JsVal.of_str("r1"))
+            snap.set_str("formatStatus", JsVal.of_str("current"))
+            var arr = JsVal.of_array()
+            arr.arr_push(snap)
+            return promise_resolve(arr)
+        }
+        if .op == "c1_open" {
+            var handle = JsVal.of_object()
+            handle.set_str("header", s_gp(st.share(), "header"))
+            handle.set_str("inheritedEventCount", JsVal.of_int(0))
+            handle.set_str("read", s_mk_cb("c1_read", st))
+            handle.set_str("close", s_mk_cb("noop", JsVal.of_undefined()))
+            return promise_resolve(handle)
+        }
+        if .op == "c1_read" {
+            var r = JsVal.of_object()
+            r.set_str("eventState", JsVal.of_str("owned"))
+            r.set_str("events", s_gp(st, "events"))
+            return promise_resolve(r)
+        }
+        if .op == "c1_proj" {
+            var src = s_arg(args, 0)
+            var out = JsVal.of_object()
+            out.set_str("id", s_gp(s_gp(src.share(), "header"), "id"))
+            out.set_str("count", JsVal.of_int(s_gp(src, "events").arr_len()))
+            return out
+        }
+        if .op == "c2_stat" {
+            var sid = s_str(s_arg(args, 0))
+            var store = s_gp(st, "store")
+            if !store.has_own(JsKey.str(sid.clone())) {
+                return promise_resolve(JsVal.of_undefined())
+            }
+            var rec = s_gp(store, sid)
+            var snap = JsVal.of_object()
+            snap.set_str("header", s_gp(rec.share(), "header"))
+            snap.set_str("revision", s_gp(rec, "rev"))
+            return promise_resolve(snap)
+        }
+        if .op == "c2_open" {
+            var lc = s_gp(st.share(), "loadCount").as_int()
+            st.set_str("loadCount", JsVal.of_int(lc + 1))
+            var sid = s_str(s_arg(args, 0))
+            var rec = s_gp(s_gp(st, "store"), sid)
+            var handle = JsVal.of_object()
+            handle.set_str("header", s_gp(rec.share(), "header"))
+            handle.set_str("inheritedEventCount", JsVal.of_int(0))
+            handle.set_str("read", s_mk_cb("c2_read", rec))
+            handle.set_str("close", s_mk_cb("noop", JsVal.of_undefined()))
+            return promise_resolve(handle)
+        }
+        if .op == "c2_read" {
+            var r = JsVal.of_object()
+            r.set_str("eventState", JsVal.of_str("owned"))
+            r.set_str("events", s_gp(st, "events"))
+            return promise_resolve(r)
+        }
+        if .op == "proj_live" {
+            var o = JsVal.of_object()
+            o.set_str("snap", JsVal.of_str("live"))
+            return o
+        }
+        if .op == "proj_prep" {
+            var o = JsVal.of_object()
+            o.set_str("snap", JsVal.of_str("prepared"))
+            return o
+        }
+        if .op == "inspect_id" {
+            return s_gp(s_arg(args, 0), "id")
+        }
+        if .op == "noop" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = QSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn s_bind_fake_ctx(ctx Context, fake JsVal) Context {
+    var _s1 = proxy_set(ctx.js_val.share(), JsKey.str("sessions"), s_gp(fake.share(), "sessions"), ctx.js_val.share())
+    var _s2 = proxy_set(ctx.js_val.share(), JsKey.str("get"), s_gp(fake.share(), "get"), ctx.js_val.share())
+    var _s3 = proxy_set(ctx.js_val.share(), JsKey.str("inject"), s_gp(fake.share(), "inject"), ctx.js_val.share())
+    var _s4 = proxy_set(ctx.js_val.share(), JsKey.str("effect"), s_gp(fake, "effect"), ctx.js_val.share())
+    return ctx
+}
+
+fn case_1() void {
+    var id = "case_1_corpus_list_load_and_project_many"
+    var live_evs = JsVal.of_array()
+    live_evs.arr_push(s_user_ev(0, 1, "m0", "live"))
+    var live_s = s_make_live_session("s-live", 20, live_evs, JsVal.of_undefined())
+    var live_arr = JsVal.of_array()
+    live_arr.arr_push(live_s.share())
+
+    var cold_evs = JsVal.of_array()
+    cold_evs.arr_push(s_user_ev(0, 1, "c0", "cold"))
+    var p_st = JsVal.of_object()
+    p_st.set_str("header", s_make_header("s-cold", 30, JsVal.of_undefined()))
+    p_st.set_str("events", cold_evs)
+    var persistence = JsVal.of_object()
+    persistence.set_str("identity", JsVal.of_object())
+    persistence.set_str("list", s_mk_cb("c1_list", p_st.share()))
+    persistence.set_str("open", s_mk_cb("c1_open", p_st))
+
+    var ctx = s_make_fake_ctx(live_arr, persistence, JsVal.of_undefined())
+    var corpus = create_session_corpus(ctx, 2)
+    var res = JsVal.of_object()
+    s_save_ok(s_call(corpus.share(), "listSessions", List<JsVal>.new()), res.share(), "listed")
+    var a1 = List<JsVal>.new()
+    a1.push(JsVal.of_str("s-live"))
+    s_save_ok(s_call(corpus.share(), "load", a1), res.share(), "loadedLive")
+    var a2 = List<JsVal>.new()
+    a2.push(JsVal.of_str("s-cold"))
+    s_save_ok(s_call(corpus.share(), "load", a2), res.share(), "loadedCold")
+    var a3 = List<JsVal>.new()
+    a3.push(JsVal.of_str("s-none"))
+    s_save_err_code(s_call(corpus.share(), "load", a3), res.share(), "missingCode")
+    s_flush(24)
+
+    s_gp(s_gp(res.share(), "loadedLive"), "header").set_str("id", JsVal.of_str("mutated"))
+    var listed = s_gp(res.share(), "listed")
+    var p1 = JsVal.of_object()
+    p1.set_str("listedIds", s_map_hdr_id(listed.share()))
+    p1.set_str("listedLiveFlags", s_map_prop(listed, "live"))
+    p1.set_str("liveOrigUnmutated", JsVal.of_bool(s_str(s_gp(s_gp(live_s, "header"), "id")) == "s-live"))
+    p1.set_str("coldCount", JsVal.of_int(s_gp(s_gp(res.share(), "loadedCold"), "events").arr_len()))
+    p1.set_str("missingCode", s_gp(res.share(), "missingCode"))
+    s_emit(id, 1, "corpus_list_load", p1)
+
+    var pm_ids = JsVal.of_array()
+    pm_ids.arr_push(JsVal.of_str("s-live"))
+    pm_ids.arr_push(JsVal.of_str("s-cold"))
+    pm_ids.arr_push(JsVal.of_str("s-live"))
+    pm_ids.arr_push(JsVal.of_str("s-none"))
+    var pma = List<JsVal>.new()
+    pma.push(pm_ids.move)
+    pma.push(s_mk_cb("c1_proj", JsVal.of_undefined()))
+    s_save_ok(s_call(corpus, "projectMany", pma), res.share(), "proj")
+    s_flush(24)
+    var proj = s_gp(res, "proj")
+    var vals = JsVal.of_array()
+    var i = 0
+    while i < proj.arr_len() {
+        var item = proj.arr_get(i)
+        if s_str(s_gp(item.share(), "status")) == "fulfilled" {
+            vals.arr_push(s_gp(item, "value"))
+        } else {
+            vals.arr_push(s_gp(s_gp(item, "reason"), "code"))
+        }
+        i = i + 1
+    }
+    var p2 = JsVal.of_object()
+    p2.set_str("statuses", s_map_prop(proj.share(), "status"))
+    p2.set_str("ids", s_map_prop(proj, "sessionId"))
+    p2.set_str("values", vals)
+    s_emit(id, 2, "corpus_project_many", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2() void {
+    var id = "case_2_observation_cache_leases_and_lazy_live"
+    var store = JsVal.of_object()
+    var ea = JsVal.of_array()
+    ea.arr_push(s_user_ev(0, 1, "ea", "hi"))
+    var ra = JsVal.of_object()
+    ra.set_str("header", s_make_header("a", 1, JsVal.of_undefined()))
+    ra.set_str("rev", JsVal.of_str("v1"))
+    ra.set_str("events", ea)
+    store.set_str("a", ra)
+
+    var eb = JsVal.of_array()
+    eb.arr_push(s_user_ev(0, 2, "eb", "yo"))
+    var rb = JsVal.of_object()
+    rb.set_str("header", s_make_header("b", 2, JsVal.of_undefined()))
+    rb.set_str("rev", JsVal.of_str("v1"))
+    rb.set_str("events", eb)
+    store.set_str("b", rb)
+
+    var ec = JsVal.of_array()
+    ec.arr_push(s_user_ev(0, 3, "ec", "hey"))
+    var rc = JsVal.of_object()
+    rc.set_str("header", s_make_header("c", 3, JsVal.of_undefined()))
+    rc.set_str("rev", JsVal.of_str("v1"))
+    rc.set_str("events", ec)
+    store.set_str("c", rc)
+
+    var p_st = JsVal.of_object()
+    p_st.set_str("store", store)
+    p_st.set_str("loadCount", JsVal.of_int(0))
+    var persistence = JsVal.of_object()
+    persistence.set_str("identity", JsVal.of_object())
+    persistence.set_str("stat", s_mk_cb("c2_stat", p_st.share()))
+    persistence.set_str("open", s_mk_cb("c2_open", p_st.share()))
+
+    var levs = JsVal.of_array()
+    levs.arr_push(s_user_ev(0, 1, "l0", "hello"))
+    var live_s = s_make_live_session("live-1", 10, levs, JsVal.of_undefined())
+    var live_arr = JsVal.of_array()
+    live_arr.arr_push(live_s.share())
+    var projs = JsVal.of_object()
+    projs.set_str("snapshot", s_mk_cb("proj_live", JsVal.of_undefined()))
+    projs.set_str("hydrate", s_mk_cb("proj_prep", JsVal.of_undefined()))
+    var ctx = s_make_fake_ctx(live_arr, persistence, projs)
+    var reader = create_session_observation_reader(ctx, 2)
+    var res = JsVal.of_object()
+    var aa = List<JsVal>.new()
+    aa.push(JsVal.of_str("a"))
+    s_save_ok(s_call(reader.share(), "read", aa), res.share(), "a1")
+    s_flush(16)
+    var aa2 = List<JsVal>.new()
+    aa2.push(JsVal.of_str("a"))
+    s_save_ok(s_call(reader.share(), "read", aa2), res.share(), "a2")
+    s_flush(16)
+    var ab = List<JsVal>.new()
+    ab.push(JsVal.of_str("b"))
+    s_save_ok(s_call(reader.share(), "read", ab), res.share(), "b")
+    s_flush(16)
+    var ac = List<JsVal>.new()
+    ac.push(JsVal.of_str("c"))
+    s_save_ok(s_call(reader.share(), "read", ac), res.share(), "c")
+    s_flush(16)
+    var loads_before = s_gp(p_st.share(), "loadCount")
+    var oa1 = s_gp(res.share(), "a1")
+    var oa2 = s_gp(res.share(), "a2")
+    var ret_a = s_call(oa1.share(), "retain", List<JsVal>.new())
+    s_dispose(oa1.share())
+    s_dispose(oa2)
+    s_dispose(ret_a)
+    s_dispose(s_gp(res.share(), "b"))
+    s_dispose(s_gp(res.share(), "c"))
+    var aa3 = List<JsVal>.new()
+    aa3.push(JsVal.of_str("a"))
+    s_save_ok(s_call(reader.share(), "read", aa3), res.share(), "aAfter")
+    s_flush(16)
+    var loads_after = s_gp(p_st, "loadCount")
+    s_dispose(s_gp(res.share(), "aAfter"))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("source", s_gp(oa1.share(), "source"))
+    p1.set_str("cursorA", s_gp(oa1.share(), "cursor"))
+    p1.set_str("frozenEvents", JsVal.of_bool(s_gp(oa1.share(), "events").is_frozen()))
+    p1.set_str("projPrepared", s_gp(s_gp(oa1, "projections"), "snap"))
+    p1.set_str("loadsBeforeDispose", loads_before)
+    p1.set_str("loadsAfterEvict", loads_after)
+    s_emit(id, 1, "obs_cache_and_leases", p1)
+
+    var al = List<JsVal>.new()
+    al.push(JsVal.of_str("live-1"))
+    s_save_ok(s_call(reader.share(), "read", al), res.share(), "liveObs")
+    s_flush(16)
+    var live_obs = s_gp(res.share(), "liveObs")
+    var live_st = s_gp(live_s, "__state")
+    var calls_before = s_gp(live_st.share(), "snapshotCalls")
+    var ev1 = s_gp(live_obs.share(), "events")
+    var ev2 = s_gp(live_obs.share(), "events")
+    var calls_after = s_gp(live_st, "snapshotCalls")
+    var ia = List<JsVal>.new()
+    ia.push(JsVal.of_str("live-1"))
+    ia.push(s_mk_cb("inspect_id", JsVal.of_undefined()))
+    s_save_ok(s_call(reader, "inspect", ia), res.share(), "inspected")
+    s_flush(16)
+    s_dispose(live_obs.share())
+    var ret_msg = ""
+    try {
+        var _r = s_call(live_obs.share(), "retain", List<JsVal>.new())
+    } catch m {
+        var tv = take_thrown_val(m.clone())
+        var mv = s_gp(tv, "message")
+        if mv.tag() == TAG_STR {
+            ret_msg = mv.as_str()
+        } else {
+            ret_msg = m
+        }
+    }
+    var p2 = JsVal.of_object()
+    p2.set_str("source", s_gp(live_obs.share(), "source"))
+    p2.set_str("cursor", s_gp(live_obs.share(), "cursor"))
+    p2.set_str("projLive", s_gp(s_gp(live_obs, "projections"), "snap"))
+    p2.set_str("callsBeforeEvents", calls_before)
+    p2.set_str("callsAfterEvents", calls_after)
+    p2.set_str("sameEventsRef", JsVal.of_bool(ev1.same_ref(ev2)))
+    p2.set_str("inspected", s_gp(res, "inspected"))
+    p2.set_str("retainAfterDispose", JsVal.of_str(ret_msg))
+    s_emit(id, 2, "obs_live_lazy_and_inspect", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3() void {
+    var id = "case_3_engine_config_reads_titles_and_filters"
+    var evs = JsVal.of_array()
+    evs.arr_push(s_user_ev(0, 1, "u0", "Hello World"))
+    evs.arr_push(s_title_ev(1, 2, "My Title"))
+    var live_s = s_make_live_session("eng-1", 50, evs, JsVal.of_undefined())
+    var live_arr = JsVal.of_array()
+    live_arr.arr_push(live_s)
+    var fake = s_make_fake_ctx(live_arr, JsVal.of_undefined(), JsVal.of_undefined())
+    var bad_ctx = s_bind_fake_ctx(Context.new(), fake.share())
+    var ctx = s_bind_fake_ctx(Context.new(), fake)
+
+    var bad_cfg = JsVal.of_object()
+    bad_cfg.set_str("readWindowMax", JsVal.of_int(-1))
+    var bad_cfg_code = ""
+    try {
+        var _e = create_session_query_engine(bad_ctx, bad_cfg)
+    } catch m {
+        bad_cfg_code = s_str(s_gp(take_thrown_val(m), "code"))
+    }
+    var cfg = JsVal.of_object()
+    cfg.set_str("readWindowMax", JsVal.of_int(2))
+    cfg.set_str("persistedReadConcurrency", JsVal.of_int(2))
+    cfg.set_str("preparedSessionCacheSize", JsVal.of_int(2))
+    var eng = create_session_query_engine(ctx, cfg)
+    var res = JsVal.of_object()
+    s_save_ok(s_call(eng.share(), "listSessions", List<JsVal>.new()), res.share(), "listed")
+    var fid = JsVal.of_object()
+    fid.set_str("kind", JsVal.of_str("id"))
+    var fvals = JsVal.of_array()
+    fvals.arr_push(JsVal.of_str("eng-1"))
+    fid.set_str("values", fvals)
+    var farr = JsVal.of_array()
+    farr.arr_push(fid)
+    var fa = List<JsVal>.new()
+    fa.push(farr.move)
+    s_save_ok(s_call(eng.share(), "filterSessions", fa), res.share(), "filtered")
+    var bf = JsVal.of_object()
+    bf.set_str("kind", JsVal.of_str("nope"))
+    var bf_arr = JsVal.of_array()
+    bf_arr.arr_push(bf)
+    var bfa = List<JsVal>.new()
+    bfa.push(bf_arr.move)
+    s_save_err_code(s_call(eng.share(), "filterSessions", bfa), res.share(), "badFilterCode")
+    s_flush(20)
+    var p1 = JsVal.of_object()
+    p1.set_str("badCfgCode", JsVal.of_str(bad_cfg_code))
+    p1.set_str("listedIds", s_map_hdr_id(s_gp(res.share(), "listed")))
+    p1.set_str("filteredIds", s_map_hdr_id(s_gp(res.share(), "filtered")))
+    p1.set_str("badFilterCode", s_gp(res.share(), "badFilterCode"))
+    s_emit(id, 1, "engine_config_and_lists", p1)
+
+    var t1 = List<JsVal>.new()
+    t1.push(JsVal.of_str("eng-1"))
+    s_save_ok(s_call(eng.share(), "readTitle", t1), res.share(), "title")
+    var t2 = List<JsVal>.new()
+    t2.push(JsVal.of_str("eng-1"))
+    s_save_ok(s_call(eng.share(), "readTitleSnapshot", t2), res.share(), "titleSnap")
+    var t3 = List<JsVal>.new()
+    t3.push(JsVal.of_str("eng-1"))
+    s_save_ok(s_call(eng.share(), "listEvents", t3), res.share(), "evRecs")
+    var ef = JsVal.of_object()
+    ef.set_str("kind", JsVal.of_str("text"))
+    ef.set_str("text", JsVal.of_str("hello"))
+    var ef_arr = JsVal.of_array()
+    ef_arr.arr_push(ef)
+    var t4 = List<JsVal>.new()
+    t4.push(JsVal.of_str("eng-1"))
+    t4.push(ef_arr.move)
+    s_save_ok(s_call(eng, "filterEvents", t4), res.share(), "evFilt")
+    s_flush(20)
+    var title_obj = s_gp(res.share(), "title")
+    var title_str = JsVal.of_null()
+    if title_obj.tag() != TAG_UNDEFINED && title_obj.tag() != TAG_NULL {
+        title_str = s_gp(title_obj, "title")
+    }
+    var ts_obj = s_gp(s_gp(res.share(), "titleSnap"), "title")
+    var ts_str = JsVal.of_null()
+    if ts_obj.tag() != TAG_UNDEFINED && ts_obj.tag() != TAG_NULL {
+        ts_str = s_gp(ts_obj, "title")
+    }
+    var p2 = JsVal.of_object()
+    p2.set_str("title", title_str)
+    p2.set_str("snapTitle", ts_str)
+    p2.set_str("evRecTypes", s_map_prop(s_gp(res.share(), "evRecs"), "type"))
+    p2.set_str("evFiltSeqs", s_map_prop(s_gp(res, "evFilt"), "seq"))
+    s_emit(id, 2, "engine_titles_and_events", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4() void {
+    var id = "case_4_engine_traces_and_read_event_window"
+    var evs = JsVal.of_array()
+    evs.arr_push(s_user_ev(0, 1, "u0", "zero"))
+    evs.arr_push(s_user_ev(1, 2, "u1", "one"))
+    evs.arr_push(s_user_ev(2, 3, "u2", "two"))
+    var r0 = s_make_live_session("r0", 10, evs.share(), JsVal.of_undefined())
+    var c0 = s_make_live_session("c0", 20, evs, JsVal.of_str("r0"))
+    var live_arr = JsVal.of_array()
+    live_arr.arr_push(r0)
+    live_arr.arr_push(c0)
+    var fake = s_make_fake_ctx(live_arr, JsVal.of_undefined(), JsVal.of_undefined())
+    var ctx = s_bind_fake_ctx(Context.new(), fake)
+    var cfg = JsVal.of_object()
+    cfg.set_str("readWindowMax", JsVal.of_int(1))
+    var eng = create_session_query_engine(ctx, cfg)
+    var res = JsVal.of_object()
+
+    var a1 = List<JsVal>.new()
+    a1.push(JsVal.of_str("r0"))
+    s_save_ok(s_call(eng.share(), "readSurface", a1), res.share(), "surf")
+    var a2 = List<JsVal>.new()
+    a2.push(JsVal.of_str("c0"))
+    s_save_ok(s_call(eng.share(), "traceSession", a2), res.share(), "lin")
+    var treq = JsVal.of_object()
+    treq.set_str("sessionId", JsVal.of_str("r0"))
+    treq.set_str("seq", JsVal.of_int(1))
+    var a3 = List<JsVal>.new()
+    a3.push(treq.move)
+    s_save_ok(s_call(eng.share(), "traceEvent", a3), res.share(), "trEv")
+    s_flush(20)
+    var surf = s_gp(res.share(), "surf")
+    var lin = s_gp(res.share(), "lin")
+    var tr_ev = s_gp(res.share(), "trEv")
+    var p1 = JsVal.of_object()
+    p1.set_str("capturedThroughSeq", s_gp(surf.share(), "capturedThroughSeq"))
+    p1.set_str("surfaceSeqs", s_map_prop(s_gp(surf, "events"), "seq"))
+    p1.set_str("linComplete", s_gp(lin.share(), "complete"))
+    p1.set_str("linAncestors", s_map_hdr_id(s_gp(lin, "ancestors")))
+    p1.set_str("trEvTargetSeq", s_gp(s_gp(tr_ev.share(), "target"), "seq"))
+    p1.set_str("trEvSessionId", s_gp(s_gp(tr_ev, "session"), "id"))
+    s_emit(id, 1, "engine_surface_and_traces", p1)
+
+    var wreq = JsVal.of_object()
+    wreq.set_str("sessionId", JsVal.of_str("r0"))
+    wreq.set_str("seq", JsVal.of_int(1))
+    wreq.set_str("before", JsVal.of_int(1))
+    wreq.set_str("after", JsVal.of_int(1))
+    var wa = List<JsVal>.new()
+    wa.push(wreq.move)
+    s_save_ok(s_call(eng.share(), "readEvent", wa), res.share(), "win")
+
+    var bw = JsVal.of_object()
+    bw.set_str("sessionId", JsVal.of_str("r0"))
+    bw.set_str("seq", JsVal.of_int(1))
+    bw.set_str("before", JsVal.of_int(2))
+    var bwa = List<JsVal>.new()
+    bwa.push(bw.move)
+    s_save_err_code(s_call(eng.share(), "readEvent", bwa), res.share(), "badWinCode")
+
+    var me = JsVal.of_object()
+    me.set_str("sessionId", JsVal.of_str("r0"))
+    me.set_str("seq", JsVal.of_int(9))
+    var mea = List<JsVal>.new()
+    mea.push(me.move)
+    s_save_err_obj(s_call(eng, "readEvent", mea), res.share(), "missErr")
+    s_flush(20)
+    var win = s_gp(res.share(), "win")
+    var win_evs = s_gp(win.share(), "events")
+    var win_tgt = s_gp(win.share(), "target")
+    var miss_err = s_gp(res, "missErr")
+    var p2 = JsVal.of_object()
+    p2.set_str("startSeq", s_gp(win.share(), "startSeq"))
+    p2.set_str("endSeq", s_gp(win.share(), "endSeq"))
+    p2.set_str("eventSeqs", s_map_prop(win_evs.share(), "seq"))
+    p2.set_str("targetSharedInSlice", JsVal.of_bool(win_evs.arr_get(1).same_ref(win_tgt)))
+    p2.set_str("badWinCode", s_gp(res.share(), "badWinCode"))
+    p2.set_str("missEvCode", s_gp(miss_err.share(), "code"))
+    p2.set_str("isSqe", JsVal.of_bool(js_instanceof(miss_err, js_session_query_error_ctor())))
+    s_emit(id, 2, "engine_read_event", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

@@ -1,0 +1,614 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` Service entrypoint mirrored from
+// `packages/session-query/session-query/src/index.ts`
+// (blob dfb11fec65a338654c45feb520b862a6cc489592) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_session.index.Session
+use dsh_session.index.snapshot_session_event
+use dsh_session.types.session_seq
+use dsh_session_format_catalog.message_projections.current_session_message_projections
+use dsh_session_title.index.fold_session_title
+use documents.build_session_event_search_documents as sq_build_docs
+use filters.filter_session_event_documents as sq_filter_docs
+use filters.filter_session_results as sq_filter_sessions
+use filters.materialize_session_event_result_filters as sq_mat_event_filters
+use filters.materialize_session_result_filters as sq_mat_session_filters
+use tracing.current_surface_events as sq_cur_surface
+use tracing.event_records as sq_event_records
+use tracing.trace_event as sq_trace_event
+use tracing.trace_session as sq_trace_session
+
+// Public re-exports matching upstream `src/index.ts`.
+pub use cursor.session_search_cursor
+pub use config.SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY
+pub use config.SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE
+pub use config.SESSION_QUERY_READ_WINDOW_MAX
+pub use config.js_session_query_error_ctor
+pub use config.js_session_query_error_proto
+pub use config.session_query_error_create
+pub use config.throw_session_query_error
+pub use cold_read.read_cold_session_log
+pub use extraction.extract_session_event_text
+pub use documents.build_session_event_records
+pub use documents.build_session_event_search_documents
+pub use filters.compile_session_text_filter
+pub use filters.filter_session_event_documents
+pub use filters.filter_session_results
+pub use filters.materialize_session_event_result_filters
+pub use filters.materialize_session_result_filters
+pub use sources.assert_session_headers_compatible
+pub use corpus.create_session_corpus
+pub use observation.create_session_observation_reader
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+var _sqe_engine_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn sq_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sq_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn sq_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn sq_is_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f {
+            return false
+        }
+        return f >= -9007199254740991.0d && f <= 9007199254740991.0d && f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn sq_to_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0
+    }
+    return v.as_f64().to(int)
+}
+
+fn sq_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sq_deep_clone(v JsVal, depth int) JsVal {
+    if depth > 64 {
+        return v
+    }
+    var t = v.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var out = JsVal.of_array()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            out.arr_push(sq_deep_clone(v.arr_get(i), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var out = JsVal.of_object()
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            out.set_str(k.clone(), sq_deep_clone(sq_gp(v.share(), k), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn sq_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = EngineCb { op: op, st: st }
+    return register_js_function(op.clone(), 3, false, JsVal.of_undefined(), cb)
+}
+
+fn sq_read_window(st JsVal, name Str, val JsVal) int {
+    if val.tag() == TAG_UNDEFINED {
+        return 0
+    }
+    var max_w = sq_gp(st, "readWindowMax").as_int()
+    if !sq_is_int(val.share()) {
+        throw_session_query_error(name + " must be an integer between 0 and " + max_w.to(Str), "SESSION_QUERY_INVALID_WINDOW", JsVal.of_undefined())
+        return 0
+    }
+    var iv = sq_to_int(val)
+    if iv < 0 || iv > max_w {
+        throw_session_query_error(name + " must be an integer between 0 and " + max_w.to(Str), "SESSION_QUERY_INVALID_WINDOW", JsVal.of_undefined())
+        return 0
+    }
+    return iv
+}
+
+fn sq_corpus_call(st JsVal, method Str, args List<JsVal>) JsVal {
+    var corp = sq_gp(st, "corpus")
+    var fn_v = sq_gp(corp.share(), method)
+    return proxy_apply(fn_v, corp, args)
+}
+
+fn sq_obs_call(st JsVal, method Str, args List<JsVal>) JsVal {
+    var obs = sq_gp(st, "observations")
+    var fn_v = sq_gp(obs.share(), method)
+    return proxy_apply(fn_v, obs, args)
+}
+
+fn sq_init_state(ctx_js JsVal, config JsVal) JsVal {
+    var eff_cfg = config
+    if eff_cfg.tag() == TAG_UNDEFINED || eff_cfg.tag() == TAG_NULL {
+        eff_cfg = JsVal.of_object()
+    }
+    var rwm_v = sq_gp(eff_cfg.share(), "readWindowMax")
+    var read_window_max = SESSION_QUERY_READ_WINDOW_MAX
+    if rwm_v.tag() != TAG_UNDEFINED {
+        if !sq_is_int(rwm_v.share()) {
+            throw_session_query_error("session-query: readWindowMax must be a non-negative integer", "SESSION_QUERY_INVALID_CONFIG", JsVal.of_undefined())
+        }
+        read_window_max = sq_to_int(rwm_v)
+        if read_window_max < 0 {
+            throw_session_query_error("session-query: readWindowMax must be a non-negative integer", "SESSION_QUERY_INVALID_CONFIG", JsVal.of_undefined())
+        }
+    }
+    var conc_v = sq_gp(eff_cfg.share(), "persistedReadConcurrency")
+    var conc = SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY
+    if conc_v.tag() != TAG_UNDEFINED {
+        if !sq_is_int(conc_v.share()) {
+            throw_session_query_error("session-query: persistedReadConcurrency must be a positive safe integer", "SESSION_QUERY_INVALID_CONFIG", JsVal.of_undefined())
+        }
+        conc = sq_to_int(conc_v)
+        if conc < 1 {
+            throw_session_query_error("session-query: persistedReadConcurrency must be a positive safe integer", "SESSION_QUERY_INVALID_CONFIG", JsVal.of_undefined())
+        }
+    }
+    var cache_v = sq_gp(eff_cfg, "preparedSessionCacheSize")
+    var cache_sz = SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE
+    if cache_v.tag() != TAG_UNDEFINED {
+        if !sq_is_int(cache_v.share()) {
+            throw_session_query_error("session-query: preparedSessionCacheSize must be a positive safe integer", "SESSION_QUERY_INVALID_CONFIG", JsVal.of_undefined())
+        }
+        cache_sz = sq_to_int(cache_v)
+        if cache_sz < 1 {
+            throw_session_query_error("session-query: preparedSessionCacheSize must be a positive safe integer", "SESSION_QUERY_INVALID_CONFIG", JsVal.of_undefined())
+        }
+    }
+    var st = JsVal.of_object()
+    st.set_str("readWindowMax", JsVal.of_int(read_window_max))
+    st.set_str("corpus", create_session_corpus(ctx_js.share(), conc))
+    st.set_str("observations", create_session_observation_reader(ctx_js, cache_sz))
+    return st
+}
+
+type EngineCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .st.share()
+        if .op == "observe_session" {
+            var a = List<JsVal>.new()
+            a.push(sq_arg(args, 0))
+            var opts = sq_arg(args, 1)
+            if opts.tag() == TAG_UNDEFINED {
+                opts = JsVal.of_object()
+            }
+            a.push(opts.move)
+            return sq_obs_call(st, "read", a)
+        }
+        if .op == "inspect_session" {
+            var a = List<JsVal>.new()
+            a.push(sq_arg(args, 0))
+            a.push(sq_arg(args, 1))
+            a.push(sq_arg(args, 2))
+            return sq_obs_call(st, "inspect", a)
+        }
+        if .op == "list_sessions" {
+            var a = List<JsVal>.new()
+            a.push(sq_arg(args, 0))
+            return sq_corpus_call(st, "listSessions", a)
+        }
+        if .op == "read_session" {
+            var sid_v = sq_arg(args, 0)
+            var a = List<JsVal>.new()
+            a.push(sid_v.share())
+            var rst = JsVal.of_object()
+            rst.set_str("sessionId", sid_v)
+            return promise_then(sq_corpus_call(st, "load", a), sq_mk_cb("read_session_after", rst), JsVal.of_undefined())
+        }
+        if .op == "read_session_after" {
+            var loaded = sq_arg(args, 0)
+            var sid = sq_str(sq_gp(st, "sessionId"))
+            var hdr = sq_gp(loaded.share(), "header")
+            var inh = sq_gp(loaded.share(), "inheritedEventCount")
+            var evs = sq_gp(loaded, "events")
+            var _replay = Session.create(sid, evs.share(), hdr.share(), inh.share(), current_session_message_projections())
+            var snapped = JsVal.of_array()
+            if sq_is_array(evs.share()) {
+                var i = 0
+                var n = evs.arr_len()
+                while i < n {
+                    snapped.arr_push(snapshot_session_event(evs.arr_get(i)))
+                    i = i + 1
+                }
+            }
+            var out = JsVal.of_object()
+            out.set_str("session", sq_deep_clone(hdr, 0))
+            out.set_str("inheritedEventCount", inh)
+            out.set_str("events", snapped)
+            return out
+        }
+        if .op == "filter_sessions" {
+            var filters = sq_arg(args, 0)
+            var sig = sq_arg(args, 1)
+            var owned = JsVal.of_array()
+            try {
+                owned = sq_mat_session_filters(filters)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+            var fst = JsVal.of_object()
+            fst.set_str("filters", owned)
+            var a = List<JsVal>.new()
+            a.push(sig.move)
+            return promise_then(sq_corpus_call(st, "listSessions", a), sq_mk_cb("filter_sessions_after", fst), JsVal.of_undefined())
+        }
+        if .op == "filter_sessions_after" {
+            var recs = sq_arg(args, 0)
+            return sq_filter_sessions(recs, sq_gp(st, "filters"))
+        }
+        if .op == "read_title" {
+            var a = List<JsVal>.new()
+            a.push(sq_arg(args, 0))
+            a.push(sq_arg(args, 1))
+            var p = proxy_apply(sq_mk_cb("read_title_snapshot", st), JsVal.of_undefined(), a)
+            return promise_then(p, sq_mk_cb("read_title_after", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        if .op == "read_title_after" {
+            return sq_gp(sq_arg(args, 0), "title")
+        }
+        if .op == "read_title_snapshot" {
+            var ids = JsVal.of_array()
+            ids.arr_push(sq_arg(args, 0))
+            var a = List<JsVal>.new()
+            a.push(ids.move)
+            a.push(sq_arg(args, 1))
+            var p = proxy_apply(sq_mk_cb("read_title_snapshots", st), JsVal.of_undefined(), a)
+            return promise_then(p, sq_mk_cb("read_title_snapshot_after", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        if .op == "read_title_snapshot_after" {
+            var results = sq_arg(args, 0)
+            var first = results.arr_get(0)
+            if sq_str(sq_gp(first.share(), "status")) == "rejected" {
+                var reason = sq_gp(first, "reason")
+                return promise_reject(reason)
+            }
+            return sq_gp(first, "value")
+        }
+        if .op == "read_title_snapshots" {
+            var a = List<JsVal>.new()
+            a.push(sq_arg(args, 0))
+            a.push(sq_mk_cb("project_title", JsVal.of_undefined()))
+            a.push(sq_arg(args, 1))
+            return sq_corpus_call(st, "projectMany", a)
+        }
+        if .op == "project_title" {
+            var source = sq_arg(args, 0)
+            var title = fold_session_title(sq_gp(source.share(), "events"))
+            var out = JsVal.of_object()
+            out.set_str("session", sq_deep_clone(sq_gp(source, "header"), 0))
+            if title.tag() != TAG_UNDEFINED {
+                out.set_str("title", title)
+            }
+            return out
+        }
+        if .op == "list_events" {
+            var sid_v = sq_arg(args, 0)
+            var a = List<JsVal>.new()
+            a.push(sid_v.share())
+            var lst = JsVal.of_object()
+            lst.set_str("sessionId", sid_v)
+            return promise_then(sq_corpus_call(st, "load", a), sq_mk_cb("list_events_after", lst), JsVal.of_undefined())
+        }
+        if .op == "list_events_after" {
+            var loaded = sq_arg(args, 0)
+            return sq_event_records(sq_gp(st, "sessionId"), sq_gp(loaded, "events"))
+        }
+        if .op == "filter_events" {
+            var sid_v = sq_arg(args, 0)
+            var filters = sq_arg(args, 1)
+            var owned = JsVal.of_array()
+            try {
+                owned = sq_mat_event_filters(filters)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+            var fst = JsVal.of_object()
+            fst.set_str("sessionId", sid_v.share())
+            fst.set_str("filters", owned)
+            var a = List<JsVal>.new()
+            a.push(sid_v.move)
+            return promise_then(sq_corpus_call(st, "load", a), sq_mk_cb("filter_events_after", fst), JsVal.of_undefined())
+        }
+        if .op == "filter_events_after" {
+            var loaded = sq_arg(args, 0)
+            var docs = sq_build_docs(sq_gp(st.share(), "sessionId"), sq_gp(loaded, "events"))
+            return sq_filter_docs(docs, sq_gp(st, "filters"))
+        }
+        if .op == "read_surface" {
+            var sid_v = sq_arg(args, 0)
+            var a = List<JsVal>.new()
+            a.push(sid_v.share())
+            var sst = JsVal.of_object()
+            sst.set_str("sessionId", sid_v)
+            return promise_then(sq_corpus_call(st, "load", a), sq_mk_cb("read_surface_after", sst), JsVal.of_undefined())
+        }
+        if .op == "read_surface_after" {
+            var loaded = sq_arg(args, 0)
+            var evs = sq_gp(loaded.share(), "events")
+            var captured = JsVal.of_null()
+            if sq_is_array(evs.share()) && evs.arr_len() > 0 {
+                captured = sq_gp(evs.arr_get(evs.arr_len() - 1), "seq")
+            }
+            var out = JsVal.of_object()
+            out.set_str("session", sq_deep_clone(sq_gp(loaded.share(), "header"), 0))
+            out.set_str("inheritedEventCount", sq_gp(loaded, "inheritedEventCount"))
+            out.set_str("capturedThroughSeq", captured)
+            out.set_str("events", sq_cur_surface(sq_gp(st, "sessionId"), evs))
+            return out
+        }
+        if .op == "trace_session" {
+            var sid_v = sq_arg(args, 0)
+            var sig = sq_arg(args, 1)
+            var tst = JsVal.of_object()
+            tst.set_str("sessionId", sid_v)
+            tst.set_str("signal", sig.share())
+            var a = List<JsVal>.new()
+            a.push(sig.move)
+            return promise_then(sq_corpus_call(st, "listSessions", a), sq_mk_cb("trace_session_after", tst), JsVal.of_undefined())
+        }
+        if .op == "trace_session_after" {
+            var records = sq_arg(args, 0)
+            var sig = sq_gp(st.share(), "signal")
+            if sig.tag() != TAG_UNDEFINED && sig.tag() != TAG_NULL {
+                var ab = sq_gp(sig.share(), "aborted")
+                if ab.tag() == TAG_BOOL && ab.as_bool() {
+                    var tf = sq_gp(sig.share(), "throwIfAborted")
+                    var ta = List<JsVal>.new()
+                    var _t = proxy_apply(tf, sig, ta)
+                }
+            }
+            return sq_trace_session(records, sq_gp(st, "sessionId"))
+        }
+        if .op == "trace_event" {
+            var req = sq_arg(args, 0)
+            var sig = sq_arg(args, 1)
+            var sid_v = sq_gp(req.share(), "sessionId")
+            var seq_v = sq_gp(req, "seq")
+            var tst = JsVal.of_object()
+            tst.set_str("sessionId", sid_v.share())
+            tst.set_str("seq", seq_v)
+            tst.set_str("signal", sig.share())
+            var a = List<JsVal>.new()
+            a.push(sid_v.move)
+            a.push(sig.move)
+            return promise_then(sq_corpus_call(st, "load", a), sq_mk_cb("trace_event_after", tst), JsVal.of_undefined())
+        }
+        if .op == "trace_event_after" {
+            var loaded = sq_arg(args, 0)
+            var sig = sq_gp(st.share(), "signal")
+            if sig.tag() != TAG_UNDEFINED && sig.tag() != TAG_NULL {
+                var ab = sq_gp(sig.share(), "aborted")
+                if ab.tag() == TAG_BOOL && ab.as_bool() {
+                    var tf = sq_gp(sig.share(), "throwIfAborted")
+                    var ta = List<JsVal>.new()
+                    var _t = proxy_apply(tf, sig, ta)
+                }
+            }
+            var tr = sq_trace_event(sq_gp(st.share(), "sessionId"), sq_gp(loaded.share(), "events"), sq_gp(st, "seq"))
+            var out = JsVal.of_object()
+            out.set_str("session", sq_gp(loaded, "header"))
+            var ks = tr.own_enumerable_string_keys()
+            var i = 0
+            while i < ks.len() {
+                var k = ks.get(i).clone()
+                out.set_str(k.clone(), sq_gp(tr.share(), k))
+                i = i + 1
+            }
+            return out
+        }
+        if .op == "read_event" {
+            var req = sq_arg(args, 0)
+            var sig = sq_arg(args, 1)
+            var before = 0
+            var after = 0
+            try {
+                before = sq_read_window(st.share(), "before", sq_gp(req.share(), "before"))
+                after = sq_read_window(st.share(), "after", sq_gp(req.share(), "after"))
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+            var sid_v = sq_gp(req.share(), "sessionId")
+            var seq_v = sq_gp(req, "seq")
+            var rst = JsVal.of_object()
+            rst.set_str("sessionId", sid_v.share())
+            rst.set_str("seq", seq_v)
+            rst.set_str("before", JsVal.of_int(before))
+            rst.set_str("after", JsVal.of_int(after))
+            rst.set_str("signal", sig.share())
+            var a = List<JsVal>.new()
+            a.push(sid_v.move)
+            a.push(sig.move)
+            return promise_then(sq_corpus_call(st, "load", a), sq_mk_cb("read_event_after", rst), JsVal.of_undefined())
+        }
+        if .op == "read_event_after" {
+            var loaded = sq_arg(args, 0)
+            var sig = sq_gp(st.share(), "signal")
+            if sig.tag() != TAG_UNDEFINED && sig.tag() != TAG_NULL {
+                var ab = sq_gp(sig.share(), "aborted")
+                if ab.tag() == TAG_BOOL && ab.as_bool() {
+                    var tf = sq_gp(sig.share(), "throwIfAborted")
+                    var ta = List<JsVal>.new()
+                    var _t = proxy_apply(tf, sig, ta)
+                }
+            }
+            var sid = sq_str(sq_gp(st.share(), "sessionId"))
+            var seq_v = sq_gp(st.share(), "seq")
+            var seq_i = sq_to_int(seq_v)
+            var evs = sq_gp(loaded.share(), "events")
+            var elen = 0
+            if sq_is_array(evs.share()) {
+                elen = evs.arr_len()
+            }
+            var target = JsVal.of_undefined()
+            if seq_i >= 0 && seq_i < elen {
+                target = evs.arr_get(seq_i)
+            }
+            var ok_t = target.tag() != TAG_UNDEFINED && sq_is_int(sq_gp(target.share(), "seq")) && sq_to_int(sq_gp(target.share(), "seq")) == seq_i
+            if !ok_t {
+                throw_session_query_error("session \"" + sid + "\" has no event at seq " + seq_i.to(Str), "SESSION_QUERY_EVENT_NOT_FOUND", JsVal.of_undefined())
+                return JsVal.of_undefined()
+            }
+            var before = sq_gp(st.share(), "before").as_int()
+            var after = sq_gp(st, "after").as_int()
+            var start_i = seq_i - before
+            if start_i < 0 {
+                start_i = 0
+            }
+            var end_i = seq_i + after
+            if end_i > elen - 1 {
+                end_i = elen - 1
+            }
+            var target_snap = snapshot_session_event(target.share())
+            var slice = JsVal.of_array()
+            var k = start_i
+            while k <= end_i {
+                var ev = evs.arr_get(k)
+                if ev.same_ref(target.share()) {
+                    slice.arr_push(target_snap.share())
+                } else {
+                    slice.arr_push(snapshot_session_event(ev))
+                }
+                k = k + 1
+            }
+            var out = JsVal.of_object()
+            out.set_str("session", sq_deep_clone(sq_gp(loaded.share(), "header"), 0))
+            out.set_str("inheritedEventCount", sq_gp(loaded, "inheritedEventCount"))
+            out.set_str("target", target_snap)
+            out.set_str("events", slice)
+            out.set_str("startSeq", session_seq(JsVal.of_int(start_i)))
+            out.set_str("endSeq", session_seq(JsVal.of_int(end_i)))
+            return out
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EngineCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sq_attach_methods(inst JsVal, st JsVal) JsVal {
+    inst.set_str("observeSession", sq_mk_cb("observe_session", st.share()))
+    inst.set_str("inspectSession", sq_mk_cb("inspect_session", st.share()))
+    inst.set_str("listSessions", sq_mk_cb("list_sessions", st.share()))
+    inst.set_str("readSession", sq_mk_cb("read_session", st.share()))
+    inst.set_str("filterSessions", sq_mk_cb("filter_sessions", st.share()))
+    inst.set_str("readTitle", sq_mk_cb("read_title", st.share()))
+    inst.set_str("readTitleSnapshot", sq_mk_cb("read_title_snapshot", st.share()))
+    inst.set_str("readTitleSnapshots", sq_mk_cb("read_title_snapshots", st.share()))
+    inst.set_str("listEvents", sq_mk_cb("list_events", st.share()))
+    inst.set_str("filterEvents", sq_mk_cb("filter_events", st.share()))
+    inst.set_str("readSurface", sq_mk_cb("read_surface", st.share()))
+    inst.set_str("traceSession", sq_mk_cb("trace_session", st.share()))
+    inst.set_str("traceEvent", sq_mk_cb("trace_event", st.share()))
+    inst.set_str("readEvent", sq_mk_cb("read_event", st))
+    return inst
+}
+
+/// Construct a concrete `SessionQueryEngine` instance bound to `ctx` (`super(ctx, 'sessionQuery')`).
+pub fn create_session_query_engine(ctx Context, config JsVal) JsVal {
+    var ctx_js = ctx.js_val.share()
+    var ctor = js_session_query_engine_ctor()
+    var proto = sq_gp(ctor, "prototype")
+    var inst = JsVal.of_object_with_proto(proto)
+    var svc = Service.construct(inst, ctx, JsVal.of_str("sessionQuery"))
+    var st = sq_init_state(ctx_js, config)
+    return sq_attach_methods(svc, st)
+}
+
+type EngineCtorCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = sq_arg(args, 0)
+        var cfg = sq_arg(args, 1)
+        var st = sq_init_state(ctx_js, cfg)
+        return sq_attach_methods(this_arg, st)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EngineCtorCb { op: .op.clone() }
+        return c
+    }
+}
+
+pub fn js_session_query_engine_ctor() JsVal {
+    if _sqe_engine_ctor_box.len() == 0 {
+        var parent = Service.ctor_js()
+        var cb JsCallable = EngineCtorCb { op: "SessionQueryEngine" }
+        var ctor = Service.define_subclass("SessionQueryEngine", parent, cb)
+        var inject_arr = JsVal.of_array()
+        inject_arr.arr_push(JsVal.of_str("sessions"))
+        ctor.set_str("inject", inject_arr)
+        ctor.set_str("provide", JsVal.of_str("sessionQuery"))
+        _sqe_engine_ctor_box.push(ctor.move)
+    }
+    return _sqe_engine_ctor_box.get(0).share()
+}

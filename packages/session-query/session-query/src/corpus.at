@@ -1,0 +1,883 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` live/persisted logical corpus mirrored from
+// `packages/session-query/session-query/src/corpus.ts`
+// (blob 7ab77166cf46d191aa133193d35a233accad9faa) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.error.is_js_error
+use config.session_query_error_create
+use config.throw_session_query_error
+use cold_read.read_cold_session_log
+use sources.assert_session_headers_compatible
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn cp_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cp_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn cp_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn cp_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64()
+    }
+    return 0.0d
+}
+
+fn cp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cp_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = CorpusCb { op: op, st: st }
+    return register_js_function(op.clone(), 3, false, JsVal.of_undefined(), cb)
+}
+
+fn cp_deep_clone(v JsVal, depth int) JsVal {
+    if depth > 64 {
+        return v
+    }
+    var t = v.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var out = JsVal.of_array()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            out.arr_push(cp_deep_clone(v.arr_get(i), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var out = JsVal.of_object()
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            out.set_str(k.clone(), cp_deep_clone(cp_gp(v.share(), k), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn cp_error_message(err JsVal) Str {
+    if is_js_error(err.share()) {
+        var mv = cp_gp(err, "message")
+        if mv.tag() == TAG_STR {
+            return mv.as_str()
+        }
+    }
+    return "unknown error"
+}
+
+fn cp_not_found(session_id Str) JsVal {
+    return session_query_error_create("session \"" + session_id + "\" not found", "SESSION_QUERY_SESSION_NOT_FOUND", JsVal.of_undefined())
+}
+
+fn cp_is_aborted(signal JsVal) bool {
+    if signal.tag() == TAG_UNDEFINED || signal.tag() == TAG_NULL {
+        return false
+    }
+    var av = cp_gp(signal, "aborted")
+    return av.tag() == TAG_BOOL && av.as_bool()
+}
+
+fn cp_throw_if_aborted(signal JsVal) void {
+    if !cp_is_aborted(signal.share()) {
+        return
+    }
+    var tf = cp_gp(signal.share(), "throwIfAborted")
+    if tf.tag() != TAG_UNDEFINED && tf.tag() != TAG_NULL {
+        var args = List<JsVal>.new()
+        var _r = proxy_apply(tf, signal, args)
+        return
+    }
+    var reason = cp_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEFINED {
+        throw_js_val(reason)
+        return
+    }
+    throw_session_query_error("aborted", "SESSION_QUERY_ABORTED", JsVal.of_undefined())
+}
+
+fn cp_invoke_safe(fn_val JsVal, this_val JsVal, args List<JsVal>) JsVal {
+    try {
+        var r = proxy_apply(fn_val, this_val, args)
+        return promise_resolve(r)
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+fn cp_compare_str(a Str, b Str) int {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var la = ua.len()
+    var lb = ub.len()
+    var n = la
+    if lb < n {
+        n = lb
+    }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+fn cp_sort_records(arr JsVal) void {
+    var n = arr.arr_len()
+    var i = 1
+    while i < n {
+        var cur = arr.arr_get(i)
+        var cur_h = cp_gp(cur.share(), "header")
+        var cur_t = cp_num_f64(cp_gp(cur_h.share(), "createdAt"))
+        var cur_id = cp_str(cp_gp(cur_h, "id"))
+        var j = i - 1
+        while j >= 0 {
+            var prev = arr.arr_get(j)
+            var prev_h = cp_gp(prev.share(), "header")
+            var prev_t = cp_num_f64(cp_gp(prev_h.share(), "createdAt"))
+            var prev_id = cp_str(cp_gp(prev_h, "id"))
+            var after = false
+            if cur_t > prev_t {
+                after = true
+            } else if cur_t == prev_t && cp_compare_str(prev_id, cur_id.clone()) > 0 {
+                after = true
+            }
+            if !after {
+                break
+            }
+            arr.arr_set(j + 1, prev)
+            j = j - 1
+        }
+        arr.arr_set(j + 1, cur)
+        i = i + 1
+    }
+}
+
+fn cp_snapshot_events(session JsVal) JsVal {
+    var snap_fn = cp_gp(session.share(), "snapshotEvents")
+    var args = List<JsVal>.new()
+    return proxy_apply(snap_fn, session, args)
+}
+
+fn cp_snapshot_live(session JsVal) JsVal {
+    var header = cp_deep_clone(cp_gp(session.share(), "header"), 0)
+    var inh = cp_gp(session.share(), "inheritedEventCount")
+    var raw_evs = cp_snapshot_events(session)
+    var cloned_evs = JsVal.of_array()
+    if cp_is_array(raw_evs.share()) {
+        var i = 0
+        var n = raw_evs.arr_len()
+        while i < n {
+            cloned_evs.arr_push(cp_deep_clone(raw_evs.arr_get(i), 0))
+            i = i + 1
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("header", header)
+    out.set_str("inheritedEventCount", inh)
+    out.set_str("events", cloned_evs)
+    return out
+}
+
+fn cp_source_live(session JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("header", cp_gp(session.share(), "header"))
+    out.set_str("events", cp_snapshot_events(session))
+    return out
+}
+
+fn cp_sessions_get(ctx_js JsVal, session_id JsVal) JsVal {
+    var sessions = cp_gp(ctx_js, "sessions")
+    var get_fn = cp_gp(sessions.share(), "get")
+    var args = List<JsVal>.new()
+    args.push(session_id.move)
+    return proxy_apply(get_fn, sessions, args)
+}
+
+fn cp_sessions_list(ctx_js JsVal) JsVal {
+    var sessions = cp_gp(ctx_js, "sessions")
+    var list_fn = cp_gp(sessions.share(), "list")
+    var args = List<JsVal>.new()
+    return proxy_apply(list_fn, sessions, args)
+}
+
+fn cp_list_persisted(persistence JsVal, signal JsVal) JsVal {
+    var list_fn = cp_gp(persistence.share(), "list")
+    var args = List<JsVal>.new()
+    if signal.tag() != TAG_UNDEFINED {
+        var opts = JsVal.of_object()
+        opts.set_str("signal", signal.share())
+        args.push(opts.move)
+    }
+    var st = JsVal.of_object()
+    st.set_str("signal", signal)
+    var p = cp_invoke_safe(list_fn, persistence, args)
+    return promise_then(p, JsVal.of_undefined(), cp_mk_cb("list_persisted_err", st))
+}
+
+fn cp_inspect_persisted(persistence JsVal, session_id JsVal, signal JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("sessionId", session_id.share())
+    st.set_str("signal", signal.share())
+    var p = promise_resolve(JsVal.of_undefined())
+    try {
+        p = read_cold_session_log(persistence, session_id, signal)
+    } catch m {
+        p = promise_reject(take_thrown_val(m))
+    }
+    return promise_then(p, JsVal.of_undefined(), cp_mk_cb("inspect_persisted_err", st))
+}
+
+fn cp_project_source(session_id JsVal, source JsVal, project_fn JsVal, signal JsVal) JsVal {
+    try {
+        cp_throw_if_aborted(signal.share())
+        var args = List<JsVal>.new()
+        args.push(source.move)
+        var val = proxy_apply(project_fn, JsVal.of_undefined(), args)
+        cp_throw_if_aborted(signal.share())
+        var ok = JsVal.of_object()
+        ok.set_str("sessionId", session_id)
+        ok.set_str("status", JsVal.of_str("fulfilled"))
+        ok.set_str("value", val)
+        return ok
+    } catch m {
+        var reason = take_thrown_val(m)
+        if cp_is_aborted(signal.share()) {
+            cp_throw_if_aborted(signal)
+            return JsVal.of_undefined()
+        }
+        var rej = JsVal.of_object()
+        rej.set_str("sessionId", session_id)
+        rej.set_str("status", JsVal.of_str("rejected"))
+        rej.set_str("reason", reason)
+        return rej
+    }
+}
+
+fn cp_ordered_results(ids JsVal, resolved JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = ids.arr_len()
+    var i = 0
+    while i < n {
+        var sid = cp_str(ids.arr_get(i))
+        out.arr_push(cp_gp(resolved.share(), sid))
+        i = i + 1
+    }
+    return out
+}
+
+fn cp_worker_step(wst JsVal) JsVal {
+    var signal = cp_gp(wst.share(), "signal")
+    try {
+        cp_throw_if_aborted(signal.share())
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+    var unresolved = cp_gp(wst.share(), "unresolved")
+    var cursor = cp_gp(wst.share(), "cursor").as_int()
+    if cursor >= unresolved.arr_len() {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    wst.set_str("cursor", JsVal.of_int(cursor + 1))
+    var sid_v = unresolved.arr_get(cursor)
+    var sid = cp_str(sid_v.share())
+    var persisted_by_id = cp_gp(wst.share(), "persistedById")
+    var resolved = cp_gp(wst.share(), "resolved")
+    var project_fn = cp_gp(wst.share(), "project")
+    var ctx_js = cp_gp(wst.share(), "ctx")
+    if !persisted_by_id.has_own(JsKey.str(sid.clone())) {
+        var attached = cp_sessions_get(ctx_js, sid_v.share())
+        if attached.tag() == TAG_UNDEFINED || attached.tag() == TAG_NULL {
+            var rej = JsVal.of_object()
+            rej.set_str("sessionId", sid_v)
+            rej.set_str("status", JsVal.of_str("rejected"))
+            rej.set_str("reason", cp_not_found(sid.clone()))
+            resolved.set_str(sid, rej)
+        } else {
+            var pr = JsVal.of_undefined()
+            try {
+                pr = cp_project_source(sid_v, cp_source_live(attached), project_fn, signal)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+            resolved.set_str(sid, pr)
+        }
+        return cp_worker_step(wst)
+    }
+    var listed_header = cp_gp(persisted_by_id, sid.clone())
+    var item_st = JsVal.of_object()
+    item_st.set_str("wst", wst.share())
+    item_st.set_str("sessionId", sid_v.share())
+    item_st.set_str("listedHeader", listed_header)
+    var persistence = cp_gp(wst, "persistence")
+    var p = cp_inspect_persisted(persistence, sid_v, signal)
+    return promise_then(p, cp_mk_cb("pm_inspect_ok", item_st.share()), cp_mk_cb("pm_inspect_err", item_st))
+}
+
+fn cp_settle_all(promises JsVal) JsVal {
+    var n = promises.arr_len()
+    var wrapped = JsVal.of_array()
+    var i = 0
+    while i < n {
+        var p = promises.arr_get(i)
+        var s = JsVal.of_object()
+        var wp = promise_then(p, cp_mk_cb("settle_ok", s.share()), cp_mk_cb("settle_err", s))
+        wrapped.arr_push(wp)
+        i = i + 1
+    }
+    return promise_all(wrapped)
+}
+
+type CorpusCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .st.share()
+        if .op == "inject_persistence" {
+            var child_ctx = cp_arg(args, 0)
+            var svc = cp_gp(child_ctx.share(), "sessionPersistence")
+            st.set_str("persistence", svc.share())
+            var eff_fn = cp_gp(child_ctx.share(), "effect")
+            var eff_st = JsVal.of_object()
+            eff_st.set_str("state", st)
+            eff_st.set_str("service", svc)
+            var eargs = List<JsVal>.new()
+            eargs.push(cp_mk_cb("persistence_effect", eff_st))
+            eargs.push(JsVal.of_str("sessionQuery.persistenceBinding"))
+            var _e = proxy_apply(eff_fn, child_ctx, eargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "persistence_effect" {
+            return cp_mk_cb("persistence_dispose", st)
+        }
+        if .op == "persistence_dispose" {
+            var corpus_st = cp_gp(st.share(), "state")
+            var cur = cp_gp(corpus_st.share(), "persistence")
+            var svc = cp_gp(st, "service")
+            if cur.same_ref(svc) {
+                corpus_st.set_str("persistence", JsVal.of_undefined())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "parent_effect" {
+            return cp_mk_cb("parent_dispose", st)
+        }
+        if .op == "parent_dispose" {
+            var fiber = cp_gp(st, "fiber")
+            if fiber.tag() != TAG_UNDEFINED && fiber.tag() != TAG_NULL {
+                var dfn = cp_gp(fiber.share(), "dispose")
+                if dfn.tag() != TAG_UNDEFINED && dfn.tag() != TAG_NULL {
+                    var dargs = List<JsVal>.new()
+                    var _d = proxy_apply(dfn, fiber, dargs)
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "list_persisted_err" {
+            var err = cp_arg(args, 0)
+            var sig = cp_gp(st, "signal")
+            if cp_is_aborted(sig.share()) {
+                cp_throw_if_aborted(sig)
+                return JsVal.of_undefined()
+            }
+            var opts = JsVal.of_object()
+            opts.set_str("cause", err.share())
+            throw_session_query_error("session persistence listing failed: " + cp_error_message(err), "SESSION_QUERY_PERSISTENCE_FAILED", opts)
+            return JsVal.of_undefined()
+        }
+        if .op == "inspect_persisted_err" {
+            var err = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            if cp_is_aborted(sig.share()) {
+                cp_throw_if_aborted(sig)
+                return JsVal.of_undefined()
+            }
+            var sid = cp_str(cp_gp(st, "sessionId"))
+            var opts = JsVal.of_object()
+            opts.set_str("cause", err.share())
+            var ename = cp_str(cp_gp(err.share(), "name"))
+            if is_js_error(err.share()) && ename == "SessionPersistenceCorruptionError" {
+                throw_session_query_error("stored session \"" + sid + "\" is corrupt: " + cp_error_message(err), "SESSION_QUERY_CORRUPT_SESSION", opts)
+            } else {
+                throw_session_query_error("failed to read stored session \"" + sid + "\": " + cp_error_message(err), "SESSION_QUERY_PERSISTENCE_FAILED", opts)
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "list_sessions" {
+            var sig = cp_arg(args, 0)
+            try {
+                cp_throw_if_aborted(sig.share())
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+            var l_st = JsVal.of_object()
+            l_st.set_str("corpus", st.share())
+            l_st.set_str("signal", sig.share())
+            var persistence = cp_gp(st, "persistence")
+            var p = promise_resolve(JsVal.of_array())
+            if persistence.tag() != TAG_UNDEFINED && persistence.tag() != TAG_NULL {
+                p = cp_list_persisted(persistence, sig)
+            }
+            return promise_then(p, cp_mk_cb("list_sessions_after", l_st), JsVal.of_undefined())
+        }
+        if .op == "list_sessions_after" {
+            var persisted = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            cp_throw_if_aborted(sig)
+            var corpus = cp_gp(st, "corpus")
+            var ctx_js = cp_gp(corpus, "ctx")
+            var by_id = JsVal.of_object()
+            if cp_is_array(persisted.share()) {
+                var i = 0
+                var n = persisted.arr_len()
+                while i < n {
+                    var snap = persisted.arr_get(i)
+                    var hdr = cp_gp(snap.share(), "header")
+                    var rid = cp_str(cp_gp(hdr.share(), "id"))
+                    var fs = cp_gp(snap, "formatStatus")
+                    var rec = JsVal.of_object()
+                    rec.set_str("header", cp_deep_clone(hdr, 0))
+                    rec.set_str("live", JsVal.of_bool(false))
+                    rec.set_str("persisted", JsVal.of_bool(true))
+                    if fs.tag() != TAG_UNDEFINED {
+                        rec.set_str("formatStatus", fs)
+                    }
+                    by_id.set_str(rid, rec)
+                    i = i + 1
+                }
+            }
+            var live_list = cp_sessions_list(ctx_js)
+            if cp_is_array(live_list.share()) {
+                var j = 0
+                var m = live_list.arr_len()
+                while j < m {
+                    var sess = live_list.arr_get(j)
+                    var sid = cp_str(cp_gp(sess.share(), "id"))
+                    var shdr = cp_gp(sess, "header")
+                    var has_dur = by_id.has_own(JsKey.str(sid.clone()))
+                    if has_dur {
+                        var dur = cp_gp(by_id.share(), sid.clone())
+                        assert_session_headers_compatible(shdr.share(), cp_gp(dur, "header"))
+                    }
+                    var rec = JsVal.of_object()
+                    rec.set_str("header", cp_deep_clone(shdr, 0))
+                    rec.set_str("live", JsVal.of_bool(true))
+                    rec.set_str("persisted", JsVal.of_bool(has_dur))
+                    rec.set_str("formatStatus", JsVal.of_str("current"))
+                    by_id.set_str(sid, rec)
+                    j = j + 1
+                }
+            }
+            var out = JsVal.of_array()
+            var ks = by_id.own_enumerable_string_keys()
+            var k = 0
+            while k < ks.len() {
+                out.arr_push(cp_gp(by_id.share(), ks.get(k).clone()))
+                k = k + 1
+            }
+            cp_sort_records(out.share())
+            return out
+        }
+        if .op == "load" {
+            var sid_v = cp_arg(args, 0)
+            var sid = cp_str(sid_v.share())
+            var sig = cp_arg(args, 1)
+            try {
+                cp_throw_if_aborted(sig.share())
+                var ctx_js = cp_gp(st.share(), "ctx")
+                var live = cp_sessions_get(ctx_js, sid_v.share())
+                if live.tag() != TAG_UNDEFINED && live.tag() != TAG_NULL {
+                    var snap = cp_snapshot_live(live)
+                    cp_throw_if_aborted(sig.share())
+                    return promise_resolve(snap)
+                }
+                var persistence = cp_gp(st.share(), "persistence")
+                if persistence.tag() == TAG_UNDEFINED || persistence.tag() == TAG_NULL {
+                    return promise_reject(cp_not_found(sid))
+                }
+                var ld_st = JsVal.of_object()
+                ld_st.set_str("corpus", st)
+                ld_st.set_str("sessionId", sid_v)
+                ld_st.set_str("signal", sig.share())
+                ld_st.set_str("persistence", persistence.share())
+                var p = cp_list_persisted(persistence, sig)
+                return promise_then(p, cp_mk_cb("load_after_list", ld_st), JsVal.of_undefined())
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+        }
+        if .op == "load_after_list" {
+            var persisted = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            cp_throw_if_aborted(sig.share())
+            var sid_v = cp_gp(st.share(), "sessionId")
+            var sid = cp_str(sid_v.share())
+            var found = JsVal.of_undefined()
+            if cp_is_array(persisted.share()) {
+                var i = 0
+                var n = persisted.arr_len()
+                while i < n {
+                    var snap = persisted.arr_get(i)
+                    if cp_str(cp_gp(cp_gp(snap.share(), "header"), "id")) == sid {
+                        found = snap
+                        break
+                    }
+                    i = i + 1
+                }
+            }
+            if found.tag() == TAG_UNDEFINED {
+                throw_js_val(cp_not_found(sid))
+                return JsVal.of_undefined()
+            }
+            st.set_str("listedHeader", cp_gp(found, "header"))
+            var persistence = cp_gp(st.share(), "persistence")
+            var p = cp_inspect_persisted(persistence, sid_v, sig)
+            return promise_then(p, cp_mk_cb("load_after_inspect", st), JsVal.of_undefined())
+        }
+        if .op == "load_after_inspect" {
+            var loaded = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            cp_throw_if_aborted(sig.share())
+            var corpus = cp_gp(st.share(), "corpus")
+            var sid_v = cp_gp(st.share(), "sessionId")
+            var attached = cp_sessions_get(cp_gp(corpus, "ctx"), sid_v)
+            if attached.tag() != TAG_UNDEFINED && attached.tag() != TAG_NULL {
+                var snap = cp_snapshot_live(attached)
+                cp_throw_if_aborted(sig)
+                return snap
+            }
+            var lh = cp_gp(loaded.share(), "header")
+            assert_session_headers_compatible(lh.share(), cp_gp(st, "listedHeader"))
+            var raw_evs = cp_gp(loaded.share(), "events")
+            var cloned_evs = JsVal.of_array()
+            if cp_is_array(raw_evs.share()) {
+                var i = 0
+                var n = raw_evs.arr_len()
+                while i < n {
+                    cloned_evs.arr_push(cp_deep_clone(raw_evs.arr_get(i), 0))
+                    i = i + 1
+                }
+            }
+            var out = JsVal.of_object()
+            out.set_str("header", cp_deep_clone(lh, 0))
+            out.set_str("inheritedEventCount", cp_gp(loaded, "inheritedEventCount"))
+            out.set_str("events", cloned_evs)
+            cp_throw_if_aborted(sig)
+            return out
+        }
+        if .op == "project_many" {
+            var raw_ids = cp_arg(args, 0)
+            var project_fn = cp_arg(args, 1)
+            var sig = cp_arg(args, 2)
+            var ids = JsVal.of_array()
+            var seen = JsVal.of_object()
+            if cp_is_array(raw_ids.share()) {
+                var i = 0
+                var n = raw_ids.arr_len()
+                while i < n {
+                    var iv = raw_ids.arr_get(i)
+                    var id_s = cp_str(iv.share())
+                    if !seen.has_own(JsKey.str(id_s.clone())) {
+                        seen.set_str(id_s, JsVal.of_bool(true))
+                        ids.arr_push(iv)
+                    }
+                    i = i + 1
+                }
+            }
+            try {
+                cp_throw_if_aborted(sig.share())
+                var resolved = JsVal.of_object()
+                var unresolved = JsVal.of_array()
+                var ctx_js = cp_gp(st.share(), "ctx")
+                var j = 0
+                var ilen = ids.arr_len()
+                while j < ilen {
+                    var iv = ids.arr_get(j)
+                    var id_s = cp_str(iv.share())
+                    var live = cp_sessions_get(ctx_js.share(), iv.share())
+                    if live.tag() == TAG_UNDEFINED || live.tag() == TAG_NULL {
+                        unresolved.arr_push(iv)
+                    } else {
+                        resolved.set_str(id_s, cp_project_source(iv, cp_source_live(live), project_fn.share(), sig.share()))
+                    }
+                    j = j + 1
+                }
+                if unresolved.arr_len() == 0 {
+                    return promise_resolve(cp_ordered_results(ids, resolved))
+                }
+                var persistence = cp_gp(st.share(), "persistence")
+                if persistence.tag() == TAG_UNDEFINED || persistence.tag() == TAG_NULL {
+                    var k = 0
+                    while k < unresolved.arr_len() {
+                        var uv = unresolved.arr_get(k)
+                        var us = cp_str(uv.share())
+                        var rej = JsVal.of_object()
+                        rej.set_str("sessionId", uv)
+                        rej.set_str("status", JsVal.of_str("rejected"))
+                        rej.set_str("reason", cp_not_found(us.clone()))
+                        resolved.set_str(us, rej)
+                        k = k + 1
+                    }
+                    return promise_resolve(cp_ordered_results(ids, resolved))
+                }
+                var pm_st = JsVal.of_object()
+                pm_st.set_str("corpus", st)
+                pm_st.set_str("ids", ids)
+                pm_st.set_str("resolved", resolved)
+                pm_st.set_str("unresolved", unresolved)
+                pm_st.set_str("project", project_fn)
+                pm_st.set_str("signal", sig.share())
+                pm_st.set_str("persistence", persistence.share())
+                var lp = cp_list_persisted(persistence, sig)
+                return promise_then(lp, cp_mk_cb("pm_after_list", pm_st.share()), cp_mk_cb("pm_list_err", pm_st))
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+        }
+        if .op == "pm_list_err" {
+            var err = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            if cp_is_aborted(sig.share()) {
+                cp_throw_if_aborted(sig)
+                return JsVal.of_undefined()
+            }
+            var unresolved = cp_gp(st.share(), "unresolved")
+            var resolved = cp_gp(st.share(), "resolved")
+            var k = 0
+            while k < unresolved.arr_len() {
+                var uv = unresolved.arr_get(k)
+                var us = cp_str(uv.share())
+                var rej = JsVal.of_object()
+                rej.set_str("sessionId", uv)
+                rej.set_str("status", JsVal.of_str("rejected"))
+                rej.set_str("reason", err.share())
+                resolved.set_str(us, rej)
+                k = k + 1
+            }
+            return cp_ordered_results(cp_gp(st, "ids"), resolved)
+        }
+        if .op == "pm_after_list" {
+            var persisted = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            cp_throw_if_aborted(sig.share())
+            var persisted_by_id = JsVal.of_object()
+            if cp_is_array(persisted.share()) {
+                var i = 0
+                var n = persisted.arr_len()
+                while i < n {
+                    var snap = persisted.arr_get(i)
+                    var hdr = cp_gp(snap, "header")
+                    var rid = cp_str(cp_gp(hdr.share(), "id"))
+                    persisted_by_id.set_str(rid, hdr)
+                    i = i + 1
+                }
+            }
+            var corpus = cp_gp(st.share(), "corpus")
+            var unresolved = cp_gp(st.share(), "unresolved")
+            var wst = JsVal.of_object()
+            wst.set_str("ctx", cp_gp(corpus.share(), "ctx"))
+            wst.set_str("persistence", cp_gp(st.share(), "persistence"))
+            wst.set_str("persistedById", persisted_by_id)
+            wst.set_str("resolved", cp_gp(st.share(), "resolved"))
+            wst.set_str("unresolved", unresolved.share())
+            wst.set_str("project", cp_gp(st.share(), "project"))
+            wst.set_str("signal", sig)
+            wst.set_str("cursor", JsVal.of_int(0))
+            var conc = cp_gp(corpus, "concurrency").as_int()
+            var wc = unresolved.arr_len()
+            if conc < wc {
+                wc = conc
+            }
+            var workers = JsVal.of_array()
+            var w = 0
+            while w < wc {
+                workers.arr_push(cp_worker_step(wst.share()))
+                w = w + 1
+            }
+            var ap = cp_settle_all(workers)
+            return promise_then(ap, cp_mk_cb("pm_after_workers", st), JsVal.of_undefined())
+        }
+        if .op == "pm_inspect_ok" {
+            var loaded = cp_arg(args, 0)
+            var wst = cp_gp(st.share(), "wst")
+            var sid_v = cp_gp(st.share(), "sessionId")
+            var sid = cp_str(sid_v.share())
+            var sig = cp_gp(wst.share(), "signal")
+            var resolved = cp_gp(wst.share(), "resolved")
+            var project_fn = cp_gp(wst.share(), "project")
+            try {
+                cp_throw_if_aborted(sig.share())
+                var attached = cp_sessions_get(cp_gp(wst.share(), "ctx"), sid_v.share())
+                if attached.tag() != TAG_UNDEFINED && attached.tag() != TAG_NULL {
+                    resolved.set_str(sid, cp_project_source(sid_v, cp_source_live(attached), project_fn, sig))
+                } else {
+                    var lh = cp_gp(loaded.share(), "header")
+                    assert_session_headers_compatible(lh.share(), cp_gp(st, "listedHeader"))
+                    var src = JsVal.of_object()
+                    src.set_str("header", lh)
+                    src.set_str("events", cp_gp(loaded, "events"))
+                    resolved.set_str(sid, cp_project_source(sid_v, src, project_fn, sig))
+                }
+            } catch m {
+                var reason = take_thrown_val(m)
+                if cp_is_aborted(sig.share()) {
+                    return promise_reject(reason)
+                }
+                var rej = JsVal.of_object()
+                rej.set_str("sessionId", sid_v)
+                rej.set_str("status", JsVal.of_str("rejected"))
+                rej.set_str("reason", reason)
+                resolved.set_str(sid, rej)
+            }
+            return cp_worker_step(wst)
+        }
+        if .op == "pm_inspect_err" {
+            var err = cp_arg(args, 0)
+            var wst = cp_gp(st.share(), "wst")
+            var sig = cp_gp(wst.share(), "signal")
+            if cp_is_aborted(sig.share()) {
+                cp_throw_if_aborted(sig)
+                return JsVal.of_undefined()
+            }
+            var sid_v = cp_gp(st, "sessionId")
+            var sid = cp_str(sid_v.share())
+            var rej = JsVal.of_object()
+            rej.set_str("sessionId", sid_v)
+            rej.set_str("status", JsVal.of_str("rejected"))
+            rej.set_str("reason", err)
+            cp_gp(wst.share(), "resolved").set_str(sid, rej)
+            return cp_worker_step(wst)
+        }
+        if .op == "pm_after_workers" {
+            var settlements = cp_arg(args, 0)
+            var sig = cp_gp(st.share(), "signal")
+            cp_throw_if_aborted(sig)
+            if cp_is_array(settlements.share()) {
+                var i = 0
+                var n = settlements.arr_len()
+                while i < n {
+                    var item = settlements.arr_get(i)
+                    if cp_str(cp_gp(item.share(), "status")) == "rejected" {
+                        throw_js_val(cp_gp(item, "reason"))
+                        return JsVal.of_undefined()
+                    }
+                    i = i + 1
+                }
+            }
+            return cp_ordered_results(cp_gp(st.share(), "ids"), cp_gp(st, "resolved"))
+        }
+        if .op == "settle_ok" {
+            var o = JsVal.of_object()
+            o.set_str("status", JsVal.of_str("fulfilled"))
+            o.set_str("value", cp_arg(args, 0))
+            return o
+        }
+        if .op == "settle_err" {
+            var o = JsVal.of_object()
+            o.set_str("status", JsVal.of_str("rejected"))
+            o.set_str("reason", cp_arg(args, 0))
+            return o
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CorpusCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Resolves a live-preferred corpus against the persistence service mounted now (`SessionCorpus`).
+pub fn create_session_corpus(ctx_js JsVal, persisted_read_concurrency int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("concurrency", JsVal.of_int(persisted_read_concurrency))
+    st.set_str("persistence", JsVal.of_undefined())
+
+    var inj_fn = cp_gp(ctx_js.share(), "inject")
+    var deps = JsVal.of_array()
+    deps.arr_push(JsVal.of_str("sessionPersistence"))
+    var iargs = List<JsVal>.new()
+    iargs.push(deps.move)
+    iargs.push(cp_mk_cb("inject_persistence", st.share()))
+    var fiber = proxy_apply(inj_fn, ctx_js.share(), iargs)
+    st.set_str("fiber", fiber)
+
+    var eff_fn = cp_gp(ctx_js.share(), "effect")
+    var eargs = List<JsVal>.new()
+    eargs.push(cp_mk_cb("parent_effect", st.share()))
+    eargs.push(JsVal.of_str("sessionQuery.optionalPersistence"))
+    var _e = proxy_apply(eff_fn, ctx_js, eargs)
+
+    var obj = JsVal.of_object()
+    obj.set_str("listSessions", cp_mk_cb("list_sessions", st.share()))
+    obj.set_str("load", cp_mk_cb("load", st.share()))
+    obj.set_str("projectMany", cp_mk_cb("project_many", st))
+    return obj
+}
