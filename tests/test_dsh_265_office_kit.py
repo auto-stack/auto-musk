@@ -102,7 +102,7 @@ class Plan265OfficeKitTest(unittest.TestCase):
                 "skip_pdf_eof_check",
                 "packages/document/office-kit/src/output.at",
                 "if out_byte_at(bytes.share(), end - 5) != 37 { return false }\n    if out_byte_at(bytes.share(), end - 4) != 37 { return false }\n    if out_byte_at(bytes.share(), end - 3) != 69 { return false }\n    if out_byte_at(bytes.share(), end - 2) != 79 { return false }\n    if out_byte_at(bytes, end - 1) != 70 { return false }",
-                "return true",
+                "var _skip_eof = out_byte_at(bytes, end - 1)",
             ),
             (
                 "skip_owner_prefix",
