@@ -1,6 +1,6 @@
 # PLAN-265: `@deepseek-ai/dsh-office-kit`
 
-- **Status**: In Progress
+- **Status**: Completed (archived)
 - **Upstream Anchor**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-office-kit` (8/8 closure)
 - **Depends On**: `022`, `027`, `034`, `035`, `044`, `052`, `066`, `212`
