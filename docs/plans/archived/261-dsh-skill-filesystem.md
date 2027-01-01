@@ -1,6 +1,6 @@
 # PLAN-261: `@deepseek-ai/dsh-skill-filesystem`
 
-- **Status**: In Progress
+- **Status**: Completed (archived)
 - **Upstream Anchor**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-skill-filesystem` (1/1 closure, `bundle/base` dependency)
 - **Depends On**: `022`, `027`, `035`, `066`, `081`
