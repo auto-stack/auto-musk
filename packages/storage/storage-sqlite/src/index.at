@@ -1,0 +1,420 @@
+// Pure Auto `@deepseek-ai/dsh-storage-sqlite` mirrored from
+// `packages/storage/storage-sqlite/src/index.ts`
+// (blob b80ecb4238f8e3db2d14798291671abc04cf9fd4) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_storage.index.UNIT_NAME_RE_SOURCE
+use dsh_storage.index.is_valid_unit_name
+use dsh_storage.index.storage_backend_service_key
+use dsh_storage.index.storage_error_create
+use schema.mem_db_close
+use schema.mem_db_ensure_table
+use schema.mem_db_get_unit_version
+use schema.mem_db_set_unit_version
+
+pub use schema.STORAGE_SQLITE_SCHEMA_VERSION
+pub use schema.JournalMode
+pub use schema.create_seeded_mem_db
+pub use schema.is_valid_journal_mode
+pub use schema.open_database
+pub use schema.record_table_name
+pub use schema.reset_storage_sqlite_host
+pub use schema.set_storage_sqlite_host
+pub use unit.sqlite_kv_unit_create
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Cordis plugin name.
+pub const PLUGIN_NAME Str = "storage-sqlite"
+
+/// The backend registers on the storage hub.
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("storage")
+    return out
+}
+
+/// Type marker for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Type marker for `SqliteStorageBackend`.
+pub type SqliteStorageBackend {
+    pub js_val JsVal
+}
+
+/// Build Config schema metadata mirroring `z.object({ path: required, journalMode: union.default('wal') })`.
+pub fn config_schema() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("kind", JsVal.of_str("object"))
+    var fields = JsVal.of_object()
+    var path_s = JsVal.of_object()
+    path_s.set_str("kind", JsVal.of_str("string"))
+    path_s.set_str("required", JsVal.of_bool(true))
+    fields.set_str("path", path_s)
+    var jm = JsVal.of_object()
+    jm.set_str("kind", JsVal.of_str("union"))
+    var opts = JsVal.of_array()
+    opts.arr_push(JsVal.of_str("wal"))
+    opts.arr_push(JsVal.of_str("delete"))
+    opts.arr_push(JsVal.of_str("truncate"))
+    opts.arr_push(JsVal.of_str("persist"))
+    jm.set_str("values", opts)
+    jm.set_str("default", JsVal.of_str("wal"))
+    fields.set_str("journalMode", jm)
+    s.set_str("fields", fields)
+    return s
+}
+
+fn sb_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sb_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sb_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn sb_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sb_compatible_has(compat JsVal, ver int) bool {
+    if compat.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < compat.arr_len() {
+        var v = compat.arr_get(i)
+        if v.tag() == TAG_INT && v.as_int() == ver {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sb_ensure_usable(st JsVal) void {
+    var fail = sb_gp(st, "failure")
+    if fail.tag() != TAG_UNDEF {
+        throw_js_val(fail)
+    }
+}
+
+fn sb_unit_re_str() Str {
+    return "/" + UNIT_NAME_RE_SOURCE + "/"
+}
+
+fn sb_close_next(st JsVal, db JsVal, pending_arr JsVal, idx int) JsVal {
+    if idx >= pending_arr.arr_len() {
+        mem_db_close(db)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var p = pending_arr.arr_get(idx)
+    var nb = JsVal.of_object()
+    nb.set_str("st", st.share())
+    nb.set_str("db", db.share())
+    nb.set_str("pendingArr", pending_arr.share())
+    nb.set_str("idx", JsVal.of_int(idx))
+    var swallow = sb_mk_fn_raw("sbSwallowUnit", nb.share())
+    var after_unit = sb_mk_fn_raw("sbCloseUnitThenNext", nb)
+    var safe_p = promise_then(p, JsVal.of_undefined(), swallow)
+    return promise_then(safe_p, after_unit, JsVal.of_undefined())
+}
+
+fn sb_dispatch(op Str, data JsVal, args List<JsVal>) JsVal {
+    if op == "sbSwallow" {
+        return JsVal.of_undefined()
+    }
+    if op == "sbSwallowUnit" {
+        return JsVal.of_undefined()
+    }
+    if op == "sbEnsureUsable" {
+        sb_ensure_usable(data)
+        return JsVal.of_undefined()
+    }
+    if op == "sbSetFailure" {
+        data.set_str("failure", sb_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "sbOnUnitClose" {
+        var st = sb_gp(data.share(), "st")
+        var uname = sb_gp(data, "unitName").as_str()
+        var units = sb_gp(st, "units")
+        var _d = units.delete_own(JsKey.str(uname))
+        return JsVal.of_undefined()
+    }
+    if op == "sbDelUnitOnReject" {
+        var st = sb_gp(data.share(), "st")
+        var uname = sb_gp(data, "unitName").as_str()
+        var units = sb_gp(st, "units")
+        var _d = units.delete_own(JsKey.str(uname))
+        return JsVal.of_undefined()
+    }
+    if op == "sbMaterialize" {
+        var st = sb_gp(data.share(), "st")
+        var descriptor = sb_gp(data, "descriptor")
+        var db = sb_arg(args, 0)
+        sb_ensure_usable(st.share())
+        var uname = sb_gp(descriptor.share(), "name").as_str()
+        var ver = sb_gp(descriptor.share(), "version").as_int()
+        var existing_v = mem_db_get_unit_version(db.share(), uname.clone())
+        var stored_ver = ver
+        if existing_v.tag() == TAG_UNDEF {
+            mem_db_set_unit_version(db.share(), uname.clone(), ver)
+        } else {
+            stored_ver = existing_v.as_int()
+            if stored_ver != ver && !(sb_compatible_has(sb_gp(descriptor.share(), "compatibleVersions"), stored_ver)) {
+                throw_js_val(storage_error_create(
+                    "version-mismatch",
+                    "kv unit '" + uname + "' is stamped version " + stored_ver.to(Str) + " on the medium, incompatible with descriptor version " + ver.to(Str),
+                    JsVal.of_undefined(),
+                ))
+            }
+        }
+        var tables = sb_gp(descriptor.share(), "tables")
+        if tables.tag() == TAG_ARRAY {
+            var i = 0
+            while i < tables.arr_len() {
+                var tn = tables.arr_get(i).as_str()
+                mem_db_ensure_table(db.share(), record_table_name(uname.clone(), tn))
+                i = i + 1
+            }
+        }
+        var cbox = JsVal.of_object()
+        cbox.set_str("st", st.share())
+        cbox.set_str("unitName", JsVal.of_str(uname))
+        return sqlite_kv_unit_create(
+            db,
+            descriptor,
+            stored_ver,
+            sb_mk_fn_raw("sbOnUnitClose", cbox),
+            sb_mk_fn_raw("sbEnsureUsable", st.share()),
+            sb_mk_fn_raw("sbSetFailure", st),
+        )
+    }
+    if op == "sbOpen" {
+        var st = data
+        var descriptor = sb_arg(args, 0)
+        var closing = sb_gp(st.share(), "closing")
+        if closing.tag() != TAG_UNDEF {
+            return promise_reject(storage_error_create("closed", "sqlite storage backend is closed", JsVal.of_undefined()))
+        }
+        var failure = sb_gp(st.share(), "failure")
+        if failure.tag() != TAG_UNDEF {
+            return promise_reject(failure)
+        }
+        var uname = sb_gp(descriptor.share(), "name").as_str()
+        if !(is_valid_unit_name(uname.clone())) {
+            return promise_reject(new_error_with_stack("kv unit name '" + uname + "' violates " + sb_unit_re_str(), ""))
+        }
+        var tables = sb_gp(descriptor.share(), "tables")
+        if tables.tag() == TAG_ARRAY {
+            var i = 0
+            while i < tables.arr_len() {
+                var tn = tables.arr_get(i).as_str()
+                if !(is_valid_unit_name(tn.clone())) {
+                    return promise_reject(new_error_with_stack("kv table name '" + tn + "' in unit '" + uname + "' violates " + sb_unit_re_str(), ""))
+                }
+                i = i + 1
+            }
+        }
+        var units = sb_gp(st.share(), "units")
+        if units.has_own(JsKey.str(uname.clone())) {
+            return promise_reject(new_error_with_stack("kv unit '" + uname + "' is already open (double-open is a caller bug)", ""))
+        }
+        var ready = sb_gp(st.share(), "ready")
+        var mbox = JsVal.of_object()
+        mbox.set_str("st", st.share())
+        mbox.set_str("descriptor", descriptor)
+        var pending = promise_then(ready, sb_mk_fn_raw("sbMaterialize", mbox), JsVal.of_undefined())
+        units.set_str(uname.clone(), pending.share())
+        var dbox = JsVal.of_object()
+        dbox.set_str("st", st)
+        dbox.set_str("unitName", JsVal.of_str(uname))
+        var _ignored = promise_then(pending.share(), JsVal.of_undefined(), sb_mk_fn_raw("sbDelUnitOnReject", dbox))
+        return pending
+    }
+    if op == "sbClose" {
+        var st = data
+        var closing = sb_gp(st.share(), "closing")
+        if closing.tag() != TAG_UNDEF {
+            return closing
+        }
+        var ready = sb_gp(st.share(), "ready")
+        var p = promise_then(
+            ready,
+            sb_mk_fn_raw("sbCloseWithDb", st.share()),
+            sb_mk_fn_raw("sbSwallow", JsVal.of_object()),
+        )
+        st.set_str("closing", p.share())
+        return p
+    }
+    if op == "sbCloseWithDb" {
+        var st = data
+        var db = sb_arg(args, 0)
+        var units = sb_gp(st.share(), "units")
+        var ukeys = units.own_enumerable_string_keys()
+        var pending_arr = JsVal.of_array()
+        var i = 0
+        while i < ukeys.len() {
+            pending_arr.arr_push(units.get_prop(JsKey.str(ukeys.get(i).clone())))
+            i = i + 1
+        }
+        return sb_close_next(st, db, pending_arr, 0)
+    }
+    if op == "sbCloseUnitThenNext" {
+        var st = sb_gp(data.share(), "st")
+        var db = sb_gp(data.share(), "db")
+        var pending_arr = sb_gp(data.share(), "pendingArr")
+        var idx = sb_gp(data, "idx").as_int()
+        var unit_val = sb_arg(args, 0)
+        if unit_val.tag() == TAG_OBJECT {
+            var close_fn = sb_gp(unit_val.share(), "close")
+            if close_fn.tag() == TAG_FUNC {
+                var cp = sb_call_0(close_fn, unit_val)
+                var nb = JsVal.of_object()
+                nb.set_str("st", st.share())
+                nb.set_str("db", db.share())
+                nb.set_str("pendingArr", pending_arr.share())
+                nb.set_str("idx", JsVal.of_int(idx + 1))
+                return promise_then(cp, sb_mk_fn_raw("sbCloseAfterOne", nb), JsVal.of_undefined())
+            }
+        }
+        return sb_close_next(st, db, pending_arr, idx + 1)
+    }
+    if op == "sbCloseAfterOne" {
+        var st = sb_gp(data.share(), "st")
+        var db = sb_gp(data.share(), "db")
+        var pending_arr = sb_gp(data.share(), "pendingArr")
+        var idx = sb_gp(data, "idx").as_int()
+        return sb_close_next(st, db, pending_arr, idx)
+    }
+    if op == "sbUnregAndClose" {
+        var disp = sb_gp(data.share(), "dispose")
+        var backend = sb_gp(data, "backend")
+        if disp.tag() == TAG_FUNC {
+            var _r = sb_call_0(disp, JsVal.of_undefined())
+        }
+        var close_fn = sb_gp(backend.share(), "close")
+        return sb_call_0(close_fn, backend)
+    }
+    if op == "sbEffectSetup" {
+        var ctx_js = sb_gp(data.share(), "ctx")
+        var backend = sb_gp(data, "backend")
+        var storage = sb_gp(ctx_js, "storage")
+        var reg = sb_gp(storage, "backend")
+        var reg_fn = sb_gp(reg.share(), "register")
+        var args2 = List<JsVal>.new()
+        args2.push(JsVal.of_str("sqlite"))
+        args2.push(backend.share())
+        var disp = proxy_apply(reg_fn, reg, args2)
+        var dbox = JsVal.of_object()
+        dbox.set_str("dispose", disp)
+        dbox.set_str("backend", backend)
+        return sb_mk_fn_raw("sbUnregAndClose", dbox)
+    }
+    return JsVal.of_undefined()
+}
+
+type SbCb as JsCallable {
+    pub op Str
+    pub data JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sb_dispatch(.op.clone(), .data.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SbCb { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn sb_mk_fn_raw(op Str, data JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SbCb { op: op, data: data })
+}
+
+/// Construct a `SqliteStorageBackend` from validated config `{ path, journalMode? }`.
+pub fn sqlite_storage_backend_create(config JsVal) JsVal {
+    var path_v = sb_gp(config.share(), "path")
+    var path = ":memory:"
+    if path_v.tag() == TAG_STR {
+        path = path_v.as_str()
+    }
+    var jm_v = sb_gp(config, "journalMode")
+    var jm = "wal"
+    if jm_v.tag() == TAG_STR {
+        jm = jm_v.as_str()
+    }
+    var ready = open_database(path, jm)
+    var _swallow = promise_then(ready.share(), JsVal.of_undefined(), sb_mk_fn_raw("sbSwallow", JsVal.of_object()))
+
+    var st = JsVal.of_object()
+    st.set_str("ready", ready)
+    st.set_str("units", JsVal.of_object())
+    st.set_str("closing", JsVal.of_undefined())
+    st.set_str("failure", JsVal.of_undefined())
+
+    var kv = JsVal.of_object()
+    kv.set_str("open", sb_mk_fn_raw("sbOpen", st.share()))
+
+    var backend = JsVal.of_object()
+    backend.set_str("kv", kv)
+    backend.set_str("close", sb_mk_fn_raw("sbClose", st))
+    return backend
+}
+
+/// Register the SQLite backend as `sqlite` on `ctx.storage` and provide `storageBackendServiceKey("sqlite")`.
+pub fn apply(ctx Context, config JsVal) void {
+    var ctx_js = ctx.js_val.share()
+    var backend = sqlite_storage_backend_create(config)
+    var ef_fn = sb_gp(ctx_js.share(), "effect")
+    if ef_fn.tag() == TAG_FUNC {
+        var box = JsVal.of_object()
+        box.set_str("ctx", ctx_js.share())
+        box.set_str("backend", backend.share())
+        var args2 = List<JsVal>.new()
+        args2.push(sb_mk_fn_raw("sbEffectSetup", box))
+        args2.push(JsVal.of_str("storage-sqlite.registerBackend"))
+        var _ef = proxy_apply(ef_fn, ctx_js.share(), args2)
+    }
+    var prov_fn = sb_gp(ctx_js.share(), "provide")
+    if prov_fn.tag() == TAG_FUNC {
+        var pargs = List<JsVal>.new()
+        pargs.push(JsVal.of_str(storage_backend_service_key("sqlite")))
+        pargs.push(backend)
+        var _pr = proxy_apply(prov_fn, ctx_js, pargs)
+    }
+}

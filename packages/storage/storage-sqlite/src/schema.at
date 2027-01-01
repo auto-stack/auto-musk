@@ -1,0 +1,242 @@
+// Pure Auto `@deepseek-ai/dsh-storage-sqlite/schema` mirrored from
+// `packages/storage/storage-sqlite/src/schema.ts`
+// (blob 65f9d289b601db97160059d219733ea5b358dfd7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_storage.index.storage_error_create
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// On-disk physical layout version stored in `PRAGMA user_version`.
+pub const STORAGE_SQLITE_SCHEMA_VERSION int = 1
+
+/// Type marker for `JournalMode` (`"wal" | "delete" | "truncate" | "persist"`).
+pub type JournalMode {
+    pub mode Str
+}
+
+/// Optional host seam for live `node:sqlite` and `node:fs/promises` integration.
+var _ss_host_box List<JsVal> = List<JsVal>.new()
+
+pub fn set_storage_sqlite_host(host JsVal) void {
+    _ss_host_box.clear()
+    _ss_host_box.push(host.share())
+}
+
+pub fn reset_storage_sqlite_host() void {
+    _ss_host_box.clear()
+}
+
+fn ss_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ss_str_has_nul(s Str) bool {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ss_clone_obj_flat(src JsVal) JsVal {
+    var dst = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return dst
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), src.get_prop(JsKey.str(k)))
+        i = i + 1
+    }
+    return dst
+}
+
+fn ss_clone_tables(src JsVal) JsVal {
+    var dst = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return dst
+    }
+    var tkeys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < tkeys.len() {
+        var tk = tkeys.get(i).clone()
+        dst.set_str(tk.clone(), ss_clone_obj_flat(src.get_prop(JsKey.str(tk))))
+        i = i + 1
+    }
+    return dst
+}
+
+/// Physical table name for one unit table (`u_<unit>_<table>`).
+pub fn record_table_name(unit Str, table Str) Str {
+    return "u_" + unit + "_" + table
+}
+
+pub fn is_valid_journal_mode(mode Str) bool {
+    return mode == "wal" || mode == "delete" || mode == "truncate" || mode == "persist"
+}
+
+fn ss_upper_mode(mode Str) Str {
+    if mode == "wal" { return "WAL" }
+    if mode == "delete" { return "DELETE" }
+    if mode == "truncate" { return "TRUNCATE" }
+    if mode == "persist" { return "PERSIST" }
+    return mode
+}
+
+fn ss_create_mem_db(actual Str) JsVal {
+    var db = JsVal.of_object()
+    db.set_str("path", JsVal.of_str(actual))
+    db.set_str("foreignKeys", JsVal.of_bool(false))
+    db.set_str("journalMode", JsVal.of_str("DELETE"))
+    db.set_str("userVersion", JsVal.of_int(0))
+    db.set_str("units", JsVal.of_object())
+    db.set_str("unitGlobals", JsVal.of_object())
+    db.set_str("tables", JsVal.of_object())
+    db.set_str("isTransaction", JsVal.of_bool(false))
+    db.set_str("closed", JsVal.of_bool(false))
+    db.set_str("snapshot", JsVal.of_undefined())
+    db.set_str("failOnRollback", JsVal.of_bool(false))
+    db.set_str("failDeleteKey", JsVal.of_undefined())
+    db.set_str("failDeleteMsg", JsVal.of_str("blocked"))
+    db.set_str("failDeleteMode", JsVal.of_str("ABORT"))
+    return db
+}
+
+pub fn mem_db_begin(db JsVal) void {
+    var snap = JsVal.of_object()
+    snap.set_str("units", ss_clone_obj_flat(ss_gp(db.share(), "units")))
+    snap.set_str("unitGlobals", ss_clone_obj_flat(ss_gp(db.share(), "unitGlobals")))
+    snap.set_str("tables", ss_clone_tables(ss_gp(db.share(), "tables")))
+    db.set_str("snapshot", snap)
+    db.set_str("isTransaction", JsVal.of_bool(true))
+}
+
+pub fn mem_db_commit(db JsVal) void {
+    db.set_str("snapshot", JsVal.of_undefined())
+    db.set_str("isTransaction", JsVal.of_bool(false))
+}
+
+pub fn mem_db_rollback(db JsVal) void {
+    var fail_rb = ss_gp(db.share(), "failOnRollback")
+    if fail_rb.tag() == TAG_BOOL && fail_rb.as_bool() {
+        throw_js_val(new_error_with_stack("rollback denied", ""))
+    }
+    var snap = ss_gp(db.share(), "snapshot")
+    if snap.tag() == TAG_OBJECT {
+        db.set_str("units", ss_gp(snap.share(), "units"))
+        db.set_str("unitGlobals", ss_gp(snap.share(), "unitGlobals"))
+        db.set_str("tables", ss_gp(snap, "tables"))
+    }
+    db.set_str("snapshot", JsVal.of_undefined())
+    db.set_str("isTransaction", JsVal.of_bool(false))
+}
+
+pub fn mem_db_ensure_table(db JsVal, physical Str) void {
+    var tables = ss_gp(db, "tables")
+    if !(tables.has_own(JsKey.str(physical))) {
+        tables.set_str(physical, JsVal.of_object())
+    }
+}
+
+pub fn mem_db_get_unit_version(db JsVal, unit_name Str) JsVal {
+    var units = ss_gp(db, "units")
+    var jk = JsKey.str(unit_name)
+    if units.has_own(jk) {
+        return units.get_prop(jk)
+    }
+    return JsVal.of_undefined()
+}
+
+pub fn mem_db_set_unit_version(db JsVal, unit_name Str, version int) void {
+    var units = ss_gp(db, "units")
+    units.set_str(unit_name, JsVal.of_int(version))
+}
+
+pub fn mem_db_close(db JsVal) void {
+    db.set_str("closed", JsVal.of_bool(true))
+    db.set_str("isTransaction", JsVal.of_bool(false))
+    db.set_str("snapshot", JsVal.of_undefined())
+}
+
+fn ss_configure_database(db JsVal, path Str, journal_mode Str) void {
+    db.set_str("foreignKeys", JsVal.of_bool(true))
+    db.set_str("journalMode", JsVal.of_str(ss_upper_mode(journal_mode)))
+    var on_disk_v = ss_gp(db.share(), "userVersion")
+    var on_disk = 0
+    if on_disk_v.tag() == TAG_INT {
+        on_disk = on_disk_v.as_int()
+    }
+    if on_disk != 0 && on_disk != STORAGE_SQLITE_SCHEMA_VERSION {
+        throw_js_val(storage_error_create(
+            "version-mismatch",
+            "storage database at \"" + path + "\" has schema version " + on_disk.to(Str) + ", incompatible with this build (" + STORAGE_SQLITE_SCHEMA_VERSION.to(Str) + ")",
+            JsVal.of_undefined(),
+        ))
+    }
+    if on_disk == 0 {
+        db.set_str("userVersion", JsVal.of_int(STORAGE_SQLITE_SCHEMA_VERSION))
+    }
+}
+
+/// Open (or reuse via host seam) a database handle and apply schema version & journal pragmas.
+pub fn open_database(path Str, journal_mode Str) JsVal {
+    if ss_str_has_nul(path.clone()) {
+        return promise_reject(new_error_with_stack("The argument 'path' must be a string without null bytes", ""))
+    }
+    var db = JsVal.of_undefined()
+    if _ss_host_box.len() > 0 {
+        var host = _ss_host_box.get(0).share()
+        var open_fn = ss_gp(host.share(), "openDb")
+        if open_fn.tag() == 7 {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(path.clone()))
+            try {
+                db = proxy_apply(open_fn, host, a)
+            } catch m {
+                return promise_reject(take_thrown_val(m))
+            }
+        }
+    }
+    if db.tag() != TAG_OBJECT {
+        db = ss_create_mem_db(path.clone())
+    }
+    try {
+        ss_configure_database(db.share(), path, journal_mode)
+    } catch m {
+        var err = take_thrown_val(m)
+        mem_db_close(db)
+        return promise_reject(err)
+    }
+    return promise_resolve(db)
+}
+
+/// Create a pre-stamped in-memory database (used to test version-mismatch / malformed-medium).
+pub fn create_seeded_mem_db(path Str, user_version int) JsVal {
+    var db = ss_create_mem_db(path)
+    db.set_str("userVersion", JsVal.of_int(user_version))
+    return db
+}

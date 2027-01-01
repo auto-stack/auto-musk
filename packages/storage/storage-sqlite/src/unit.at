@@ -1,0 +1,389 @@
+// Pure Auto `@deepseek-ai/dsh-storage-sqlite/unit` mirrored from
+// `packages/storage/storage-sqlite/src/unit.ts`
+// (blob 987592907e7f9512f0f1876f6ac67c30e4d58531) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use dsh_storage.index.storage_error_create
+use schema.mem_db_begin
+use schema.mem_db_commit
+use schema.mem_db_rollback
+use schema.mem_db_set_unit_version
+use schema.record_table_name
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn su_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn su_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn su_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn su_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn su_to_error(err JsVal) JsVal {
+    if err.tag() == TAG_OBJECT {
+        var n = su_gp(err.share(), "name")
+        var m = su_gp(err.share(), "message")
+        if n.tag() == TAG_STR && m.tag() == TAG_STR {
+            return err
+        }
+    }
+    var msg = ""
+    if err.tag() == TAG_STR {
+        msg = err.as_str()
+    } else if err.tag() == TAG_INT {
+        msg = err.as_int().to(Str)
+    } else if err.tag() == TAG_BOOL {
+        if err.as_bool() { msg = "true" } else { msg = "false" }
+    } else if err.tag() == TAG_NULL {
+        msg = "null"
+    } else if err.tag() == TAG_UNDEF {
+        msg = "undefined"
+    } else {
+        msg = js_json_stringify(err)
+    }
+    return new_error_with_stack(msg, "")
+}
+
+fn su_parse_value(unit_name Str, text Str, slot Str) JsVal {
+    try {
+        return js_json_parse(text)
+    } catch m {
+        var cause = take_thrown_val(m)
+        var opts = JsVal.of_object()
+        opts.set_str("cause", cause)
+        throw_js_val(storage_error_create(
+            "malformed-medium",
+            "kv unit '" + unit_name + "' holds unparsable JSON at " + slot,
+            opts,
+        ))
+        return JsVal.of_undefined()
+    }
+}
+
+fn su_stringify_value(val JsVal) Str {
+    if val.tag() == TAG_OBJECT {
+        var to_json = su_gp(val.share(), "toJSON")
+        if to_json.tag() == TAG_FUNC {
+            var res = su_call_0(to_json, val)
+            return js_json_stringify(res)
+        }
+    }
+    return js_json_stringify(val)
+}
+
+fn su_ensure_open(st JsVal) void {
+    var closed = su_gp(st.share(), "closed").as_bool()
+    if closed {
+        var uname = su_gp(st.share(), "unitName").as_str()
+        throw_js_val(storage_error_create(
+            "closed",
+            "kv unit '" + uname + "' is closed",
+            JsVal.of_undefined(),
+        ))
+    }
+    var ensure_fn = su_gp(st, "ensureBackendUsable")
+    if ensure_fn.tag() == TAG_FUNC {
+        var _r = su_call_0(ensure_fn, JsVal.of_undefined())
+    }
+}
+
+fn su_table_physical(st JsVal, table Str) Str {
+    var tables_map = su_gp(st.share(), "tableMap")
+    var jk = JsKey.str(table)
+    if !(tables_map.has_own(jk)) {
+        var uname = su_gp(st, "unitName").as_str()
+        throw_js_val(new_error_with_stack("kv unit '" + uname + "' declared no table '" + table + "'", ""))
+        return ""
+    }
+    return tables_map.get_prop(jk).as_str()
+}
+
+fn su_write_tx(st JsVal, op_kind Str, physical Str, key Str, val_text Str, keys JsVal, transactional bool) void {
+    var needs_stamp = su_gp(st.share(), "needsVersionStamp").as_bool()
+    var db = su_gp(st.share(), "db")
+    var uname = su_gp(st.share(), "unitName").as_str()
+    var target_ver = su_gp(st.share(), "version").as_int()
+    var use_tx = needs_stamp || transactional
+    if use_tx {
+        mem_db_begin(db.share())
+    }
+    try {
+        var changed = 0
+        if op_kind == "put" {
+            var tbl = su_gp(su_gp(db.share(), "tables"), physical)
+            tbl.set_str(key, JsVal.of_str(val_text))
+            changed = 1
+        } else if op_kind == "del_one" {
+            var tbl = su_gp(su_gp(db.share(), "tables"), physical)
+            if tbl.has_own(JsKey.str(key)) {
+                var _d = tbl.delete_own(JsKey.str(key))
+                changed = 1
+            }
+        } else if op_kind == "del_many" {
+            var tbl = su_gp(su_gp(db.share(), "tables"), physical)
+            var fail_key_v = su_gp(db.share(), "failDeleteKey")
+            var fail_msg = su_gp(db.share(), "failDeleteMsg").as_str()
+            var seen = JsVal.of_object()
+            var i = 0
+            while i < keys.arr_len() {
+                var kv = keys.arr_get(i)
+                if kv.tag() == TAG_STR {
+                    var ks = kv.as_str()
+                    if !(seen.has_own(JsKey.str(ks))) {
+                        seen.set_str(ks.clone(), JsVal.of_bool(true))
+                        if fail_key_v.tag() == TAG_STR && fail_key_v.as_str() == ks {
+                            throw_js_val(new_error_with_stack(fail_msg, ""))
+                        }
+                        if tbl.has_own(JsKey.str(ks)) {
+                            var _d = tbl.delete_own(JsKey.str(ks))
+                            changed = changed + 1
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        } else if op_kind == "set_global" {
+            var globals = su_gp(db.share(), "unitGlobals")
+            globals.set_str(uname.clone(), JsVal.of_str(val_text))
+            changed = 1
+        }
+        if use_tx {
+            if needs_stamp && changed > 0 {
+                mem_db_set_unit_version(db.share(), uname.clone(), target_ver)
+            }
+            mem_db_commit(db.share())
+            if changed > 0 {
+                st.set_str("needsVersionStamp", JsVal.of_bool(false))
+            }
+        }
+    } catch m {
+        var orig_err = take_thrown_val(m)
+        var in_tx = su_gp(db.share(), "isTransaction").as_bool()
+        if in_tx {
+            try {
+                mem_db_rollback(db)
+            } catch rm {
+                var rb_err = take_thrown_val(rm)
+                var agg_errs = JsVal.of_array()
+                agg_errs.arr_push(orig_err.share())
+                agg_errs.arr_push(rb_err)
+                var agg = new_error_with_stack("write and rollback failed", "")
+                agg.set_str("name", JsVal.of_str("AggregateError"))
+                agg.set_str("errors", agg_errs)
+                agg.set_str("cause", orig_err)
+                var opts = JsVal.of_object()
+                opts.set_str("cause", agg)
+                var failure = storage_error_create(
+                    "unknown-state",
+                    "kv unit '" + uname + "' write and rollback failed; the backend is unusable and must be closed and reopened",
+                    opts,
+                )
+                var on_rb = su_gp(st, "onRollbackFailure")
+                if on_rb.tag() == TAG_FUNC {
+                    var _r = su_call_1(on_rb, JsVal.of_undefined(), failure.share())
+                }
+                throw_js_val(failure)
+            }
+        }
+        throw_js_val(orig_err)
+    }
+}
+
+fn su_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "close" {
+        var closed = su_gp(st.share(), "closed").as_bool()
+        if !closed {
+            st.set_str("closed", JsVal.of_bool(true))
+            var on_close = su_gp(st, "onClose")
+            if on_close.tag() == TAG_FUNC {
+                var _r = su_call_0(on_close, JsVal.of_undefined())
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    try {
+        su_ensure_open(st.share())
+        var db = su_gp(st.share(), "db")
+        var uname = su_gp(st.share(), "unitName").as_str()
+        if op == "loadAll" {
+            var out_tables = JsVal.of_object()
+            var table_map = su_gp(st.share(), "tableMap")
+            var all_tables = su_gp(db.share(), "tables")
+            var tnames = table_map.own_enumerable_string_keys()
+            var ti = 0
+            while ti < tnames.len() {
+                var tn = tnames.get(ti).clone()
+                var phys = table_map.get_prop(JsKey.str(tn.clone())).as_str()
+                var src_tbl = su_gp(all_tables.share(), phys)
+                var records = JsVal.of_object_with_proto(JsVal.of_null())
+                if src_tbl.tag() == TAG_OBJECT {
+                    var rkeys = src_tbl.own_enumerable_string_keys()
+                    var ri = 0
+                    while ri < rkeys.len() {
+                        var rk = rkeys.get(ri).clone()
+                        var raw = src_tbl.get_prop(JsKey.str(rk.clone())).as_str()
+                        var parsed = su_parse_value(uname.clone(), raw, "table '" + tn + "' key '" + rk + "'")
+                        records.set_str(rk, parsed)
+                        ri = ri + 1
+                    }
+                }
+                out_tables.set_str(tn, records)
+                ti = ti + 1
+            }
+            var global_val = JsVal.of_null()
+            var has_global = su_gp(st, "hasGlobal").as_bool()
+            if has_global {
+                var globals = su_gp(db, "unitGlobals")
+                var gkey = JsKey.str(uname.clone())
+                if globals.has_own(gkey) {
+                    var graw = globals.get_prop(gkey).as_str()
+                    global_val = su_parse_value(uname, graw, "global slot")
+                }
+            }
+            var res = JsVal.of_object()
+            res.set_str("tables", out_tables)
+            res.set_str("global", global_val)
+            return promise_resolve(res)
+        }
+        if op == "putRecord" {
+            var table = su_arg(args, 0).as_str()
+            var key = su_arg(args, 1).as_str()
+            var val = su_arg(args, 2)
+            var phys = su_table_physical(st.share(), table)
+            var text = su_stringify_value(val)
+            su_write_tx(st, "put", phys, key, text, JsVal.of_undefined(), false)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if op == "deleteRecord" {
+            var table = su_arg(args, 0).as_str()
+            var key = su_arg(args, 1).as_str()
+            var phys = su_table_physical(st.share(), table)
+            su_write_tx(st, "del_one", phys, key, "", JsVal.of_undefined(), false)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if op == "deleteRecords" {
+            var table = su_arg(args, 0).as_str()
+            var keys = su_arg(args, 1)
+            var phys = su_table_physical(st.share(), table)
+            if keys.tag() != TAG_ARRAY || keys.arr_len() == 0 {
+                return promise_resolve(JsVal.of_undefined())
+            }
+            su_write_tx(st, "del_many", phys, "", "", keys, true)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if op == "setGlobal" {
+            var has_global = su_gp(st.share(), "hasGlobal").as_bool()
+            if !has_global {
+                throw_js_val(new_error_with_stack("kv unit '" + uname + "' declared no global slot", ""))
+            }
+            var val = su_arg(args, 0)
+            var text = su_stringify_value(val)
+            su_write_tx(st, "set_global", "", "", text, JsVal.of_undefined(), false)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return promise_resolve(JsVal.of_undefined())
+    } catch m {
+        return promise_reject(su_to_error(take_thrown_val(m)))
+    }
+}
+
+type SuCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return su_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SuCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn su_mk_fn(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SuCb { op: op, st: st })
+}
+
+/// Construct a `SqliteKvUnit` backed by `db` after its tables exist.
+pub fn sqlite_kv_unit_create(
+    db JsVal,
+    descriptor JsVal,
+    stored_version int,
+    on_close JsVal,
+    ensure_backend_usable JsVal,
+    on_rollback_failure JsVal
+) JsVal {
+    var uname = su_gp(descriptor.share(), "name").as_str()
+    var ver = su_gp(descriptor.share(), "version").as_int()
+    var has_global_v = su_gp(descriptor.share(), "hasGlobal")
+    var has_global = has_global_v.tag() == TAG_BOOL && has_global_v.as_bool()
+    var table_map = JsVal.of_object()
+    var tables = su_gp(descriptor, "tables")
+    if tables.tag() == TAG_ARRAY {
+        var i = 0
+        while i < tables.arr_len() {
+            var tn = tables.arr_get(i).as_str()
+            table_map.set_str(tn.clone(), JsVal.of_str(record_table_name(uname.clone(), tn)))
+            i = i + 1
+        }
+    }
+    var st = JsVal.of_object()
+    st.set_str("db", db)
+    st.set_str("unitName", JsVal.of_str(uname))
+    st.set_str("version", JsVal.of_int(ver))
+    st.set_str("hasGlobal", JsVal.of_bool(has_global))
+    st.set_str("tableMap", table_map)
+    st.set_str("needsVersionStamp", JsVal.of_bool(stored_version != ver))
+    st.set_str("closed", JsVal.of_bool(false))
+    st.set_str("onClose", on_close)
+    st.set_str("ensureBackendUsable", ensure_backend_usable)
+    st.set_str("onRollbackFailure", on_rollback_failure)
+
+    var unit = JsVal.of_object()
+    unit.set_str("loadAll", su_mk_fn("loadAll", st.share()))
+    unit.set_str("putRecord", su_mk_fn("putRecord", st.share()))
+    unit.set_str("deleteRecord", su_mk_fn("deleteRecord", st.share()))
+    unit.set_str("deleteRecords", su_mk_fn("deleteRecords", st.share()))
+    unit.set_str("setGlobal", su_mk_fn("setGlobal", st.share()))
+    unit.set_str("close", su_mk_fn("close", st))
+    return unit
+}
