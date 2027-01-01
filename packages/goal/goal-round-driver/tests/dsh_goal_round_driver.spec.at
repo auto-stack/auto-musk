@@ -1,0 +1,266 @@
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_goal_round_driver.index.PLUGIN_NAME
+use dsh_goal_round_driver.index.apply
+use dsh_goal_round_driver.index.inject_services
+use dsh_goal_round_driver.prompt.render_goal_round_prompt
+use schemastery.index.js_json_stringify
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "on" {
+        var name = sp_arg(args, 0).as_str()
+        var fn_v = sp_arg(args, 1)
+        gp(st, "handlers").set_str(name, fn_v)
+        return JsVal.of_undefined()
+    }
+    if op == "agents_get" {
+        var id = sp_arg(args, 0).as_str()
+        if id == "a1" { return gp(st, "agent") }
+        return JsVal.of_undefined()
+    }
+    if op == "agents_list" {
+        var out = JsVal.of_array()
+        out.arr_push(gp(st, "agent"))
+        return out
+    }
+    if op == "goals_get" {
+        return gp(st, "goal")
+    }
+    if op == "goals_disarm" {
+        st.set_str("disarmed", JsVal.of_int(gp(st.share(), "disarmed").as_int() + 1))
+        var g = gp(st, "goal")
+        if g.tag() == TAG_OBJECT { g.set_str("activation", JsVal.of_str("disarmed")) }
+        return JsVal.of_undefined()
+    }
+    if op == "goals_block" {
+        var reason = sp_arg(args, 2)
+        st.set_str("blockedCode", gp(reason, "code"))
+        var g = gp(st, "goal")
+        if g.tag() == TAG_OBJECT { g.set_str("phase", JsVal.of_str("blocked")) }
+        return JsVal.of_undefined()
+    }
+    if op == "goals_pause" {
+        st.set_str("paused", JsVal.of_int(gp(st.share(), "paused").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sessions_flush" {
+        st.set_str("flushed", JsVal.of_int(gp(st.share(), "flushed").as_int() + 1))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "agent_followup" {
+        var msg = sp_arg(args, 0)
+        gp(st, "queued").arr_push(msg)
+        return JsVal.of_undefined()
+    }
+    if op == "warn" {
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_harness(goal JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("handlers", JsVal.of_object())
+    st.set_str("queued", JsVal.of_array())
+    st.set_str("disarmed", JsVal.of_int(0))
+    st.set_str("paused", JsVal.of_int(0))
+    st.set_str("flushed", JsVal.of_int(0))
+    st.set_str("blockedCode", JsVal.of_str(""))
+    st.set_str("goal", goal)
+
+    var inbox = JsVal.of_object()
+    inbox.set_str("nextStep", JsVal.of_array())
+    inbox.set_str("nextTurn", JsVal.of_array())
+    inbox.set_str("remove", register_js_function("rm", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: st.share() }))
+    inbox.set_str("prepend", register_js_function("pp", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: st.share() }))
+
+    var session = JsVal.of_object()
+    session.set_str("id", JsVal.of_str("a1"))
+
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("a1"))
+    agent.set_str("status", JsVal.of_str("idle"))
+    agent.set_str("session", session)
+    agent.set_str("inbox", inbox)
+    agent.set_str("followup", register_js_function("fu", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "agent_followup", st: st.share() }))
+    agent.set_str("cancel", register_js_function("cn", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: st.share() }))
+    agent.set_str("whenIdle", register_js_function("wi", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: st.share() }))
+    st.set_str("agent", agent)
+
+    var agents = JsVal.of_object()
+    agents.set_str("get", register_js_function("ag", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "agents_get", st: st.share() }))
+    agents.set_str("list", register_js_function("al", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "agents_list", st: st.share() }))
+    agents.set_str("currentInitiator", register_js_function("ci", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: st.share() }))
+
+    var goals = JsVal.of_object()
+    goals.set_str("get", register_js_function("gg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_get", st: st.share() }))
+    goals.set_str("disarm", register_js_function("gd", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_disarm", st: st.share() }))
+    goals.set_str("block", register_js_function("gb", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_block", st: st.share() }))
+    goals.set_str("pause", register_js_function("gp", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_pause", st: st.share() }))
+
+    var sessions = JsVal.of_object()
+    sessions.set_str("flush", register_js_function("sf", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "sessions_flush", st: st.share() }))
+
+    var logger = JsVal.of_object()
+    logger.set_str("warn", register_js_function("lw", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "warn", st: st.share() }))
+
+    var fiber = JsVal.of_object()
+    fiber.set_str("state", JsVal.of_int(2))
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("agents", agents)
+    ctx.set_str("goals", goals)
+    ctx.set_str("sessions", sessions)
+    ctx.set_str("logger", logger)
+    ctx.set_str("fiber", fiber)
+    ctx.set_str("on", register_js_function("on", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "on", st: st.share() }))
+
+    st.set_str("ctx", ctx)
+    return st
+}
+
+fn case_1_prompt_and_metadata() void {
+    var goal = JsVal.of_object()
+    goal.set_str("objective", JsVal.of_str("Ship \"goal\" driver"))
+    goal.set_str("maxGoalRounds", JsVal.of_int(5))
+    var blocks = render_goal_round_prompt(goal, 2)
+    var b0 = blocks.arr_get(0)
+    var inj = inject_services()
+    var inj_arr = JsVal.of_array()
+    var i = 0
+    while i < inj.len() {
+        inj_arr.arr_push(JsVal.of_str(inj.get(i).clone()))
+        i = i + 1
+    }
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_prompt_and_metadata"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("prompt_and_metadata"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("inject", inj_arr)
+    tr.set_str("blockType", gp(b0.share(), "type"))
+    tr.set_str("text", gp(b0, "text"))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_1_prompt_and_metadata")
+}
+
+fn case_2_apply_disarm_and_queue_round() void {
+    var goal = JsVal.of_object()
+    goal.set_str("id", JsVal.of_str("g1"))
+    goal.set_str("revision", JsVal.of_int(1))
+    goal.set_str("objective", JsVal.of_str("Finish tests"))
+    goal.set_str("phase", JsVal.of_str("active"))
+    goal.set_str("activation", JsVal.of_str("armed"))
+    goal.set_str("roundsStarted", JsVal.of_int(1))
+    goal.set_str("maxGoalRounds", JsVal.of_int(3))
+    var h = make_harness(goal.share())
+    var _disp = apply(gp(h.share(), "ctx"))
+    var disarmed_on_load = gp(h.share(), "disarmed").as_int()
+
+    // Re-arm and trigger goal/changed -> checkpoint -> followup round 2
+    goal.set_str("activation", JsVal.of_str("armed"))
+    var ch = JsVal.of_object()
+    ch.set_str("operation", JsVal.of_str("resume"))
+    var p = JsVal.of_object()
+    p.set_str("agent", gp(h.share(), "agent"))
+    p.set_str("change", ch)
+    var a = List<JsVal>.new()
+    a.push(p.move)
+    var _r = proxy_apply(gp(gp(h.share(), "handlers"), "goal/changed"), JsVal.of_undefined(), a)
+    drain_microtasks()
+
+    var q = gp(h.share(), "queued")
+    var qlen = q.arr_len()
+    var qround = 0
+    if qlen > 0 { qround = gp(gp(q.arr_get(0), "source"), "round").as_int() }
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_apply_disarm_and_queue_round"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("apply_disarm_and_queue_round"))
+    tr.set_str("disarmedOnLoad", JsVal.of_int(disarmed_on_load))
+    tr.set_str("flushed", gp(h.share(), "flushed"))
+    tr.set_str("queuedCount", JsVal.of_int(qlen))
+    tr.set_str("queuedRound", JsVal.of_int(qround))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_2_apply_disarm_and_queue_round")
+}
+
+fn case_3_round_limit_blocks() void {
+    var goal = JsVal.of_object()
+    goal.set_str("id", JsVal.of_str("g2"))
+    goal.set_str("revision", JsVal.of_int(2))
+    goal.set_str("objective", JsVal.of_str("Limit check"))
+    goal.set_str("phase", JsVal.of_str("active"))
+    goal.set_str("activation", JsVal.of_str("disarmed"))
+    goal.set_str("roundsStarted", JsVal.of_int(3))
+    goal.set_str("maxGoalRounds", JsVal.of_int(3))
+    var h = make_harness(goal.share())
+    var _disp = apply(gp(h.share(), "ctx"))
+
+    goal.set_str("activation", JsVal.of_str("armed"))
+    var p = JsVal.of_object()
+    p.set_str("agent", gp(h.share(), "agent"))
+    p.set_str("status", JsVal.of_str("idle"))
+    var a = List<JsVal>.new()
+    a.push(p.move)
+    var _r = proxy_apply(gp(gp(h.share(), "handlers"), "agent/status"), JsVal.of_undefined(), a)
+    drain_microtasks()
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_round_limit_blocks"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("round_limit_blocks"))
+    tr.set_str("blockedCode", gp(h.share(), "blockedCode"))
+    tr.set_str("goalPhase", gp(goal, "phase"))
+    tr.set_str("queuedCount", JsVal.of_int(gp(h, "queued").arr_len()))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_3_round_limit_blocks")
+}
+
+fn main() void {
+    case_1_prompt_and_metadata()
+    case_2_apply_disarm_and_queue_round()
+    case_3_round_limit_blocks()
+    print("ALL_SPEC_PASS|3")
+}

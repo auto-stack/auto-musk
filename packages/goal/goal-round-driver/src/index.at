@@ -1,0 +1,786 @@
+// Pure Auto `@deepseek-ai/dsh-goal-round-driver` mirrored from
+// `packages/goal/goal-round-driver/src/index.ts`
+// (blob d3ddfda4cc4d547ccebdf0a38de8ed34c3b5dfc0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Reuses pure Auto `dsh_llm.message.create_user_message`, `cosmokit.index.deep_equal`,
+// and `cosmokit.misc.js_strict_equal`.
+
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.deep_equal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.misc.js_strict_equal
+use dsh_llm.message.create_user_message
+use prompt.render_goal_round_prompt
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+const FIBER_ACTIVE int = 2
+
+pub const PLUGIN_NAME Str = "goal-round-driver"
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("agents")
+    out.push("goals")
+    out.push("sessions")
+    return out
+}
+
+fn gd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn gd_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn gd_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn gd_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn gd_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn gd_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn gd_num(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn gd_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn gd_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn gd_render_thrown(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var mv = gd_gp(err.share(), "message")
+        if mv.tag() == TAG_STR { return mv.as_str() }
+    }
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_INT { return err.as_int().to(Str) }
+    if err.tag() == TAG_FLOAT { return js_number_to_string(err.as_f64()) }
+    return "error"
+}
+
+fn gd_warn(ctx_js JsVal, msg Str) void {
+    var lg = gd_gp(ctx_js, "logger")
+    if lg.tag() == TAG_OBJECT {
+        var wf = gd_gp(lg.share(), "warn")
+        if wf.tag() == TAG_FUNC {
+            var _r = gd_call_1(wf, lg, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn gd_is_goal_round_source(source JsVal) bool {
+    if source.tag() != TAG_OBJECT { return false }
+    if gd_str(gd_gp(source.share(), "kind")) != "goal" { return false }
+    return gd_num(gd_gp(source, "round")) > 0
+}
+
+fn gd_same_round(source JsVal, round JsVal) bool {
+    if !(js_strict_equal(gd_gp(source.share(), "goalId"), gd_gp(round.share(), "goalId"))) { return false }
+    if gd_num(gd_gp(source.share(), "revision")) != gd_num(gd_gp(round.share(), "revision")) { return false }
+    return gd_num(gd_gp(source, "round")) == gd_num(gd_gp(round, "round"))
+}
+
+fn gd_same_queued(content JsVal, source JsVal, attempt JsVal) bool {
+    if !(gd_is_goal_round_source(source.share())) { return false }
+    if !(gd_same_round(source, attempt.share())) { return false }
+    return deep_equal(content, gd_gp(attempt, "content"), true)
+}
+
+fn gd_goal_ref(goal JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("id", gd_gp(goal.share(), "id"))
+    r.set_str("revision", gd_gp(goal, "revision"))
+    return r
+}
+
+fn gd_find_state_idx(states JsVal, agent JsVal) int {
+    var n = states.arr_len()
+    var i = 0
+    while i < n {
+        var st = states.arr_get(i)
+        if js_strict_equal(gd_gp(st, "agent"), agent.share()) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn gd_state_for(env JsVal, agent JsVal) JsVal {
+    var states = gd_gp(env, "states")
+    var idx = gd_find_state_idx(states.share(), agent.share())
+    if idx >= 0 { return states.arr_get(idx) }
+    var st = JsVal.of_object()
+    st.set_str("agent", agent)
+    st.set_str("attempt", JsVal.of_undefined())
+    st.set_str("competingQueued", JsVal.of_bool(false))
+    st.set_str("needsCheckpoint", JsVal.of_bool(false))
+    st.set_str("requested", JsVal.of_bool(false))
+    st.set_str("run", JsVal.of_undefined())
+    st.set_str("stopping", JsVal.of_bool(false))
+    states.arr_push(st.share())
+    return st
+}
+
+fn gd_current_goal(ctx_js JsVal, st JsVal) JsVal {
+    var agent = gd_gp(st, "agent")
+    var agents = gd_gp(ctx_js.share(), "agents")
+    var live = gd_call_1(gd_gp(agents.share(), "get"), agents, gd_gp(agent.share(), "id"))
+    if !(js_strict_equal(live, agent.share())) { return JsVal.of_undefined() }
+    var goals = gd_gp(ctx_js, "goals")
+    return gd_call_1(gd_gp(goals.share(), "get"), goals, agent)
+}
+
+fn gd_drivable(goal JsVal) bool {
+    if goal.tag() != TAG_OBJECT { return false }
+    if gd_str(gd_gp(goal.share(), "phase")) != "active" { return false }
+    return gd_str(gd_gp(goal, "activation")) == "armed"
+}
+
+fn gd_fiber_active(ctx_js JsVal) bool {
+    var fiber = gd_gp(ctx_js, "fiber")
+    if fiber.tag() != TAG_OBJECT { return true }
+    var sv = gd_gp(fiber, "state")
+    if sv.tag() != TAG_INT && sv.tag() != TAG_FLOAT { return true }
+    return gd_num(sv) == FIBER_ACTIVE
+}
+
+fn gd_ready_to_drive(ctx_js JsVal, st JsVal) bool {
+    if !(gd_fiber_active(ctx_js.share())) { return false }
+    if gd_bool(gd_gp(st.share(), "stopping")) { return false }
+    var agent = gd_gp(st.share(), "agent")
+    var agents = gd_gp(ctx_js, "agents")
+    var live = gd_call_1(gd_gp(agents.share(), "get"), agents, gd_gp(agent.share(), "id"))
+    if !(js_strict_equal(live, agent.share())) { return false }
+    if gd_str(gd_gp(agent, "status")) != "idle" { return false }
+    return !(gd_bool(gd_gp(st, "competingQueued")))
+}
+
+fn gd_ready_after_checkpoint(ctx_js JsVal, st JsVal) bool {
+    if !(gd_ready_to_drive(ctx_js, st.share())) { return false }
+    return !(gd_bool(gd_gp(st, "needsCheckpoint")))
+}
+
+fn gd_disarm(ctx_js JsVal, st JsVal) void {
+    var caught = ""
+    try {
+        var goal = gd_current_goal(ctx_js.share(), st.share())
+        if goal.tag() == TAG_OBJECT && gd_str(gd_gp(goal, "activation")) == "armed" {
+            var goals = gd_gp(ctx_js.share(), "goals")
+            var _r = gd_call_1(gd_gp(goals.share(), "disarm"), goals, gd_gp(st.share(), "agent"))
+        }
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err = take_thrown_val(caught)
+        var aid = gd_str(gd_gp(gd_gp(st, "agent"), "id"))
+        gd_warn(ctx_js, "goal-round-driver: could not disarm agent \"" + aid + "\": " + gd_render_thrown(err))
+    }
+}
+
+fn gd_arr_has_id(arr JsVal, mid JsVal) bool {
+    if arr.tag() != TAG_ARRAY { return false }
+    var i = 0
+    while i < arr.arr_len() {
+        if js_strict_equal(gd_gp(arr.arr_get(i), "id"), mid.share()) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn gd_restore_other_claimed(agent JsVal, messages JsVal, message_id JsVal) void {
+    if messages.tag() != TAG_ARRAY { return }
+    var inbox = gd_gp(agent, "inbox")
+    if inbox.tag() != TAG_OBJECT { return }
+    var i = messages.arr_len() - 1
+    while i >= 0 {
+        var msg = messages.arr_get(i)
+        var mid = gd_gp(msg.share(), "id")
+        var src = gd_gp(msg.share(), "source")
+        var is_initial_goal = src.tag() == TAG_OBJECT && gd_str(gd_gp(src.share(), "kind")) == "goal" && gd_num(gd_gp(src, "round")) == 0
+        if !(js_strict_equal(mid.share(), message_id.share())) && !is_initial_goal {
+            var ns = gd_gp(inbox.share(), "nextStep")
+            var nt = gd_gp(inbox.share(), "nextTurn")
+            if !(gd_arr_has_id(ns, mid.share())) && !(gd_arr_has_id(nt, mid)) {
+                var pf = gd_gp(inbox.share(), "prepend")
+                if pf.tag() == TAG_FUNC {
+                    var _r = gd_call_2(pf, inbox.share(), JsVal.of_str("next-step"), msg)
+                }
+            }
+        }
+        i = i - 1
+    }
+}
+
+fn gd_valid_reservation(ctx_js JsVal, st JsVal, content JsVal, source JsVal) bool {
+    if !(gd_fiber_active(ctx_js.share())) { return false }
+    if gd_bool(gd_gp(st.share(), "stopping")) { return false }
+    var attempt = gd_gp(st.share(), "attempt")
+    if attempt.tag() != TAG_OBJECT { return false }
+    if gd_str(gd_gp(attempt.share(), "phase")) != "claimed" { return false }
+    if gd_bool(gd_gp(attempt.share(), "stale")) { return false }
+    if !(gd_same_queued(content, source.share(), attempt)) { return false }
+    var goal = gd_current_goal(ctx_js, st)
+    if goal.tag() != TAG_OBJECT { return false }
+    if !(js_strict_equal(gd_gp(goal.share(), "id"), gd_gp(source.share(), "goalId"))) { return false }
+    if gd_num(gd_gp(goal.share(), "revision")) != gd_num(gd_gp(source.share(), "revision")) { return false }
+    if gd_str(gd_gp(goal.share(), "phase")) != "active" { return false }
+    if gd_str(gd_gp(goal.share(), "activation")) != "armed" { return false }
+    return gd_num(gd_gp(source, "round")) == gd_num(gd_gp(goal, "roundsStarted")) + 1
+}
+
+fn gd_block_goal(ctx_js JsVal, agent JsVal, goal JsVal, code Str, msg Str) void {
+    var goals = gd_gp(ctx_js, "goals")
+    var reason = JsVal.of_object()
+    reason.set_str("code", JsVal.of_str(code))
+    reason.set_str("message", JsVal.of_str(msg))
+    var _r = gd_call_3(gd_gp(goals.share(), "block"), goals, agent, gd_goal_ref(goal), reason)
+}
+
+fn gd_drive_finish_body(env JsVal, st JsVal) void {
+    var ctx_js = gd_gp(env.share(), "ctx")
+    var attempt = gd_gp(st.share(), "attempt")
+    if attempt.tag() == TAG_OBJECT {
+        st.set_str("attempt", JsVal.of_undefined())
+        st.set_str("needsCheckpoint", JsVal.of_bool(true))
+        st.set_str("requested", JsVal.of_bool(true))
+        return
+    }
+    var goal = gd_current_goal(ctx_js.share(), st.share())
+    if !(gd_drivable(goal.share())) { return }
+    var agent = gd_gp(st.share(), "agent")
+    var started = gd_num(gd_gp(goal.share(), "roundsStarted"))
+    var max_rounds = gd_num(gd_gp(goal.share(), "maxGoalRounds"))
+    if started >= max_rounds {
+        gd_block_goal(ctx_js, agent, goal, "round-limit", "Goal reached its configured limit of " + max_rounds.to(Str) + " rounds.")
+        return
+    }
+    var round = started + 1
+    var content = render_goal_round_prompt(goal.share(), round)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("goal"))
+    src.set_str("goalId", gd_gp(goal.share(), "id"))
+    src.set_str("revision", gd_gp(goal.share(), "revision"))
+    src.set_str("round", JsVal.of_int(round))
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", content.share())
+    msg_in.set_str("source", src)
+    var message = create_user_message(msg_in)
+
+    var res = JsVal.of_object()
+    res.set_str("goalId", gd_gp(goal.share(), "id"))
+    res.set_str("revision", gd_gp(goal.share(), "revision"))
+    res.set_str("round", JsVal.of_int(round))
+    res.set_str("messageId", gd_gp(message.share(), "id"))
+    res.set_str("content", content)
+    res.set_str("phase", JsVal.of_str("queued"))
+    res.set_str("cancelled", JsVal.of_bool(false))
+    res.set_str("stale", JsVal.of_bool(false))
+    st.set_str("attempt", res)
+
+    var caught = ""
+    try {
+        var _r = gd_call_1(gd_gp(agent.share(), "followup"), agent.share(), message)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err = take_thrown_val(caught)
+        st.set_str("attempt", JsVal.of_undefined())
+        var aid = gd_str(gd_gp(agent.share(), "id"))
+        gd_warn(ctx_js.share(), "goal-round-driver: could not queue round " + round.to(Str) + " for agent \"" + aid + "\": " + gd_render_thrown(err.share()))
+        var latest = gd_current_goal(ctx_js.share(), st)
+        if latest.tag() == TAG_OBJECT && js_strict_equal(gd_gp(latest.share(), "id"), gd_gp(goal.share(), "id")) && gd_num(gd_gp(latest.share(), "revision")) == gd_num(gd_gp(goal, "revision")) && gd_drivable(latest.share()) {
+            gd_block_goal(ctx_js, agent, latest, "queue-failed", "Could not queue goal round " + round.to(Str) + ": " + gd_render_thrown(err))
+        }
+    }
+}
+
+fn gd_request_drive(env JsVal, st JsVal) void {
+    var ctx_js = gd_gp(env.share(), "ctx")
+    if gd_bool(gd_gp(st.share(), "stopping")) || !(gd_fiber_active(ctx_js.share())) { return }
+    st.set_str("requested", JsVal.of_bool(true))
+    var cur_run = gd_gp(st.share(), "run")
+    if cur_run.tag() != 0 { return }
+    st.set_str("requested", JsVal.of_bool(false))
+    if !(gd_ready_to_drive(ctx_js.share(), st.share())) { return }
+
+    var dst = JsVal.of_object()
+    dst.set_str("env", env.share())
+    dst.set_str("st", st.share())
+    var run_p = JsVal.of_undefined()
+    if gd_bool(gd_gp(st.share(), "needsCheckpoint")) {
+        st.set_str("needsCheckpoint", JsVal.of_bool(false))
+        var agent = gd_gp(st.share(), "agent")
+        var sessions = gd_gp(ctx_js, "sessions")
+        var fp = promise_resolve(gd_call_1(gd_gp(sessions.share(), "flush"), sessions, gd_gp(agent, "session")))
+        var after_cb = register_js_function("gd_ac", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "after_checkpoint", st: dst.share() })
+        var err_cb = register_js_function("gd_ce", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "checkpoint_err", st: dst.share() })
+        run_p = promise_then(fp, after_cb, err_cb)
+    } else {
+        gd_drive_finish_body(env, st.share())
+        run_p = promise_resolve(JsVal.of_undefined())
+    }
+    var retire_cb = register_js_function("gd_rt", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "retire", st: dst.share() })
+    var fail_cb = register_js_function("gd_df", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "drive_fail", st: dst })
+    var final_p = promise_then(run_p, retire_cb, fail_cb)
+    st.set_str("run", final_p)
+}
+
+fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "after_checkpoint" {
+        var env = gd_gp(st.share(), "env")
+        var s = gd_gp(st, "st")
+        if gd_ready_after_checkpoint(gd_gp(env.share(), "ctx"), s.share()) {
+            gd_drive_finish_body(env, s)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "checkpoint_err" {
+        var env = gd_gp(st.share(), "env")
+        var s = gd_gp(st, "st")
+        var ctx_js = gd_gp(env, "ctx")
+        var aid = gd_str(gd_gp(gd_gp(s.share(), "agent"), "id"))
+        gd_warn(ctx_js.share(), "goal-round-driver: durability checkpoint failed for agent \"" + aid + "\": " + gd_render_thrown(gd_arg(args, 0)))
+        gd_disarm(ctx_js, s)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "retire" {
+        var env = gd_gp(st.share(), "env")
+        var s = gd_gp(st, "st")
+        s.set_str("run", JsVal.of_undefined())
+        if gd_bool(gd_gp(s.share(), "requested")) {
+            gd_request_drive(env, s)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "drive_fail" {
+        var env = gd_gp(st.share(), "env")
+        var s = gd_gp(st, "st")
+        var ctx_js = gd_gp(env.share(), "ctx")
+        var aid = gd_str(gd_gp(gd_gp(s.share(), "agent"), "id"))
+        gd_warn(ctx_js.share(), "goal-round-driver: driver task rejected for agent \"" + aid + "\": " + gd_render_thrown(gd_arg(args, 0)))
+        gd_disarm(ctx_js, s.share())
+        s.set_str("run", JsVal.of_undefined())
+        if gd_bool(gd_gp(s.share(), "requested")) {
+            gd_request_drive(env, s)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "on_agent_error" {
+        var payload = gd_arg(args, 0)
+        var s = gd_state_for(st.share(), gd_gp(payload, "agent"))
+        gd_disarm(gd_gp(st, "ctx"), s)
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_disposed" {
+        var payload = gd_arg(args, 0)
+        var agent = gd_gp(payload, "agent")
+        var states = gd_gp(st, "states")
+        var idx = gd_find_state_idx(states.share(), agent)
+        if idx >= 0 { states.arr_splice_remove_one(idx) }
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_created" {
+        var payload = gd_arg(args, 0)
+        var s = gd_state_for(st, gd_gp(payload, "agent"))
+        s.set_str("attempt", JsVal.of_undefined())
+        s.set_str("competingQueued", JsVal.of_bool(false))
+        s.set_str("needsCheckpoint", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_status" {
+        var payload = gd_arg(args, 0)
+        var agent = gd_gp(payload.share(), "agent")
+        var status = gd_str(gd_gp(payload, "status"))
+        var s = gd_state_for(st.share(), agent.share())
+        if status == "idle" {
+            s.set_str("competingQueued", JsVal.of_bool(false))
+            var attempt = gd_gp(s.share(), "attempt")
+            var ctx_js = gd_gp(st.share(), "ctx")
+            var goal = gd_current_goal(ctx_js.share(), s.share())
+            var should_pause = false
+            var att_phase = ""
+            if attempt.tag() == TAG_OBJECT {
+                att_phase = gd_str(gd_gp(attempt.share(), "phase"))
+                var att_drop = att_phase == "queued" || att_phase == "claimed" || gd_bool(gd_gp(attempt.share(), "cancelled"))
+                if att_drop && gd_drivable(goal.share()) {
+                    if js_strict_equal(gd_gp(attempt.share(), "goalId"), gd_gp(goal.share(), "id")) && gd_num(gd_gp(attempt.share(), "revision")) == gd_num(gd_gp(goal.share(), "revision")) {
+                        should_pause = true
+                    }
+                }
+            }
+            if should_pause || att_phase == "queued" {
+                s.set_str("attempt", JsVal.of_undefined())
+                var caught = ""
+                try {
+                    if att_phase == "queued" {
+                        var inbox = gd_gp(agent.share(), "inbox")
+                        var _rm = gd_call_1(gd_gp(inbox.share(), "remove"), inbox, gd_gp(attempt, "messageId"))
+                    }
+                    if should_pause {
+                        var goals = gd_gp(ctx_js.share(), "goals")
+                        var _ps = gd_call_2(gd_gp(goals.share(), "pause"), goals, agent.share(), gd_goal_ref(goal))
+                    }
+                } catch m {
+                    caught = m
+                }
+                if caught != "" {
+                    var err = take_thrown_val(caught)
+                    gd_warn(ctx_js.share(), "goal-round-driver: could not settle cancelled goal round for agent \"" + gd_str(gd_gp(agent, "id")) + "\": " + gd_render_thrown(err))
+                    gd_disarm(ctx_js, s.share())
+                }
+            }
+            gd_request_drive(st, s)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_goal_changed" {
+        var payload = gd_arg(args, 0)
+        var agent = gd_gp(payload.share(), "agent")
+        var change = gd_gp(payload, "change")
+        var s = gd_state_for(st.share(), agent.share())
+        s.set_str("needsCheckpoint", JsVal.of_bool(true))
+        if gd_str(gd_gp(change, "operation")) == "pause" && gd_str(gd_gp(agent.share(), "status")) == "running" {
+            var agents = gd_gp(gd_gp(st.share(), "ctx"), "agents")
+            var ci = gd_call_0(gd_gp(agents.share(), "currentInitiator"), agents)
+            if !(js_strict_equal(ci, agent.share())) {
+                var r = JsVal.of_object()
+                r.set_str("kind", JsVal.of_str("user"))
+                var opts = JsVal.of_object()
+                opts.set_str("keepInbox", JsVal.of_bool(true))
+                var _c = gd_call_2(gd_gp(agent.share(), "cancel"), agent, r, opts)
+            }
+        }
+        gd_request_drive(st, s)
+        return JsVal.of_undefined()
+    }
+    if op == "on_inbox_inserted" {
+        var payload = gd_arg(args, 0)
+        var agent = gd_gp(payload.share(), "agent")
+        var message = gd_gp(payload, "message")
+        var nt = gd_gp(gd_gp(agent.share(), "inbox"), "nextTurn")
+        if !(gd_arr_has_id(nt, gd_gp(message.share(), "id"))) { return JsVal.of_undefined() }
+        var s = gd_state_for(st, agent)
+        var attempt = gd_gp(s.share(), "attempt")
+        if attempt.tag() == TAG_OBJECT && gd_same_queued(gd_gp(message.share(), "content"), gd_gp(message, "source"), attempt.share()) {
+            return JsVal.of_undefined()
+        }
+        s.set_str("competingQueued", JsVal.of_bool(true))
+        if attempt.tag() == TAG_OBJECT && gd_str(gd_gp(attempt.share(), "phase")) == "queued" {
+            attempt.set_str("stale", JsVal.of_bool(true))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_inbox_claimed" {
+        var payload = gd_arg(args, 0)
+        var message = gd_gp(payload.share(), "message")
+        var s = gd_state_for(st, gd_gp(payload, "agent"))
+        var attempt = gd_gp(s, "attempt")
+        if attempt.tag() == TAG_OBJECT && gd_same_queued(gd_gp(message.share(), "content"), gd_gp(message, "source"), attempt.share()) {
+            attempt.set_str("phase", JsVal.of_str("claimed"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_inbox_discarded" {
+        var payload = gd_arg(args, 0)
+        var message = gd_gp(payload.share(), "message")
+        var s = gd_state_for(st, gd_gp(payload, "agent"))
+        var attempt = gd_gp(s, "attempt")
+        if attempt.tag() == TAG_OBJECT && gd_same_queued(gd_gp(message.share(), "content"), gd_gp(message, "source"), attempt.share()) {
+            attempt.set_str("cancelled", JsVal.of_bool(true))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_event" {
+        var session = gd_arg(args, 0)
+        var event = gd_arg(args, 1)
+        var ctx_js = gd_gp(st.share(), "ctx")
+        var agents = gd_gp(ctx_js.share(), "agents")
+        var agent = gd_call_1(gd_gp(agents.share(), "get"), agents, gd_gp(session.share(), "id"))
+        if agent.tag() != TAG_OBJECT || !(js_strict_equal(gd_gp(agent.share(), "session"), session)) {
+            return JsVal.of_undefined()
+        }
+        var s = gd_state_for(st, agent)
+        var etype = gd_str(gd_gp(event.share(), "type"))
+        var edata = gd_gp(event, "data")
+        if etype == "user/message" {
+            var attempt = gd_gp(s, "attempt")
+            if attempt.tag() == TAG_OBJECT && js_strict_equal(gd_gp(edata, "id"), gd_gp(attempt.share(), "messageId")) {
+                attempt.set_str("phase", JsVal.of_str("admitted"))
+            }
+            return JsVal.of_undefined()
+        }
+        if etype == "turn/end" {
+            var reason = gd_gp(edata, "reason")
+            var rk = gd_str(gd_gp(reason.share(), "kind"))
+            if rk == "max-tokens" {
+                gd_disarm(ctx_js, s)
+                return JsVal.of_undefined()
+            }
+            if rk != "aborted" { return JsVal.of_undefined() }
+            var ak = gd_str(gd_gp(gd_gp(reason, "reason"), "kind"))
+            if ak == "disposed" {
+                gd_disarm(ctx_js, s)
+                return JsVal.of_undefined()
+            }
+            var attempt = gd_gp(s.share(), "attempt")
+            if attempt.tag() == TAG_OBJECT {
+                var ap = gd_str(gd_gp(attempt.share(), "phase"))
+                if ap == "claimed" || ap == "admitted" {
+                    attempt.set_str("cancelled", JsVal.of_bool(true))
+                    return JsVal.of_undefined()
+                }
+            }
+            gd_disarm(ctx_js, s)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_pre_step" {
+        var payload = gd_arg(args, 0)
+        var next_fn = gd_arg(args, 1)
+        var agent = gd_gp(payload.share(), "agent")
+        var messages = gd_gp(payload.share(), "messages")
+        var signal = gd_gp(payload, "signal")
+        var submitted = JsVal.of_undefined()
+        if messages.tag() == TAG_ARRAY {
+            var mi = 0
+            while mi < messages.arr_len() {
+                var m = messages.arr_get(mi)
+                if gd_is_goal_round_source(gd_gp(m.share(), "source")) {
+                    submitted = m
+                    break
+                }
+                mi = mi + 1
+            }
+        }
+        if submitted.tag() != TAG_OBJECT {
+            return gd_call_0(next_fn, JsVal.of_undefined())
+        }
+        var content = gd_gp(submitted.share(), "content")
+        var source = gd_gp(submitted.share(), "source")
+        var ctx_js = gd_gp(st.share(), "ctx")
+        var s = gd_state_for(st.share(), agent.share())
+        var valid = false
+        var caught = ""
+        try {
+            valid = gd_valid_reservation(ctx_js.share(), s.share(), content.share(), source.share())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            var err = take_thrown_val(caught)
+            gd_warn(ctx_js.share(), "goal-round-driver: pre-step check failed for agent \"" + gd_str(gd_gp(agent.share(), "id")) + "\": " + gd_render_thrown(err))
+            gd_disarm(ctx_js.share(), s.share())
+            valid = false
+        }
+        if !valid {
+            var attempt = gd_gp(s.share(), "attempt")
+            if attempt.tag() == TAG_OBJECT && gd_same_round(source, attempt.share()) {
+                attempt.set_str("stale", JsVal.of_bool(true))
+                s.set_str("attempt", JsVal.of_undefined())
+            }
+            gd_restore_other_claimed(agent, messages, gd_gp(submitted, "id"))
+            gd_request_drive(st, s)
+            var rej = JsVal.of_object()
+            rej.set_str("kind", JsVal.of_str("reject"))
+            return promise_resolve(rej)
+        }
+        var pst = JsVal.of_object()
+        pst.set_str("env", st.share())
+        pst.set_str("s", s)
+        pst.set_str("agent", agent)
+        pst.set_str("signal", signal)
+        pst.set_str("submitted", submitted)
+        pst.set_str("content", content)
+        pst.set_str("source", source)
+        var np = promise_resolve(gd_call_0(next_fn, JsVal.of_undefined()))
+        var ok_cb = register_js_function("gd_ps_ok", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "pre_step_after", st: pst.share() })
+        var er_cb = register_js_function("gd_ps_er", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "pre_step_err", st: pst })
+        return promise_then(np, ok_cb, er_cb)
+    }
+    if op == "pre_step_err" {
+        var env = gd_gp(st.share(), "env")
+        var s = gd_gp(st.share(), "s")
+        var sig = gd_gp(st, "signal")
+        if !(gd_bool(gd_gp(sig, "aborted"))) {
+            s.set_str("attempt", JsVal.of_undefined())
+            gd_request_drive(env, s)
+        }
+        throw_js_val(gd_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "pre_step_after" {
+        var decision = gd_arg(args, 0)
+        var env = gd_gp(st.share(), "env")
+        var s = gd_gp(st.share(), "s")
+        var agent = gd_gp(st.share(), "agent")
+        var sig = gd_gp(st.share(), "signal")
+        var submitted = gd_gp(st.share(), "submitted")
+        var content = gd_gp(st.share(), "content")
+        var source = gd_gp(st, "source")
+        var ctx_js = gd_gp(env.share(), "ctx")
+        var dk = gd_str(gd_gp(decision.share(), "kind"))
+        if gd_bool(gd_gp(sig, "aborted")) {
+            if dk == "enter" {
+                gd_restore_other_claimed(agent, gd_gp(decision.share(), "messages"), gd_gp(submitted, "id"))
+            }
+            return promise_resolve(decision)
+        }
+        if dk == "reject" {
+            s.set_str("attempt", JsVal.of_undefined())
+            var goal = gd_current_goal(ctx_js.share(), s)
+            if gd_drivable(goal.share()) && js_strict_equal(gd_gp(goal.share(), "id"), gd_gp(source.share(), "goalId")) && gd_num(gd_gp(goal.share(), "revision")) == gd_num(gd_gp(source, "revision")) {
+                gd_block_goal(ctx_js, agent, goal, "prompt-rejected", "Goal round was rejected before entering its step.")
+            }
+            return promise_resolve(decision)
+        }
+        var valid = false
+        var caught = ""
+        try {
+            valid = gd_valid_reservation(ctx_js.share(), s.share(), content, source)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            var err = take_thrown_val(caught)
+            gd_warn(ctx_js.share(), "goal-round-driver: post-decision check failed for agent \"" + gd_str(gd_gp(agent.share(), "id")) + "\": " + gd_render_thrown(err))
+            gd_disarm(ctx_js, s.share())
+            valid = false
+        }
+        if !valid {
+            s.set_str("attempt", JsVal.of_undefined())
+            gd_restore_other_claimed(agent, gd_gp(decision, "messages"), gd_gp(submitted, "id"))
+            gd_request_drive(env, s)
+            var rej = JsVal.of_object()
+            rej.set_str("kind", JsVal.of_str("reject"))
+            return promise_resolve(rej)
+        }
+        decision.set_str("startsRequestSeries", JsVal.of_bool(true))
+        return promise_resolve(decision)
+    }
+    if op == "dispose" {
+        var states = gd_gp(st.share(), "states")
+        var ctx_js = gd_gp(st, "ctx")
+        var i = 0
+        while i < states.arr_len() {
+            var s = states.arr_get(i)
+            s.set_str("stopping", JsVal.of_bool(true))
+            gd_disarm(ctx_js.share(), s.share())
+            var attempt = gd_gp(s.share(), "attempt")
+            if attempt.tag() == TAG_OBJECT {
+                attempt.set_str("stale", JsVal.of_bool(true))
+                var agent = gd_gp(s, "agent")
+                if gd_str(gd_gp(agent.share(), "status")) == "running" {
+                    var r = JsVal.of_object()
+                    r.set_str("kind", JsVal.of_str("parent"))
+                    var _c = gd_call_1(gd_gp(agent.share(), "cancel"), agent.share(), r)
+                    var _w = gd_call_0(gd_gp(agent.share(), "whenIdle"), agent)
+                }
+            }
+            i = i + 1
+        }
+        while states.arr_len() > 0 {
+            states.arr_splice_remove_one(0)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type GdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return gd_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Install automatic same-session goal-round continuation and its race fences on `ctx`.
+pub fn apply(ctx_js JsVal) JsVal {
+    var env = JsVal.of_object()
+    env.set_str("ctx", ctx_js.share())
+    env.set_str("states", JsVal.of_array())
+
+    var on_fn = gd_gp(ctx_js.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _e1 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/error"), register_js_function("gd_ae", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_error", st: env.share() }))
+        var _e2 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/disposed"), register_js_function("gd_ad", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_disposed", st: env.share() }))
+        var _e3 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/created"), register_js_function("gd_ac", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_created", st: env.share() }))
+        var _e4 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/status"), register_js_function("gd_as", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_status", st: env.share() }))
+        var _e5 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("goal/changed"), register_js_function("gd_gc", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_goal_changed", st: env.share() }))
+        var _e6 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/inserted"), register_js_function("gd_ii", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_inserted", st: env.share() }))
+        var _e7 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/claimed"), register_js_function("gd_ic", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_claimed", st: env.share() }))
+        var _e8 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/discarded"), register_js_function("gd_id", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_discarded", st: env.share() }))
+        var _e9 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("session/event"), register_js_function("gd_se", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_session_event", st: env.share() }))
+        var _e10 = gd_call_2(on_fn, ctx_js.share(), JsVal.of_str("agent/pre-step"), register_js_function("gd_ps", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_pre_step", st: env.share() }))
+    }
+
+    var agents = gd_gp(ctx_js.share(), "agents")
+    if agents.tag() == TAG_OBJECT {
+        var lf = gd_gp(agents.share(), "list")
+        if lf.tag() == TAG_FUNC {
+            var list = gd_call_0(lf, agents)
+            if list.tag() == TAG_ARRAY {
+                var i = 0
+                while i < list.arr_len() {
+                    var s = gd_state_for(env.share(), list.arr_get(i))
+                    gd_disarm(ctx_js.share(), s)
+                    i = i + 1
+                }
+            }
+        }
+    }
+
+    return register_js_function("gd_dispose", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "dispose", st: env })
+}
