@@ -86,7 +86,7 @@ fn sfs_get_host() JsVal {
     return _sfs_host_box.get(0).share()
 }
 
-/// Build Config schema metadata mirroring upstream Schemastery `Config`.
+/// Build Config schema metadata mirroring upstream Schemastery `Config` (all 12 fields).
 pub fn config_schema() JsVal {
     var s = JsVal.of_object()
     s.set_str("kind", JsVal.of_str("object"))
@@ -100,14 +100,43 @@ pub fn config_schema() JsVal {
     idr.set_str("kind", JsVal.of_str("boolean"))
     idr.set_str("default", JsVal.of_bool(true))
     fields.set_str("includeDefaultRoots", idr)
+    var dh = JsVal.of_object()
+    dh.set_str("kind", JsVal.of_str("string"))
+    fields.set_str("dshHome", dh)
+    var ah = JsVal.of_object()
+    ah.set_str("kind", JsVal.of_str("string"))
+    fields.set_str("agentsHome", ah)
+    var csd = JsVal.of_object()
+    csd.set_str("kind", JsVal.of_str("array"))
+    csd.set_str("default", JsVal.of_array())
+    fields.set_str("customSkillDirs", csd)
     var wp = JsVal.of_object()
     wp.set_str("kind", JsVal.of_str("boolean"))
     wp.set_str("default", JsVal.of_bool(true))
     fields.set_str("watch", wp)
+    var wup = JsVal.of_object()
+    wup.set_str("kind", JsVal.of_str("boolean"))
+    wup.set_str("default", JsVal.of_bool(false))
+    fields.set_str("watchUsePolling", wup)
+    var wst = JsVal.of_object()
+    wst.set_str("kind", JsVal.of_str("number"))
+    wst.set_str("default", JsVal.of_int(DEFAULT_WATCH_STABILITY_THRESHOLD_MS))
+    fields.set_str("watchStabilityThresholdMs", wst)
+    var wpi = JsVal.of_object()
+    wpi.set_str("kind", JsVal.of_str("number"))
+    wpi.set_str("default", JsVal.of_int(DEFAULT_WATCH_POLL_INTERVAL_MS))
+    fields.set_str("watchPollIntervalMs", wpi)
     var mp = JsVal.of_object()
     mp.set_str("kind", JsVal.of_str("number"))
     mp.set_str("default", JsVal.of_int(DEFAULT_WATCH_MAX_PROJECTS))
     fields.set_str("watchMaxProjects", mp)
+    var wfs = JsVal.of_object()
+    wfs.set_str("kind", JsVal.of_str("boolean"))
+    wfs.set_str("default", JsVal.of_bool(true))
+    fields.set_str("watchFollowSymlinks", wfs)
+    var bsd = JsVal.of_object()
+    bsd.set_str("kind", JsVal.of_str("string"))
+    fields.set_str("bundledSkillDir", bsd)
     s.set_str("fields", fields)
     return s
 }
@@ -231,9 +260,9 @@ fn sfs_resolve_watch_config(config JsVal) JsVal {
     var stab_v = sfs_gp(config.share(), "watchStabilityThresholdMs")
     var poll_v = sfs_gp(config.share(), "watchPollIntervalMs")
     var maxp_v = sfs_gp(config.share(), "watchMaxProjects")
-    if stab_v.tag() == TAG_UNDEF { stab_v = JsVal.of_int(DEFAULT_WATCH_STABILITY_THRESHOLD_MS) }
-    if poll_v.tag() == TAG_UNDEF { poll_v = JsVal.of_int(DEFAULT_WATCH_POLL_INTERVAL_MS) }
-    if maxp_v.tag() == TAG_UNDEF { maxp_v = JsVal.of_int(DEFAULT_WATCH_MAX_PROJECTS) }
+    if is_nullable(stab_v.share()) { stab_v = JsVal.of_int(DEFAULT_WATCH_STABILITY_THRESHOLD_MS) }
+    if is_nullable(poll_v.share()) { poll_v = JsVal.of_int(DEFAULT_WATCH_POLL_INTERVAL_MS) }
+    if is_nullable(maxp_v.share()) { maxp_v = JsVal.of_int(DEFAULT_WATCH_MAX_PROJECTS) }
     var stab = sfs_assert_pos_int("watchStabilityThresholdMs", stab_v)
     var poll = sfs_assert_pos_int("watchPollIntervalMs", poll_v)
     var maxp = sfs_assert_pos_int("watchMaxProjects", maxp_v)
@@ -291,6 +320,30 @@ fn sfs_index_of_char(s Str, cp int) int {
     return -1
 }
 
+fn sfs_parse_int_opt(t Str) JsVal {
+    var n = t.len()
+    if n == 0 { return JsVal.of_undefined() }
+    var start = 0
+    var neg = false
+    if t.char_at(0).to_codepoint() == 45 {
+        neg = true
+        start = 1
+    } else if t.char_at(0).to_codepoint() == 43 {
+        start = 1
+    }
+    if start >= n { return JsVal.of_undefined() }
+    var val = 0
+    var i = start
+    while i < n {
+        var cp = t.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 { return JsVal.of_undefined() }
+        val = val * 10 + (cp - 48)
+        i = i + 1
+    }
+    if neg { val = 0 - val }
+    return JsVal.of_int(val)
+}
+
 fn sfs_parse_yaml_scalar(raw_val Str) JsVal {
     var t = sfs_trim(raw_val)
     var n = t.len()
@@ -313,8 +366,8 @@ fn sfs_parse_yaml_scalar(raw_val Str) JsVal {
     var lower = sfs_ascii_lower(t.clone())
     if lower == "true" { return JsVal.of_bool(true) }
     if lower == "false" { return JsVal.of_bool(false) }
-    if t == "0" { return JsVal.of_int(0) }
-    if t == "1" { return JsVal.of_int(1) }
+    var iv = sfs_parse_int_opt(t.clone())
+    if iv.tag() == TAG_INT { return iv }
     return JsVal.of_str(t)
 }
 
@@ -360,6 +413,7 @@ pub fn parse_frontmatter(raw Str) JsVal {
     var lines = sfs_split_lines(yaml_text)
     var data = JsVal.of_object()
     var in_metadata = false
+    var seen_key = false
     var meta_obj = JsVal.of_object()
     var li = 0
     while li < lines.len() {
@@ -374,6 +428,7 @@ pub fn parse_frontmatter(raw Str) JsVal {
         if colon <= 0 {
             sfs_throw("YAMLParseError: expected key: value")
         }
+        seen_key = true
         var key = sfs_trim(trimmed.slice(0, colon).to(Str))
         var val_str = sfs_trim(trimmed.slice(colon + 1, trimmed.len()).to(Str))
         if indented && in_metadata {
@@ -390,6 +445,7 @@ pub fn parse_frontmatter(raw Str) JsVal {
         }
         li = li + 1
     }
+    if !seen_key { return JsVal.of_undefined() }
     var out = JsVal.of_object()
     out.set_str("data", data)
     out.set_str("body", JsVal.of_str(raw.slice(body_start, raw.len()).to(Str)))
@@ -717,6 +773,164 @@ fn sfs_build_roots(st JsVal, cwd_v JsVal) JsVal {
     return roots
 }
 
+fn sfs_str_lt(a Str, b Str) bool {
+    var an = a.len()
+    var bn = b.len()
+    var lim = an
+    if bn < lim { lim = bn }
+    var i = 0
+    while i < lim {
+        var ac = a.char_at(i).to_codepoint()
+        var bc = b.char_at(i).to_codepoint()
+        if ac != bc { return ac < bc }
+        i = i + 1
+    }
+    return an < bn
+}
+
+fn sfs_sort_entries(entries JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < entries.arr_len() {
+        out.arr_push(entries.arr_get(i))
+        i = i + 1
+    }
+    var n = out.arr_len()
+    var a = 1
+    while a < n {
+        var cur = out.arr_get(a)
+        var cur_nm_v = sfs_gp(cur.share(), "name")
+        var cur_nm = ""
+        if cur_nm_v.tag() == TAG_STR { cur_nm = cur_nm_v.as_str() }
+        var j = a - 1
+        while j >= 0 {
+            var prev = out.arr_get(j)
+            var prev_nm_v = sfs_gp(prev.share(), "name")
+            var prev_nm = ""
+            if prev_nm_v.tag() == TAG_STR { prev_nm = prev_nm_v.as_str() }
+            if !(sfs_str_lt(cur_nm.clone(), prev_nm)) {
+                break
+            }
+            out.arr_set(j + 1, prev)
+            j = j - 1
+        }
+        out.arr_set(j + 1, cur)
+        a = a + 1
+    }
+    return out
+}
+
+fn sfs_retain_root(tracked_roots JsVal, root JsVal, owner Str) void {
+    var rpath = sfs_gp(root.share(), "path").as_str()
+    var jk = JsKey.str(rpath.clone())
+    var entry = JsVal.of_undefined()
+    if tracked_roots.has_own(jk) {
+        entry = tracked_roots.get_prop(jk)
+    } else {
+        entry = JsVal.of_object()
+        entry.set_str("root", root)
+        entry.set_str("owners", JsVal.of_object())
+        tracked_roots.set_str(rpath, entry.share())
+    }
+    var owners = sfs_gp(entry, "owners")
+    owners.set_str(owner, JsVal.of_bool(true))
+}
+
+fn sfs_release_root(tracked_roots JsVal, rpath Str, owner Str) void {
+    var jk = JsKey.str(rpath.clone())
+    if !(tracked_roots.has_own(jk)) { return }
+    var entry = tracked_roots.get_prop(jk)
+    var owners = sfs_gp(entry, "owners")
+    var _d = owners.delete_own(JsKey.str(owner))
+    if owners.own_enumerable_string_keys().len() == 0 {
+        var _dr = tracked_roots.delete_own(JsKey.str(rpath))
+    }
+}
+
+fn sfs_observe_roots(st JsVal, roots JsVal) void {
+    var closing = sfs_gp(st.share(), "closing").as_bool()
+    if closing { return }
+    var tracked_roots = sfs_gp(st.share(), "trackedRoots")
+    var proj_order = sfs_gp(st.share(), "projectOrder")
+    var proj_paths = sfs_gp(st.share(), "projectPaths")
+    var max_proj = sfs_gp(sfs_gp(st.share(), "watchConfig"), "maxProjects").as_int()
+
+    var touched_projs = JsVal.of_object()
+    var i = 0
+    while i < roots.arr_len() {
+        var r = roots.arr_get(i)
+        var rpath = sfs_gp(r.share(), "path").as_str()
+        var pr_v = sfs_gp(r.share(), "projectRoot")
+        if pr_v.tag() != TAG_STR {
+            sfs_retain_root(tracked_roots.share(), r, "shared:" + rpath)
+        } else {
+            var pr = pr_v.as_str()
+            var pkey = JsKey.str(pr.clone())
+            var plist = JsVal.of_undefined()
+            if touched_projs.has_own(pkey) {
+                plist = touched_projs.get_prop(pkey)
+            } else {
+                plist = JsVal.of_array()
+                touched_projs.set_str(pr.clone(), plist.share())
+            }
+            plist.arr_push(JsVal.of_str(rpath.clone()))
+            sfs_retain_root(tracked_roots.share(), r, "project:" + pr)
+        }
+        i = i + 1
+    }
+
+    var tkeys = touched_projs.own_enumerable_string_keys()
+    var ti = 0
+    while ti < tkeys.len() {
+        var pr = tkeys.get(ti).clone()
+        // Move to back of LRU order
+        var new_order = JsVal.of_array()
+        var oi = 0
+        while oi < proj_order.arr_len() {
+            var cur = proj_order.arr_get(oi).as_str()
+            if cur != pr {
+                new_order.arr_push(JsVal.of_str(cur))
+            }
+            oi = oi + 1
+        }
+        new_order.arr_push(JsVal.of_str(pr.clone()))
+        st.set_str("projectOrder", new_order.share())
+        proj_order = new_order
+        proj_paths.set_str(pr.clone(), touched_projs.get_prop(JsKey.str(pr)))
+        ti = ti + 1
+    }
+
+    var evicted = false
+    while proj_order.arr_len() > max_proj {
+        var oldest = proj_order.arr_get(0).as_str()
+        var rem_order = JsVal.of_array()
+        var ri = 1
+        while ri < proj_order.arr_len() {
+            rem_order.arr_push(proj_order.arr_get(ri))
+            ri = ri + 1
+        }
+        st.set_str("projectOrder", rem_order.share())
+        proj_order = rem_order
+        var ok = JsKey.str(oldest.clone())
+        if proj_paths.has_own(ok) {
+            var paths = proj_paths.get_prop(ok)
+            var pi = 0
+            while pi < paths.arr_len() {
+                sfs_release_root(tracked_roots.share(), paths.arr_get(pi).as_str(), "project:" + oldest)
+                pi = pi + 1
+            }
+            var _dp = proj_paths.delete_own(JsKey.str(oldest))
+        }
+        evicted = true
+    }
+    if evicted {
+        var inv = sfs_gp(st, "invalidate")
+        if inv.tag() == TAG_FUNC {
+            var _r = sfs_call_0(inv, JsVal.of_undefined())
+        }
+    }
+}
+
 fn sfs_discover_root(root JsVal, ctx_js JsVal, provider_name Str) JsVal {
     var out = JsVal.of_array()
     var rpath = sfs_gp(root.share(), "path").as_str()
@@ -724,10 +938,11 @@ fn sfs_discover_root(root JsVal, ctx_js JsVal, provider_name Str) JsVal {
     var rrank = sfs_gp(root.share(), "rank").as_int()
     var skip_v = sfs_gp(root, "skipSystem")
     var skip_system = skip_v.tag() == TAG_BOOL && skip_v.as_bool()
-    var entries = sfs_host_readdir(rpath.clone())
-    if entries.tag() != TAG_ARRAY {
+    var raw_entries = sfs_host_readdir(rpath.clone())
+    if raw_entries.tag() != TAG_ARRAY {
         return out
     }
+    var entries = sfs_sort_entries(raw_entries)
     var i = 0
     while i < entries.arr_len() {
         var entry = entries.arr_get(i)
@@ -799,7 +1014,8 @@ fn sfs_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         var cwd_v = sfs_gp(opts, "cwd")
         var roots = sfs_build_roots(st.share(), cwd_v)
         var ctx_js = sfs_gp(st.share(), "ctx")
-        var pname = sfs_gp(st, "name").as_str()
+        var pname = sfs_gp(st.share(), "name").as_str()
+        sfs_observe_roots(st, roots.share())
         var cands = JsVal.of_array()
         var complete = true
         var i = 0
@@ -861,6 +1077,23 @@ fn sfs_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
     if op == "sfsObserveMutation" {
         var closing = sfs_gp(st.share(), "closing").as_bool()
         if closing { return JsVal.of_undefined() }
+        var p_v = sfs_arg(args, 0)
+        if p_v.tag() != TAG_STR { return JsVal.of_undefined() }
+        var normalized = hp_resolve(p_v.as_str())
+        var tracked = sfs_gp(st.share(), "trackedRoots")
+        var tkeys = tracked.own_enumerable_string_keys()
+        var matched = false
+        var ki = 0
+        while ki < tkeys.len() {
+            var entry = tracked.get_prop(JsKey.str(tkeys.get(ki).clone()))
+            var root = sfs_gp(entry, "root")
+            if is_potential_skill_path(root, normalized.clone()) {
+                matched = true
+                break
+            }
+            ki = ki + 1
+        }
+        if !matched { return JsVal.of_undefined() }
         var inv = sfs_gp(st, "invalidate")
         if inv.tag() == TAG_FUNC {
             var _r = sfs_call_0(inv, JsVal.of_undefined())
@@ -952,9 +1185,9 @@ pub fn fs_skill_provider_create(ctx_js JsVal, control JsVal, config JsVal) JsVal
     }
     var bundled_v = sfs_gp(config, "bundledSkillDir")
     var bundled_resolved = JsVal.of_undefined()
-    if bundled_v.tag() == TAG_STR && bundled_v.as_str().len() > 0 {
+    if bundled_v.tag() == TAG_STR {
         bundled_resolved = JsVal.of_str(hp_resolve(bundled_v.as_str()))
-    } else if inc {
+    } else if inc && is_nullable(bundled_v) {
         var env_b = sfs_gp(env, "DSH_BUNDLED_SKILL_DIR")
         if env_b.tag() == TAG_STR && env_b.as_str().len() > 0 {
             bundled_resolved = JsVal.of_str(hp_resolve(env_b.as_str()))
@@ -970,6 +1203,9 @@ pub fn fs_skill_provider_create(ctx_js JsVal, control JsVal, config JsVal) JsVal
     st.set_str("customSkillDirs", custom_dirs)
     st.set_str("bundledSkillDir", bundled_resolved)
     st.set_str("watchConfig", watch_cfg)
+    st.set_str("trackedRoots", JsVal.of_object())
+    st.set_str("projectOrder", JsVal.of_array())
+    st.set_str("projectPaths", JsVal.of_object())
     st.set_str("closing", JsVal.of_bool(false))
     st.set_str("invalidate", sfs_gp(control, "invalidate"))
 
