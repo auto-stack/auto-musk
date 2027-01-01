@@ -1,6 +1,6 @@
 # PLAN-259: `@deepseek-ai/dsh-storage-sqlite`
 
-- **Status**: In Progress
+- **Status**: Completed (archived)
 - **Upstream Anchor**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-storage-sqlite` (3/3 closure — **closes `packages/storage/*` 100%**)
 - **Depends On**: `022`, `027`, `dsh-storage`
