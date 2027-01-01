@@ -342,7 +342,7 @@ fn gd_drive_finish_body(env JsVal, st JsVal) void {
 
 fn gd_request_drive(env JsVal, st JsVal) void {
     var ctx_js = gd_gp(env.share(), "ctx")
-    if gd_bool(gd_gp(st.share(), "stopping")) || !(gd_fiber_active(ctx_js.share())) { return }
+    if gd_bool(gd_gp(env.share(), "unloaded")) || gd_bool(gd_gp(st.share(), "stopping")) || !(gd_fiber_active(ctx_js.share())) { return }
     st.set_str("requested", JsVal.of_bool(true))
     var cur_run = gd_gp(st.share(), "run")
     if cur_run.tag() != 0 { return }
@@ -356,8 +356,21 @@ fn gd_request_drive(env JsVal, st JsVal) void {
     if gd_bool(gd_gp(st.share(), "needsCheckpoint")) {
         st.set_str("needsCheckpoint", JsVal.of_bool(false))
         var agent = gd_gp(st.share(), "agent")
-        var sessions = gd_gp(ctx_js, "sessions")
-        var fp = promise_resolve(gd_call_1(gd_gp(sessions.share(), "flush"), sessions, gd_gp(agent, "session")))
+        var sessions = gd_gp(ctx_js.share(), "sessions")
+        var caught_fl = ""
+        var flush_res = JsVal.of_undefined()
+        try {
+            flush_res = gd_call_1(gd_gp(sessions.share(), "flush"), sessions, gd_gp(agent.share(), "session"))
+        } catch m {
+            caught_fl = m
+        }
+        if caught_fl != "" {
+            var err_fl = take_thrown_val(caught_fl)
+            gd_warn(ctx_js.share(), "goal-round-driver: durability checkpoint failed for agent \"" + gd_str(gd_gp(agent, "id")) + "\": " + gd_render_thrown(err_fl))
+            gd_disarm(ctx_js, st)
+            return
+        }
+        var fp = promise_resolve(flush_res)
         var after_cb = register_js_function("gd_ac", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "after_checkpoint", st: dst.share() })
         var err_cb = register_js_function("gd_ce", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "checkpoint_err", st: dst.share() })
         run_p = promise_then(fp, after_cb, err_cb)
@@ -412,12 +425,14 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return promise_resolve(JsVal.of_undefined())
     }
     if op == "on_agent_error" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var s = gd_state_for(st.share(), gd_gp(payload, "agent"))
         gd_disarm(gd_gp(st, "ctx"), s)
         return JsVal.of_undefined()
     }
     if op == "on_agent_disposed" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var agent = gd_gp(payload, "agent")
         var states = gd_gp(st, "states")
@@ -426,6 +441,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_agent_created" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var s = gd_state_for(st, gd_gp(payload, "agent"))
         s.set_str("attempt", JsVal.of_undefined())
@@ -434,6 +450,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_agent_status" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var agent = gd_gp(payload.share(), "agent")
         var status = gd_str(gd_gp(payload, "status"))
@@ -480,6 +497,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_goal_changed" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var agent = gd_gp(payload.share(), "agent")
         var change = gd_gp(payload, "change")
@@ -500,6 +518,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_inbox_inserted" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var agent = gd_gp(payload.share(), "agent")
         var message = gd_gp(payload, "message")
@@ -517,6 +536,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_inbox_claimed" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var message = gd_gp(payload.share(), "message")
         var s = gd_state_for(st, gd_gp(payload, "agent"))
@@ -527,6 +547,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_inbox_discarded" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var payload = gd_arg(args, 0)
         var message = gd_gp(payload.share(), "message")
         var s = gd_state_for(st, gd_gp(payload, "agent"))
@@ -537,6 +558,7 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "on_session_event" {
+        if gd_bool(gd_gp(st.share(), "unloaded")) { return JsVal.of_undefined() }
         var session = gd_arg(args, 0)
         var event = gd_arg(args, 1)
         var ctx_js = gd_gp(st.share(), "ctx")
@@ -583,6 +605,9 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
     if op == "on_pre_step" {
         var payload = gd_arg(args, 0)
         var next_fn = gd_arg(args, 1)
+        if gd_bool(gd_gp(st.share(), "unloaded")) {
+            return gd_call_0(next_fn, JsVal.of_undefined())
+        }
         var agent = gd_gp(payload.share(), "agent")
         var messages = gd_gp(payload.share(), "messages")
         var signal = gd_gp(payload, "signal")
@@ -638,7 +663,23 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         pst.set_str("submitted", submitted)
         pst.set_str("content", content)
         pst.set_str("source", source)
-        var np = promise_resolve(gd_call_0(next_fn, JsVal.of_undefined()))
+        var caught_nx = ""
+        var nx_res = JsVal.of_undefined()
+        try {
+            nx_res = gd_call_0(next_fn, JsVal.of_undefined())
+        } catch m {
+            caught_nx = m
+        }
+        if caught_nx != "" {
+            var err_nx = take_thrown_val(caught_nx)
+            if !(gd_bool(gd_gp(signal, "aborted"))) {
+                s.set_str("attempt", JsVal.of_undefined())
+                gd_request_drive(st, s)
+            }
+            throw_js_val(err_nx)
+            return JsVal.of_undefined()
+        }
+        var np = promise_resolve(nx_res)
         var ok_cb = register_js_function("gd_ps_ok", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "pre_step_after", st: pst.share() })
         var er_cb = register_js_function("gd_ps_er", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "pre_step_err", st: pst })
         return promise_then(np, ok_cb, er_cb)
@@ -704,8 +745,9 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         return promise_resolve(decision)
     }
     if op == "dispose" {
+        st.set_str("unloaded", JsVal.of_bool(true))
         var states = gd_gp(st.share(), "states")
-        var ctx_js = gd_gp(st, "ctx")
+        var ctx_js = gd_gp(st.share(), "ctx")
         var i = 0
         while i < states.arr_len() {
             var s = states.arr_get(i)
@@ -723,6 +765,20 @@ fn gd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
                 }
             }
             i = i + 1
+        }
+        var disposers = gd_gp(st, "disposers")
+        if disposers.tag() == TAG_ARRAY {
+            var di = 0
+            while di < disposers.arr_len() {
+                var dfn = disposers.arr_get(di)
+                if dfn.tag() == TAG_FUNC {
+                    var _dr = gd_call_0(dfn, JsVal.of_undefined())
+                }
+                di = di + 1
+            }
+            while disposers.arr_len() > 0 {
+                disposers.arr_splice_remove_one(0)
+            }
         }
         while states.arr_len() > 0 {
             states.arr_splice_remove_one(0)
@@ -751,19 +807,22 @@ pub fn apply(ctx_js JsVal) JsVal {
     var env = JsVal.of_object()
     env.set_str("ctx", ctx_js.share())
     env.set_str("states", JsVal.of_array())
+    env.set_str("disposers", JsVal.of_array())
+    env.set_str("unloaded", JsVal.of_bool(false))
 
     var on_fn = gd_gp(ctx_js.share(), "on")
     if on_fn.tag() == TAG_FUNC {
-        var _e1 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/error"), register_js_function("gd_ae", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_error", st: env.share() }))
-        var _e2 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/disposed"), register_js_function("gd_ad", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_disposed", st: env.share() }))
-        var _e3 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/created"), register_js_function("gd_ac", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_created", st: env.share() }))
-        var _e4 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/status"), register_js_function("gd_as", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_status", st: env.share() }))
-        var _e5 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("goal/changed"), register_js_function("gd_gc", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_goal_changed", st: env.share() }))
-        var _e6 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/inserted"), register_js_function("gd_ii", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_inserted", st: env.share() }))
-        var _e7 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/claimed"), register_js_function("gd_ic", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_claimed", st: env.share() }))
-        var _e8 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/discarded"), register_js_function("gd_id", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_discarded", st: env.share() }))
-        var _e9 = gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("session/event"), register_js_function("gd_se", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_session_event", st: env.share() }))
-        var _e10 = gd_call_2(on_fn, ctx_js.share(), JsVal.of_str("agent/pre-step"), register_js_function("gd_ps", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_pre_step", st: env.share() }))
+        var disposers = gd_gp(env.share(), "disposers")
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/error"), register_js_function("gd_ae", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_error", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/disposed"), register_js_function("gd_ad", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_disposed", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/created"), register_js_function("gd_ac", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_created", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/status"), register_js_function("gd_as", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_agent_status", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("goal/changed"), register_js_function("gd_gc", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_goal_changed", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/inserted"), register_js_function("gd_ii", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_inserted", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/claimed"), register_js_function("gd_ic", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_claimed", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/inbox/discarded"), register_js_function("gd_id", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_inbox_discarded", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("session/event"), register_js_function("gd_se", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_session_event", st: env.share() })))
+        disposers.arr_push(gd_call_2(on_fn, ctx_js.share(), JsVal.of_str("agent/pre-step"), register_js_function("gd_ps", FN_REGULAR, false, JsVal.of_undefined(), GdCb { op: "on_pre_step", st: env.share() })))
     }
 
     var agents = gd_gp(ctx_js.share(), "agents")
