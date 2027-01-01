@@ -133,6 +133,7 @@ async function runCase1(): Promise<void> {
     ignorable: true,
   }))
   const wireNonObj = catchMsg(() => assertSessionWireEvent(null))
+  const wireFunc = catchMsg(() => assertSessionWireEvent(() => {}))
   const wireExtra = catchMsg(() => assertSessionWireEvent({ type: 'x', seq: 0, time: 1, data: {}, extra: 1 }))
   const wireNegZero = catchMsg(() => assertSessionWireEvent({ type: 'x', seq: -0, time: 1, data: {} }))
   const wireIgnFalse = catchMsg(() => assertSessionWireEvent({ type: 'x', seq: 0, time: 1, data: {}, ignorable: false }))
@@ -150,6 +151,7 @@ async function runCase1(): Promise<void> {
     nanLen: nanMerged.length,
     wireOk,
     wireNonObj,
+    wireFunc,
     wireExtra,
     wireNegZero,
     wireIgnFalse,
