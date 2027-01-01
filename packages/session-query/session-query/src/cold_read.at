@@ -1,0 +1,163 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` cold session log reader mirrored from
+// `packages/session-query/session-query/src/cold-read.ts`
+// (blob b8477cb0834eaa70d96aba1bb92b1a8e86f424be) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_session.repair.interrupted_turn_closers
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+
+fn cr_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cr_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn cr_arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cr_mk_cb(op Str, state JsVal) JsVal {
+    var cb JsCallable = ColdReadCb { op: op, state: state }
+    return register_js_function(op.clone(), 1, false, JsVal.of_undefined(), cb)
+}
+
+fn cr_as_promise(val JsVal) JsVal {
+    return promise_resolve(val)
+}
+
+fn cr_invoke_safe(fn_val JsVal, this_val JsVal, args List<JsVal>) JsVal {
+    try {
+        var r = proxy_apply(fn_val, this_val, args)
+        return cr_as_promise(r)
+    } catch m {
+        var err = take_thrown_val(m)
+        return promise_reject(err)
+    }
+}
+
+fn cr_build_result(handle JsVal, read JsVal) JsVal {
+    var events_in = cr_gp(read.share(), "events")
+    var out_events = JsVal.of_array()
+    if cr_is_array(events_in.share()) {
+        var i = 0
+        var n = events_in.arr_len()
+        while i < n {
+            out_events.arr_push(events_in.arr_get(i))
+            i = i + 1
+        }
+    }
+    var closers = interrupted_turn_closers(events_in)
+    if cr_is_array(closers.share()) {
+        var j = 0
+        var m = closers.arr_len()
+        while j < m {
+            out_events.arr_push(closers.arr_get(j))
+            j = j + 1
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("eventState", cr_gp(read, "eventState"))
+    out.set_str("header", cr_gp(handle.share(), "header"))
+    out.set_str("inheritedEventCount", cr_gp(handle, "inheritedEventCount"))
+    out.set_str("events", out_events)
+    return out
+}
+
+fn cr_rethrow(err JsVal) JsVal {
+    throw_js_val(err)
+    return JsVal.of_undefined()
+}
+
+type ColdReadCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .state.share()
+        if .op == "after_open" {
+            var handle = cr_arg_at(args, 0)
+            st.set_str("handle", handle.share())
+            var read_fn = cr_gp(handle.share(), "read")
+            var rargs = List<JsVal>.new()
+            rargs.push(JsVal.of_int(0))
+            rargs.push(JsVal.of_undefined())
+            rargs.push(cr_gp(st.share(), "options"))
+            var read_p = cr_invoke_safe(read_fn, handle, rargs)
+            return promise_then(read_p, cr_mk_cb("after_read_ok", st.share()), cr_mk_cb("after_read_err", st))
+        }
+        if .op == "after_read_err" {
+            var read_err = cr_arg_at(args, 0)
+            st.set_str("readErr", read_err)
+            var handle = cr_gp(st.share(), "handle")
+            var close_fn = cr_gp(handle.share(), "close")
+            var cargs = List<JsVal>.new()
+            var close_p = cr_invoke_safe(close_fn, handle, cargs)
+            return promise_then(close_p, cr_mk_cb("rethrow_read_err", st.share()), cr_mk_cb("rethrow_read_err", st))
+        }
+        if .op == "rethrow_read_err" {
+            return cr_rethrow(cr_gp(st, "readErr"))
+        }
+        if .op == "after_read_ok" {
+            var read_res = cr_arg_at(args, 0)
+            st.set_str("read", read_res)
+            var handle = cr_gp(st.share(), "handle")
+            var close_fn = cr_gp(handle.share(), "close")
+            var cargs = List<JsVal>.new()
+            var close_p = cr_invoke_safe(close_fn, handle, cargs)
+            return promise_then(close_p, cr_mk_cb("finish_ok", st), JsVal.of_undefined())
+        }
+        if .op == "finish_ok" {
+            return cr_build_result(cr_gp(st.share(), "handle"), cr_gp(st, "read"))
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ColdReadCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Read one complete stored session log without taking ownership (`readColdSessionLog`).
+pub fn read_cold_session_log(persistence JsVal, session_id JsVal, signal JsVal) JsVal {
+    var options = JsVal.of_undefined()
+    if signal.tag() != TAG_UNDEFINED {
+        var o = JsVal.of_object()
+        o.set_str("signal", signal)
+        options = o
+    }
+    var st = JsVal.of_object()
+    st.set_str("options", options.share())
+    var open_fn = cr_gp(persistence.share(), "open")
+    var oargs = List<JsVal>.new()
+    oargs.push(session_id.move)
+    oargs.push(JsVal.of_str("read"))
+    oargs.push(options.move)
+    var open_p = cr_invoke_safe(open_fn, persistence, oargs)
+    return promise_then(open_p, cr_mk_cb("after_open", st), JsVal.of_undefined())
+}

@@ -1,0 +1,892 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-session-query` Batch 1 (PLAN-223).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_instanceof
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_llm.error.is_harness_error
+use dsh_llm.error.is_js_error
+use dsh_llm.error.js_base_error_proto
+use dsh_llm.error.js_harness_error_ctor
+use dsh_session_query.config.SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY
+use dsh_session_query.config.SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE
+use dsh_session_query.config.SESSION_QUERY_READ_WINDOW_MAX
+use dsh_session_query.config.js_session_query_error_ctor
+use dsh_session_query.config.session_query_error_create
+use dsh_session_query.cursor.session_search_cursor
+use dsh_session_query.sources.assert_session_headers_compatible
+use dsh_session_query.cold_read.read_cold_session_log
+use dsh_session_query.extraction.extract_session_event_text
+use dsh_session_query.documents.build_session_event_records
+use dsh_session_query.documents.build_session_event_search_documents
+use dsh_session_query.filters.compile_session_text_filter
+use dsh_session_query.filters.filter_session_event_documents
+use dsh_session_query.filters.filter_session_results
+use dsh_session_query.filters.materialize_session_event_result_filters
+use dsh_session_query.filters.materialize_session_result_filters
+use dsh_session_query.tracing.current_surface_events
+use dsh_session_query.tracing.event_records
+use dsh_session_query.tracing.trace_event
+use dsh_session_query.tracing.trace_session
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+fn q_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn q_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn q_flush_mt(n int) void {
+    var i = 0
+    while i < n {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn q_emit(case_id Str, step int, op Str, payload JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_id))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var ks = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        row.set_str(k.clone(), payload.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn q_make_plain_err(message Str) JsVal {
+    var inst = JsVal.of_object_with_proto(js_base_error_proto())
+    inst.set_str("name", JsVal.of_str("Error"))
+    inst.set_str("message", JsVal.of_str(message))
+    inst.set_str("stack", JsVal.of_str("Error: " + message))
+    return inst
+}
+
+fn q_is_sqe(err JsVal) bool {
+    return js_instanceof(err, js_session_query_error_ctor())
+}
+
+fn q_is_harness(err JsVal) bool {
+    return is_harness_error(err.share()) || js_instanceof(err, js_harness_error_ctor())
+}
+
+fn q_err_obj(thrown JsVal, fallback Str) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("threw", JsVal.of_bool(true))
+    out.set_str("name", JsVal.of_str(q_str(q_gp(thrown.share(), "name"))))
+    out.set_str("code", JsVal.of_str(q_str(q_gp(thrown.share(), "code"))))
+    var mv = q_gp(thrown.share(), "message")
+    if mv.tag() == TAG_STR {
+        out.set_str("message", mv)
+    } else {
+        out.set_str("message", JsVal.of_str(fallback))
+    }
+    out.set_str("isSqe", JsVal.of_bool(q_is_sqe(thrown.share())))
+    out.set_str("isHarness", JsVal.of_bool(q_is_harness(thrown.share())))
+    out.set_str("isError", JsVal.of_bool(is_js_error(thrown)))
+    return out
+}
+
+fn q_not_threw() JsVal {
+    var out = JsVal.of_object()
+    out.set_str("threw", JsVal.of_bool(false))
+    return out
+}
+
+fn q_make_header(id Str, created_at int, cwd_opt JsVal, parent_opt JsVal, depth_opt JsVal) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("version", JsVal.of_int(4))
+    h.set_str("id", JsVal.of_str(id))
+    h.set_str("createdAt", JsVal.of_int(created_at))
+    h.set_str("isSeeded", JsVal.of_bool(false))
+    if cwd_opt.tag() != TAG_UNDEFINED {
+        h.set_str("cwd", cwd_opt)
+    }
+    if parent_opt.tag() != TAG_UNDEFINED {
+        h.set_str("parentSession", parent_opt)
+    }
+    if depth_opt.tag() != TAG_UNDEFINED {
+        h.set_str("delegationDepth", depth_opt)
+    }
+    return h
+}
+
+fn q_make_record(id Str, created_at int, cwd_opt JsVal, parent_opt JsVal, live bool, persisted bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("header", q_make_header(id, created_at, cwd_opt, parent_opt, JsVal.of_undefined()))
+    r.set_str("live", JsVal.of_bool(live))
+    r.set_str("persisted", JsVal.of_bool(persisted))
+    return r
+}
+
+fn q_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn q_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op.clone(), 3, false, JsVal.of_undefined(), cb)
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .st.share()
+        if .op == "ok_open" {
+            var sid = q_str(q_arg(args, 0))
+            var mode = q_str(q_arg(args, 1))
+            var opts = q_arg(args, 2)
+            var sig_match = q_gp(opts, "signal").same_ref(q_gp(st.share(), "sig"))
+            var sm = "false"
+            if sig_match {
+                sm = "true"
+            }
+            var calls = q_gp(st.share(), "calls")
+            calls.arr_push(JsVal.of_str("open:" + sid + ":" + mode + ":" + sm))
+            var handle = JsVal.of_object()
+            handle.set_str("header", q_make_header("c1", 10, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()))
+            handle.set_str("inheritedEventCount", JsVal.of_int(0))
+            handle.set_str("read", q_mk_cb("ok_read", st.share()))
+            handle.set_str("close", q_mk_cb("ok_close", st))
+            return promise_resolve(handle)
+        }
+        if .op == "ok_read" {
+            var offset = q_arg(args, 0).as_int()
+            var opts = q_arg(args, 2)
+            var sig_match = q_gp(opts, "signal").same_ref(q_gp(st.share(), "sig"))
+            var sm = "false"
+            if sig_match {
+                sm = "true"
+            }
+            q_gp(st.share(), "calls").arr_push(JsVal.of_str("read:" + offset.to(Str) + ":" + sm))
+            var ev = JsVal.of_object()
+            ev.set_str("type", JsVal.of_str("turn/start"))
+            ev.set_str("seq", JsVal.of_int(0))
+            ev.set_str("time", JsVal.of_int(1))
+            var d = JsVal.of_object()
+            d.set_str("turn", JsVal.of_int(1))
+            ev.set_str("data", d)
+            var evs = JsVal.of_array()
+            evs.arr_push(ev)
+            var res = JsVal.of_object()
+            res.set_str("eventState", JsVal.of_str("owned"))
+            res.set_str("events", evs)
+            return promise_resolve(res)
+        }
+        if .op == "ok_close" {
+            q_gp(st, "calls").arr_push(JsVal.of_str("close"))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if .op == "ok_done" {
+            st.set_str("cold", q_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if .op == "re_open" {
+            var handle = JsVal.of_object()
+            handle.set_str("header", q_make_header("c2", 10, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()))
+            handle.set_str("inheritedEventCount", JsVal.of_int(0))
+            handle.set_str("read", q_mk_cb("re_read", st.share()))
+            handle.set_str("close", q_mk_cb("re_close", st))
+            return promise_resolve(handle)
+        }
+        if .op == "re_read" {
+            q_gp(st, "readFailCalls").arr_push(JsVal.of_str("read-throw"))
+            return promise_reject(q_make_plain_err("read-boom"))
+        }
+        if .op == "re_close" {
+            q_gp(st, "readFailCalls").arr_push(JsVal.of_str("close-throw"))
+            return promise_reject(q_make_plain_err("close-ignored"))
+        }
+        if .op == "re_catch" {
+            st.set_str("readErrMsg", q_gp(q_arg(args, 0), "message"))
+            return JsVal.of_undefined()
+        }
+        if .op == "ce_open" {
+            var handle = JsVal.of_object()
+            handle.set_str("header", q_make_header("c3", 10, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()))
+            handle.set_str("inheritedEventCount", JsVal.of_int(0))
+            handle.set_str("read", q_mk_cb("ce_read", st.share()))
+            handle.set_str("close", q_mk_cb("ce_close", st))
+            return promise_resolve(handle)
+        }
+        if .op == "ce_read" {
+            var res = JsVal.of_object()
+            res.set_str("eventState", JsVal.of_str("owned"))
+            res.set_str("events", JsVal.of_array())
+            return promise_resolve(res)
+        }
+        if .op == "ce_close" {
+            return promise_reject(q_make_plain_err("close-boom"))
+        }
+        if .op == "ce_catch" {
+            st.set_str("closeErrMsg", q_gp(q_arg(args, 0), "message"))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn q_try_compat(a JsVal, b JsVal) JsVal {
+    try {
+        assert_session_headers_compatible(a, b)
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_try_build_recs(sid Str, evs JsVal) JsVal {
+    try {
+        var _r = build_session_event_records(JsVal.of_str(sid), evs)
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_try_mat_sess(filters JsVal) JsVal {
+    try {
+        var _r = materialize_session_result_filters(filters)
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_try_mat_ev(filters JsVal) JsVal {
+    try {
+        var _r = materialize_session_event_result_filters(filters)
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_try_compile_text(txt Str) JsVal {
+    try {
+        var _r = compile_session_text_filter(JsVal.of_str(txt))
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_try_trace_ev(sid Str, evs JsVal, seq int) JsVal {
+    try {
+        var _r = trace_event(JsVal.of_str(sid), evs, JsVal.of_int(seq))
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_try_trace_sess(recs JsVal, sid Str) JsVal {
+    try {
+        var _r = trace_session(recs, JsVal.of_str(sid))
+        return q_not_threw()
+    } catch m {
+        return q_err_obj(take_thrown_val(m.clone()), m)
+    }
+}
+
+fn q_user_ev(seq int, time int, id Str, text Str, replace_seq int) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(b)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var data = JsVal.of_object()
+    data.set_str("id", JsVal.of_str(id))
+    data.set_str("role", JsVal.of_str("user"))
+    data.set_str("content", content)
+    data.set_str("source", src)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("time", JsVal.of_int(time))
+    if replace_seq < 0 {
+        ev.set_str("surfaceOp", JsVal.of_str("append"))
+    } else {
+        var op = JsVal.of_object()
+        op.set_str("op", JsVal.of_str("replace"))
+        op.set_str("startSeq", JsVal.of_int(replace_seq))
+        op.set_str("endSeq", JsVal.of_int(replace_seq))
+        ev.set_str("surfaceOp", op)
+        var s_arr = JsVal.of_array()
+        s_arr.arr_push(JsVal.of_int(replace_seq))
+        ev.set_str("sourceEventSeqs", s_arr)
+    }
+    ev.set_str("data", data)
+    return ev
+}
+
+fn q_turn_start_ev(seq int, time int) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(1))
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("turn/start"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("time", JsVal.of_int(time))
+    ev.set_str("data", d)
+    return ev
+}
+
+fn q_arr_str1(a Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    return arr
+}
+
+fn q_arr_str2(a Str, b Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    arr.arr_push(JsVal.of_str(b))
+    return arr
+}
+
+fn q_map_prop(arr JsVal, key Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(q_gp(arr.arr_get(i), key.clone()))
+        i = i + 1
+    }
+    return out
+}
+
+fn q_map_hdr_id(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(q_gp(q_gp(arr.arr_get(i), "header"), "id"))
+        i = i + 1
+    }
+    return out
+}
+
+fn q_map_desc_id(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(q_gp(q_gp(q_gp(arr.arr_get(i), "session"), "header"), "id"))
+        i = i + 1
+    }
+    return out
+}
+
+fn case_1() void {
+    var id = "case_1_errors_cursor_sources_and_cold_read"
+    var cause = q_make_plain_err("root-boom")
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause.share())
+    var err = session_query_error_create("query bad", "SESSION_QUERY_INVALID_QUERY", opts)
+    var cur = session_search_cursor(JsVal.of_str("tok-42"))
+    var ha = q_make_header("s1", 100, JsVal.of_str("/repo"), JsVal.of_undefined(), JsVal.of_int(0))
+    var hb = q_make_header("s1", 100, JsVal.of_str("/repo"), JsVal.of_undefined(), JsVal.of_undefined())
+    var hbad = q_make_header("s1", 100, JsVal.of_str("/other"), JsVal.of_undefined(), JsVal.of_undefined())
+    var compat_ok = q_try_compat(ha.share(), hb)
+    var compat_bad = q_try_compat(ha, hbad)
+    var p1 = JsVal.of_object()
+    p1.set_str("winMax", JsVal.of_int(SESSION_QUERY_READ_WINDOW_MAX))
+    p1.set_str("conc", JsVal.of_int(SESSION_QUERY_DEFAULT_PERSISTED_INSPECT_CONCURRENCY))
+    p1.set_str("cacheSz", JsVal.of_int(SESSION_QUERY_DEFAULT_PREPARED_SESSION_CACHE_SIZE))
+    p1.set_str("cursor", cur)
+    p1.set_str("errName", q_gp(err.share(), "name"))
+    p1.set_str("errCode", q_gp(err.share(), "code"))
+    p1.set_str("errMsg", q_gp(err.share(), "message"))
+    p1.set_str("errHasCause", JsVal.of_bool(q_gp(err.share(), "cause").same_ref(cause)))
+    p1.set_str("isSqe", JsVal.of_bool(q_is_sqe(err.share())))
+    p1.set_str("isHarness", JsVal.of_bool(q_is_harness(err.share())))
+    p1.set_str("isError", JsVal.of_bool(is_js_error(err)))
+    var compat_ok_threw = q_gp(compat_ok, "threw").as_bool()
+    p1.set_str("compatOk", JsVal.of_bool(!compat_ok_threw))
+    p1.set_str("compatBadCode", q_gp(compat_bad.share(), "code"))
+    p1.set_str("compatBadMsg", q_gp(compat_bad, "message"))
+    q_emit(id, 1, "config_cursor_sources", p1)
+
+    var sig = JsVal.of_object()
+    sig.set_str("tag", JsVal.of_str("sig"))
+    var st = JsVal.of_object()
+    st.set_str("sig", sig.share())
+    st.set_str("calls", JsVal.of_array())
+    st.set_str("readFailCalls", JsVal.of_array())
+    st.set_str("readErrMsg", JsVal.of_str(""))
+    st.set_str("closeErrMsg", JsVal.of_str(""))
+
+    var p_ok = JsVal.of_object()
+    p_ok.set_str("open", q_mk_cb("ok_open", st.share()))
+    var _c1 = promise_then(read_cold_session_log(p_ok, JsVal.of_str("c1"), sig), q_mk_cb("ok_done", st.share()), JsVal.of_undefined())
+
+    var p_re = JsVal.of_object()
+    p_re.set_str("open", q_mk_cb("re_open", st.share()))
+    var _c2 = promise_then(read_cold_session_log(p_re, JsVal.of_str("c2"), JsVal.of_undefined()), JsVal.of_undefined(), q_mk_cb("re_catch", st.share()))
+
+    var p_ce = JsVal.of_object()
+    p_ce.set_str("open", q_mk_cb("ce_open", st.share()))
+    var _c3 = promise_then(read_cold_session_log(p_ce, JsVal.of_str("c3"), JsVal.of_undefined()), JsVal.of_undefined(), q_mk_cb("ce_catch", st.share()))
+
+    q_flush_mt(24)
+    var cold = q_gp(st.share(), "cold")
+    var p2 = JsVal.of_object()
+    p2.set_str("calls", q_gp(st.share(), "calls"))
+    p2.set_str("eventState", q_gp(cold.share(), "eventState"))
+    p2.set_str("eventTypes", q_map_prop(q_gp(cold, "events"), "type"))
+    p2.set_str("readFailCalls", q_gp(st.share(), "readFailCalls"))
+    p2.set_str("readErrMsg", q_gp(st.share(), "readErrMsg"))
+    p2.set_str("closeErrMsg", q_gp(st, "closeErrMsg"))
+    q_emit(id, 2, "cold_read", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2() void {
+    var id = "case_2_extraction_and_documents"
+    var u_msg = q_user_ev(0, 10, "m0", " Hello　", -1)
+    var u_reason = JsVal.of_object()
+    u_reason.set_str("type", JsVal.of_str("reasoning"))
+    u_reason.set_str("text", JsVal.of_str("hidden"))
+    q_gp(q_gp(u_msg.share(), "data"), "content").arr_push(u_reason)
+
+    var a_txt = JsVal.of_object()
+    a_txt.set_str("type", JsVal.of_str("text"))
+    a_txt.set_str("text", JsVal.of_str("  reply  "))
+    var a_tc = JsVal.of_object()
+    a_tc.set_str("type", JsVal.of_str("tool-call"))
+    a_tc.set_str("name", JsVal.of_str("ls"))
+    a_tc.set_str("arguments", JsVal.of_str("{}"))
+    var a_content = JsVal.of_array()
+    a_content.arr_push(a_txt)
+    a_content.arr_push(a_tc)
+    var a_inner = JsVal.of_object()
+    a_inner.set_str("id", JsVal.of_str("m1"))
+    a_inner.set_str("role", JsVal.of_str("assistant"))
+    a_inner.set_str("content", a_content)
+    var a_data = JsVal.of_object()
+    a_data.set_str("message", a_inner)
+    var a_msg = JsVal.of_object()
+    a_msg.set_str("type", JsVal.of_str("assistant/message"))
+    a_msg.set_str("data", a_data)
+
+    var tc_data = JsVal.of_object()
+    tc_data.set_str("name", JsVal.of_str("read"))
+    tc_data.set_str("arguments", JsVal.of_str("{\"p\":\"a\"}"))
+    var t_call = JsVal.of_object()
+    t_call.set_str("type", JsVal.of_str("tool/call"))
+    t_call.set_str("data", tc_data)
+
+    var tr_txt = JsVal.of_object()
+    tr_txt.set_str("type", JsVal.of_str("text"))
+    tr_txt.set_str("text", JsVal.of_str("  out  "))
+    var tr_content = JsVal.of_array()
+    tr_content.arr_push(tr_txt)
+    var tr_msg = JsVal.of_object()
+    tr_msg.set_str("content", tr_content)
+    var tr_err = JsVal.of_object()
+    tr_err.set_str("name", JsVal.of_str("ToolErr"))
+    tr_err.set_str("code", JsVal.of_str("E_FAIL"))
+    var tr_data = JsVal.of_object()
+    tr_data.set_str("message", tr_msg)
+    tr_data.set_str("error", tr_err)
+    var t_res = JsVal.of_object()
+    t_res.set_str("type", JsVal.of_str("tool/result"))
+    t_res.set_str("data", tr_data)
+
+    var todo_item = JsVal.of_object()
+    todo_item.set_str("status", JsVal.of_str("pending"))
+    todo_item.set_str("content", JsVal.of_str(" ship "))
+    var todos = JsVal.of_array()
+    todos.arr_push(todo_item)
+    var todo_data = JsVal.of_object()
+    todo_data.set_str("todos", todos)
+    var todo_ev = JsVal.of_object()
+    todo_ev.set_str("type", JsVal.of_str("todo/write"))
+    todo_ev.set_str("data", todo_data)
+
+    var ee_err = JsVal.of_object()
+    ee_err.set_str("message", JsVal.of_str("boom"))
+    var ee_reason = JsVal.of_object()
+    ee_reason.set_str("kind", JsVal.of_str("error"))
+    ee_reason.set_str("error", ee_err)
+    var ee_data = JsVal.of_object()
+    ee_data.set_str("reason", ee_reason)
+    var end_err = JsVal.of_object()
+    end_err.set_str("type", JsVal.of_str("turn/end"))
+    end_err.set_str("data", ee_data)
+
+    var ea_r = JsVal.of_object()
+    ea_r.set_str("kind", JsVal.of_str("aborted"))
+    var ea_d = JsVal.of_object()
+    ea_d.set_str("reason", ea_r)
+    var end_abort = JsVal.of_object()
+    end_abort.set_str("type", JsVal.of_str("turn/end"))
+    end_abort.set_str("data", ea_d)
+
+    var em_r = JsVal.of_object()
+    em_r.set_str("kind", JsVal.of_str("max-tokens"))
+    var em_d = JsVal.of_object()
+    em_d.set_str("reason", em_r)
+    var end_max = JsVal.of_object()
+    end_max.set_str("type", JsVal.of_str("turn/end"))
+    end_max.set_str("data", em_d)
+
+    var ed_r = JsVal.of_object()
+    ed_r.set_str("kind", JsVal.of_str("completed"))
+    var ed_d = JsVal.of_object()
+    ed_d.set_str("reason", ed_r)
+    var end_done = JsVal.of_object()
+    end_done.set_str("type", JsVal.of_str("turn/end"))
+    end_done.set_str("data", ed_d)
+
+    var unk_d = JsVal.of_object()
+    unk_d.set_str("text", JsVal.of_str("skip"))
+    var unk_ev = JsVal.of_object()
+    unk_ev.set_str("type", JsVal.of_str("custom/unknown"))
+    unk_ev.set_str("data", unk_d)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("uText", JsVal.of_str(extract_session_event_text(u_msg)))
+    p1.set_str("aText", JsVal.of_str(extract_session_event_text(a_msg)))
+    p1.set_str("tCallText", JsVal.of_str(extract_session_event_text(t_call)))
+    p1.set_str("tResText", JsVal.of_str(extract_session_event_text(t_res)))
+    p1.set_str("todoText", JsVal.of_str(extract_session_event_text(todo_ev)))
+    p1.set_str("endErrText", JsVal.of_str(extract_session_event_text(end_err)))
+    p1.set_str("endAbortText", JsVal.of_str(extract_session_event_text(end_abort)))
+    p1.set_str("endMaxText", JsVal.of_str(extract_session_event_text(end_max)))
+    p1.set_str("endDoneText", JsVal.of_str(extract_session_event_text(end_done)))
+    p1.set_str("tStartText", JsVal.of_str(extract_session_event_text(q_turn_start_ev(9, 64))))
+    p1.set_str("unknownText", JsVal.of_str(extract_session_event_text(unk_ev)))
+    q_emit(id, 1, "extraction", p1)
+
+    var evs = JsVal.of_array()
+    evs.arr_push(q_user_ev(0, 1, "e0", "first", -1))
+    evs.arr_push(q_turn_start_ev(1, 2))
+    evs.arr_push(q_user_ev(2, 3, "e2", "second", 0))
+    var recs = build_session_event_records(JsVal.of_str("sid"), evs.share())
+    var docs = build_session_event_search_documents(JsVal.of_str("sid"), evs)
+    var recs_proj = JsVal.of_array()
+    var i = 0
+    while i < recs.arr_len() {
+        var r = recs.arr_get(i)
+        var pr = JsVal.of_object()
+        pr.set_str("seq", q_gp(r.share(), "seq"))
+        pr.set_str("surface", q_gp(r, "surface"))
+        recs_proj.arr_push(pr)
+        i = i + 1
+    }
+    var docs_proj = JsVal.of_array()
+    var j = 0
+    while j < docs.arr_len() {
+        var d = docs.arr_get(j)
+        var pd = JsVal.of_object()
+        pd.set_str("seq", q_gp(d.share(), "seq"))
+        pd.set_str("surface", q_gp(d.share(), "surface"))
+        pd.set_str("text", q_gp(d, "text"))
+        docs_proj.arr_push(pd)
+        j = j + 1
+    }
+    var bad_evs = JsVal.of_array()
+    bad_evs.arr_push(q_turn_start_ev(1, 2))
+    bad_evs.arr_push(q_turn_start_ev(5, 2))
+    var bad_surf = q_try_build_recs("sid", bad_evs)
+    var p2 = JsVal.of_object()
+    p2.set_str("recs", recs_proj)
+    p2.set_str("docs", docs_proj)
+    p2.set_str("badSurfCode", q_gp(bad_surf.share(), "code"))
+    p2.set_str("badSurfIsSqe", q_gp(bad_surf, "isSqe"))
+    q_emit(id, 2, "documents", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3() void {
+    var id = "case_3_filters_and_text_compiler"
+    var f_id_vals = q_arr_str2("a", "b")
+    var f_id = JsVal.of_object()
+    f_id.set_str("kind", JsVal.of_str("id"))
+    f_id.set_str("values", f_id_vals.share())
+    var f_cwd_vals = JsVal.of_array()
+    f_cwd_vals.arr_push(JsVal.of_null())
+    f_cwd_vals.arr_push(JsVal.of_str("/r"))
+    var f_cwd = JsVal.of_object()
+    f_cwd.set_str("kind", JsVal.of_str("cwd"))
+    f_cwd.set_str("values", f_cwd_vals)
+    var f_cat = JsVal.of_object()
+    f_cat.set_str("kind", JsVal.of_str("created-at"))
+    f_cat.set_str("from", JsVal.of_int(10))
+    var f_par_vals = JsVal.of_array()
+    f_par_vals.arr_push(JsVal.of_null())
+    var f_par = JsVal.of_object()
+    f_par.set_str("kind", JsVal.of_str("parent"))
+    f_par.set_str("values", f_par_vals)
+    var f_avail = JsVal.of_object()
+    f_avail.set_str("kind", JsVal.of_str("availability"))
+    f_avail.set_str("values", q_arr_str1("live"))
+    var s_filters = JsVal.of_array()
+    s_filters.arr_push(f_id)
+    s_filters.arr_push(f_cwd)
+    s_filters.arr_push(f_cat)
+    s_filters.arr_push(f_par)
+    s_filters.arr_push(f_avail)
+    var mat_s = materialize_session_result_filters(s_filters)
+
+    var ef_seq = JsVal.of_object()
+    ef_seq.set_str("kind", JsVal.of_str("seq"))
+    ef_seq.set_str("from", JsVal.of_int(0))
+    ef_seq.set_str("to", JsVal.of_int(5))
+    var ef_time = JsVal.of_object()
+    ef_time.set_str("kind", JsVal.of_str("time"))
+    ef_time.set_str("to", JsVal.of_int(100))
+    var ef_type = JsVal.of_object()
+    ef_type.set_str("kind", JsVal.of_str("type"))
+    ef_type.set_str("values", q_arr_str1("user/message"))
+    var ef_surf = JsVal.of_object()
+    ef_surf.set_str("kind", JsVal.of_str("surface"))
+    ef_surf.set_str("values", q_arr_str2("current", "shadowed"))
+    var ef_txt = JsVal.of_object()
+    ef_txt.set_str("kind", JsVal.of_str("text"))
+    ef_txt.set_str("text", JsVal.of_str("hello world"))
+    var e_filters = JsVal.of_array()
+    e_filters.arr_push(ef_seq)
+    e_filters.arr_push(ef_time)
+    e_filters.arr_push(ef_type)
+    e_filters.arr_push(ef_surf)
+    e_filters.arr_push(ef_txt)
+    var mat_e = materialize_session_event_result_filters(e_filters)
+    f_id_vals.arr_push(JsVal.of_str("mutated"))
+
+    var ba = JsVal.of_object()
+    ba.set_str("kind", JsVal.of_str("availability"))
+    ba.set_str("values", q_arr_str1("bad"))
+    var ba_arr = JsVal.of_array()
+    ba_arr.arr_push(ba)
+    var br = JsVal.of_object()
+    br.set_str("kind", JsVal.of_str("seq"))
+    br.set_str("from", JsVal.of_int(5))
+    br.set_str("to", JsVal.of_int(2))
+    var br_arr = JsVal.of_array()
+    br_arr.arr_push(br)
+    var bi = JsVal.of_object()
+    bi.set_str("kind", JsVal.of_str("time"))
+    bi.set_str("from", JsVal.of_pos_inf())
+    var bi_arr = JsVal.of_array()
+    bi_arr.arr_push(bi)
+    var bk = JsVal.of_object()
+    bk.set_str("kind", JsVal.of_str("nope"))
+    var bk_arr = JsVal.of_array()
+    bk_arr.arr_push(bk)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("matSIdLen", JsVal.of_int(q_gp(mat_s.arr_get(0), "values").arr_len()))
+    p1.set_str("matSHasTo", JsVal.of_bool(mat_s.arr_get(2).has_own(JsKey.str("to"))))
+    p1.set_str("matECount", JsVal.of_int(mat_e.arr_len()))
+    p1.set_str("matEHasFrom", JsVal.of_bool(mat_e.arr_get(1).has_own(JsKey.str("from"))))
+    p1.set_str("badAvailCode", q_gp(q_try_mat_sess(ba_arr), "code"))
+    p1.set_str("badRangeCode", q_gp(q_try_mat_ev(br_arr), "code"))
+    p1.set_str("badInfCode", q_gp(q_try_mat_ev(bi_arr), "code"))
+    p1.set_str("badKindMsg", q_gp(q_try_mat_sess(bk_arr), "message"))
+    q_emit(id, 1, "materialize_filters", p1)
+
+    var recs = JsVal.of_array()
+    recs.arr_push(q_make_record("a", 10, JsVal.of_undefined(), JsVal.of_undefined(), true, false))
+    recs.arr_push(q_make_record("b", 5, JsVal.of_undefined(), JsVal.of_undefined(), true, false))
+    recs.arr_push(q_make_record("c", 20, JsVal.of_str("/x"), JsVal.of_undefined(), true, false))
+    recs.arr_push(q_make_record("d", 30, JsVal.of_str("/r"), JsVal.of_undefined(), false, true))
+    var fc = JsVal.of_object()
+    fc.set_str("kind", JsVal.of_str("cwd"))
+    var null_arr = JsVal.of_array()
+    null_arr.arr_push(JsVal.of_null())
+    fc.set_str("values", null_arr)
+    var ft = JsVal.of_object()
+    ft.set_str("kind", JsVal.of_str("created-at"))
+    ft.set_str("from", JsVal.of_int(10))
+    var fav = JsVal.of_object()
+    fav.set_str("kind", JsVal.of_str("availability"))
+    fav.set_str("values", q_arr_str1("live"))
+    var sf = JsVal.of_array()
+    sf.arr_push(fc)
+    sf.arr_push(ft)
+    sf.arr_push(fav)
+    var filt_s = filter_session_results(recs, sf)
+
+    var d0 = JsVal.of_object()
+    d0.set_str("sessionId", JsVal.of_str("a"))
+    d0.set_str("seq", JsVal.of_int(0))
+    d0.set_str("type", JsVal.of_str("user/message"))
+    d0.set_str("time", JsVal.of_int(10))
+    d0.set_str("surface", JsVal.of_str("current"))
+    d0.set_str("text", JsVal.of_str("Hello   CAFÉ (v1.0)!"))
+    var d1 = JsVal.of_object()
+    d1.set_str("sessionId", JsVal.of_str("a"))
+    d1.set_str("seq", JsVal.of_int(1))
+    d1.set_str("type", JsVal.of_str("user/message"))
+    d1.set_str("time", JsVal.of_int(20))
+    d1.set_str("surface", JsVal.of_str("log-only"))
+    d1.set_str("text", JsVal.of_str("other"))
+    var d2 = JsVal.of_object()
+    d2.set_str("sessionId", JsVal.of_str("a"))
+    d2.set_str("seq", JsVal.of_int(2))
+    d2.set_str("type", JsVal.of_str("tool/call"))
+    d2.set_str("time", JsVal.of_int(30))
+    d2.set_str("surface", JsVal.of_str("current"))
+    d2.set_str("text", JsVal.of_str("café"))
+    var docs = JsVal.of_array()
+    docs.arr_push(d0)
+    docs.arr_push(d1)
+    docs.arr_push(d2)
+    var dfs = JsVal.of_object()
+    dfs.set_str("kind", JsVal.of_str("surface"))
+    dfs.set_str("values", q_arr_str1("current"))
+    var dft = JsVal.of_object()
+    dft.set_str("kind", JsVal.of_str("text"))
+    dft.set_str("text", JsVal.of_str("café (v1.0)"))
+    var ef = JsVal.of_array()
+    ef.arr_push(dfs)
+    ef.arr_push(dft)
+    var filt_e = filter_session_event_documents(docs, ef)
+
+    var re = compile_session_text_filter(JsVal.of_str("  CAFÉ   (v1.0) "))
+    var test_fn = q_gp(re.share(), "test")
+    var ta1 = List<JsVal>.new()
+    ta1.push(JsVal.of_str("un café\t(v1.0)!"))
+    var ta2 = List<JsVal>.new()
+    ta2.push(JsVal.of_str("un cafe (v1x0)"))
+    var m1 = proxy_apply(test_fn.share(), re.share(), ta1)
+    var m2 = proxy_apply(test_fn, re.share(), ta2)
+    var p2 = JsVal.of_object()
+    p2.set_str("filteredSIds", q_map_hdr_id(filt_s))
+    p2.set_str("filteredESeqs", q_map_prop(filt_e, "seq"))
+    p2.set_str("reSource", q_gp(re.share(), "source"))
+    p2.set_str("reFlags", q_gp(re, "flags"))
+    p2.set_str("reMatchLower", m1)
+    p2.set_str("reMatchMiss", m2)
+    p2.set_str("blankCode", q_gp(q_try_compile_text(" \n  "), "code"))
+    q_emit(id, 2, "apply_and_compile", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4() void {
+    var id = "case_4_tracing_events_and_lineage"
+    var e0 = q_user_ev(0, 1, "e0", "a", -1)
+    var e1 = q_user_ev(1, 2, "e1", "b", 0)
+    var s0 = JsVal.of_array()
+    s0.arr_push(JsVal.of_int(0))
+    e1.set_str("sourceEventSeqs", s0)
+    var e2 = q_user_ev(2, 3, "e2", "c", 1)
+    var s1 = JsVal.of_array()
+    s1.arr_push(JsVal.of_int(1))
+    e2.set_str("sourceEventSeqs", s1)
+    var logs = JsVal.of_array()
+    logs.arr_push(e0)
+    logs.arr_push(e1)
+    logs.arr_push(e2)
+    var ev_recs = event_records(JsVal.of_str("sid"), logs.share())
+    var cur_evs = current_surface_events(JsVal.of_str("sid"), logs.share())
+    var t0 = trace_event(JsVal.of_str("sid"), logs.share(), JsVal.of_int(0))
+    var t1 = trace_event(JsVal.of_str("sid"), logs.share(), JsVal.of_int(1))
+    var t2 = trace_event(JsVal.of_str("sid"), logs, JsVal.of_int(2))
+    var bad_logs = JsVal.of_array()
+    bad_logs.arr_push(q_turn_start_ev(9, 1))
+    var miss_err = q_try_trace_ev("sid", bad_logs, 0)
+    var p1 = JsVal.of_object()
+    p1.set_str("evSurfaces", q_map_prop(ev_recs, "surface"))
+    p1.set_str("curSeqs", q_map_prop(cur_evs, "seq"))
+    p1.set_str("t0Chain", q_gp(t0.share(), "replacementChain"))
+    p1.set_str("t0ReplacedBy", q_gp(t0.share(), "replacedBy"))
+    p1.set_str("t0Derived", q_gp(t0, "derivedEventSeqs"))
+    p1.set_str("t1Replaced", q_gp(t1.share(), "replacedEventSeqs"))
+    p1.set_str("t1Sources", q_gp(t1, "sourceEventSeqs"))
+    p1.set_str("t2HasReplacedBy", JsVal.of_bool(t2.has_own(JsKey.str("replacedBy"))))
+    p1.set_str("missingCode", q_gp(miss_err, "code"))
+    q_emit(id, 1, "trace_event", p1)
+
+    var r_root = q_make_record("root", 1, JsVal.of_undefined(), JsVal.of_undefined(), true, false)
+    var r_cb = q_make_record("child-b", 2, JsVal.of_undefined(), JsVal.of_str("root"), true, false)
+    var r_ca = q_make_record("child-a", 2, JsVal.of_undefined(), JsVal.of_str("root"), true, false)
+    var r_grand = q_make_record("grand", 3, JsVal.of_undefined(), JsVal.of_str("child-a"), true, false)
+    var corpus = JsVal.of_array()
+    corpus.arr_push(r_grand)
+    corpus.arr_push(r_cb)
+    corpus.arr_push(r_ca.share())
+    corpus.arr_push(r_root.share())
+    var full_t = trace_session(corpus.share(), JsVal.of_str("child-a"))
+    var root_t = trace_session(corpus, JsVal.of_str("root"))
+    q_gp(q_gp(full_t.share(), "target"), "header").set_str("id", JsVal.of_str("mutated"))
+
+    var part_arr = JsVal.of_array()
+    part_arr.arr_push(q_make_record("orphan", 5, JsVal.of_undefined(), JsVal.of_str("ghost"), true, false))
+    var partial_t = trace_session(part_arr, JsVal.of_str("orphan"))
+
+    var cyc_arr = JsVal.of_array()
+    cyc_arr.arr_push(q_make_record("x", 1, JsVal.of_undefined(), JsVal.of_str("y"), true, false))
+    cyc_arr.arr_push(q_make_record("y", 2, JsVal.of_undefined(), JsVal.of_str("x"), true, false))
+    var cyc_err = q_try_trace_sess(cyc_arr, "x")
+
+    var nf_arr = JsVal.of_array()
+    nf_arr.arr_push(r_root)
+    var nf_err = q_try_trace_sess(nf_arr, "missing")
+
+    var orig_id = q_str(q_gp(q_gp(r_ca, "header"), "id"))
+    var p2 = JsVal.of_object()
+    p2.set_str("complete", q_gp(full_t.share(), "complete"))
+    p2.set_str("rootId", q_gp(q_gp(q_gp(full_t.share(), "root"), "header"), "id"))
+    p2.set_str("ancestorIds", q_map_hdr_id(q_gp(full_t.share(), "ancestors")))
+    p2.set_str("descendantIds", q_map_desc_id(q_gp(full_t, "descendants")))
+    p2.set_str("rootDescIds", q_map_desc_id(q_gp(root_t, "descendants")))
+    p2.set_str("origUnmutated", JsVal.of_bool(orig_id == "child-a"))
+    p2.set_str("partialComplete", q_gp(partial_t.share(), "complete"))
+    p2.set_str("unresolvedParentId", q_gp(partial_t, "unresolvedParentId"))
+    p2.set_str("cycCode", q_gp(cyc_err, "code"))
+    p2.set_str("notFoundCode", q_gp(nf_err, "code"))
+    q_emit(id, 2, "trace_session", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

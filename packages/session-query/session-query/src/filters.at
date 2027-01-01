@@ -1,0 +1,792 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` filters and literal text compiler mirrored from
+// `packages/session-query/session-query/src/filters.ts`
+// (blob 91ae640615860c07d28feeaa3841b5488afe6d53) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cosmokit.string.utf16_to_str
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use config.throw_session_query_error
+use extraction.es_trim_str
+use extraction.is_es_whitespace_unit
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn fl_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR {
+        return v.as_str()
+    }
+    if t == TAG_UNDEFINED {
+        return "undefined"
+    }
+    if t == TAG_NULL {
+        return "null"
+    }
+    if t == TAG_BOOL {
+        if v.as_bool() {
+            return "true"
+        }
+        return "false"
+    }
+    if t == TAG_INT {
+        return v.as_int().to(Str)
+    }
+    if t == TAG_NEG_ZERO {
+        return "0"
+    }
+    if t == TAG_FLOAT {
+        return js_number_to_string(v.as_f64())
+    }
+    return "[object Object]"
+}
+
+fn fl_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fl_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn fl_is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f {
+            return false
+        }
+        return f - f == 0.0d
+    }
+    return false
+}
+
+fn fl_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    return v.as_f64()
+}
+
+fn fl_invalid_filter(detail Str) void {
+    throw_session_query_error("session " + detail, "SESSION_QUERY_INVALID_FILTER", JsVal.of_undefined())
+}
+
+fn fl_invalid_range(name Str, detail Str) void {
+    fl_invalid_filter(name + " filter " + detail)
+}
+
+fn fl_assert_array(value JsVal) void {
+    if !fl_is_array(value) {
+        fl_invalid_filter("filters must be an array")
+    }
+}
+
+fn fl_unknown_filter(filter JsVal) void {
+    var kv = fl_gp(filter, "kind")
+    if kv.tag() == TAG_STR {
+        fl_invalid_filter("unknown filter kind \"" + kv.as_str() + "\"")
+    } else {
+        fl_invalid_filter("unknown filter kind (missing)")
+    }
+}
+
+fn fl_copy_strings(name Str, values JsVal) JsVal {
+    if !fl_is_array(values.share()) {
+        fl_invalid_filter(name + " filter values must be an array of strings")
+        return JsVal.of_array()
+    }
+    var out = JsVal.of_array()
+    var n = values.arr_len()
+    var i = 0
+    while i < n {
+        var item = values.arr_get(i)
+        if item.tag() != TAG_STR {
+            fl_invalid_filter(name + " filter values must be an array of strings")
+            return JsVal.of_array()
+        }
+        out.arr_push(item)
+        i = i + 1
+    }
+    return out
+}
+
+fn fl_copy_nullable_strings(name Str, values JsVal) JsVal {
+    if !fl_is_array(values.share()) {
+        fl_invalid_filter(name + " filter values must be an array of strings or null")
+        return JsVal.of_array()
+    }
+    var out = JsVal.of_array()
+    var n = values.arr_len()
+    var i = 0
+    while i < n {
+        var item = values.arr_get(i)
+        var it = item.tag()
+        if it != TAG_NULL && it != TAG_STR {
+            fl_invalid_filter(name + " filter values must be an array of strings or null")
+            return JsVal.of_array()
+        }
+        out.arr_push(item)
+        i = i + 1
+    }
+    return out
+}
+
+fn fl_str_list_has(allowed List<Str>, needle Str) bool {
+    var i = 0
+    while i < allowed.len() {
+        if allowed.get(i).clone() == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn fl_assert_allowed_values(name Str, values JsVal, allowed List<Str>) void {
+    if !fl_is_array(values.share()) {
+        return
+    }
+    var n = values.arr_len()
+    var i = 0
+    while i < n {
+        var item = values.arr_get(i)
+        var sval = ""
+        if item.tag() == TAG_STR {
+            sval = item.as_str()
+        } else {
+            sval = fl_to_str(item)
+        }
+        if !fl_str_list_has(allowed, sval.clone()) {
+            throw_session_query_error("session " + name + " filter contains unknown value \"" + sval + "\"", "SESSION_QUERY_INVALID_FILTER", JsVal.of_undefined())
+        }
+        i = i + 1
+    }
+}
+
+fn fl_validate_range(name Str, range JsVal) void {
+    var from_v = fl_gp(range.share(), "from")
+    var to_v = fl_gp(range, "to")
+    var has_from = from_v.tag() != TAG_UNDEFINED
+    var has_to = to_v.tag() != TAG_UNDEFINED
+    if has_from && !fl_is_finite_num(from_v.share()) {
+        fl_invalid_range(name.clone(), "from must be finite")
+    }
+    if has_to && !fl_is_finite_num(to_v.share()) {
+        fl_invalid_range(name.clone(), "to must be finite")
+    }
+    if has_from && has_to && fl_num_f64(from_v) > fl_num_f64(to_v) {
+        fl_invalid_range(name, "from must be less than or equal to to")
+    }
+}
+
+fn fl_copy_range(kind Str, range JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("kind", JsVal.of_str(kind.clone()))
+    var from_v = fl_gp(range.share(), "from")
+    if from_v.tag() != TAG_UNDEFINED {
+        out.set_str("from", from_v)
+    }
+    var to_v = fl_gp(range, "to")
+    if to_v.tag() != TAG_UNDEFINED {
+        out.set_str("to", to_v)
+    }
+    fl_validate_range(kind, out.share())
+    return out
+}
+
+fn fl_matches_range(val JsVal, range JsVal) bool {
+    if !fl_is_finite_num(val.share()) {
+        return false
+    }
+    var num = fl_num_f64(val)
+    var from_v = fl_gp(range.share(), "from")
+    if from_v.tag() != TAG_UNDEFINED {
+        if num < fl_num_f64(from_v) {
+            return false
+        }
+    }
+    var to_v = fl_gp(range, "to")
+    if to_v.tag() != TAG_UNDEFINED {
+        if num > fl_num_f64(to_v) {
+            return false
+        }
+    }
+    return true
+}
+
+fn fl_arr_includes_val(arr JsVal, needle JsVal) bool {
+    if !fl_is_array(arr.share()) {
+        return false
+    }
+    var nt = needle.tag()
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var item = arr.arr_get(i)
+        var it = item.tag()
+        if it == nt {
+            if nt == TAG_NULL || nt == TAG_UNDEFINED {
+                return true
+            }
+            if nt == TAG_STR && item.as_str() == needle.as_str() {
+                return true
+            }
+            if nt == TAG_BOOL && item.as_bool() == needle.as_bool() {
+                return true
+            }
+            if nt == TAG_INT && item.as_int() == needle.as_int() {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn fl_nullish_to_null(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_null()
+    }
+    return v
+}
+
+fn fl_availability_allowed() List<Str> {
+    var a = List<Str>.new()
+    a.push("live")
+    a.push("persisted")
+    return a
+}
+
+fn fl_surface_allowed() List<Str> {
+    var a = List<Str>.new()
+    a.push("current")
+    a.push("shadowed")
+    a.push("log-only")
+    return a
+}
+
+fn fl_is_regex_meta(u int) bool {
+    return u == 0x2E || u == 0x2A || u == 0x2B || u == 0x3F || u == 0x5E || u == 0x24 || u == 0x7B || u == 0x7D || u == 0x28 || u == 0x29 || u == 0x7C || u == 0x5B || u == 0x5D || u == 0x5C
+}
+
+/// Canonical Unicode case folding for ASCII, Latin-1 (e.g. CAFÉ/café), Latin Extended-A, Greek, and Cyrillic.
+fn fl_fold_unit(u int) int {
+    if u >= 0x41 && u <= 0x5A {
+        return u + 0x20
+    }
+    if u >= 0xC0 && u <= 0xD6 {
+        return u + 0x20
+    }
+    if u >= 0xD8 && u <= 0xDE {
+        return u + 0x20
+    }
+    if u == 0x0178 {
+        return 0x00FF
+    }
+    if u >= 0x0100 && u <= 0x012E && (u % 2) == 0 {
+        return u + 1
+    }
+    if u >= 0x0132 && u <= 0x0136 && (u % 2) == 0 {
+        return u + 1
+    }
+    if u >= 0x0139 && u <= 0x0147 && (u % 2) == 1 {
+        return u + 1
+    }
+    if u >= 0x014A && u <= 0x0176 && (u % 2) == 0 {
+        return u + 1
+    }
+    if u >= 0x0179 && u <= 0x017D && (u % 2) == 1 {
+        return u + 1
+    }
+    if u >= 0x0391 && u <= 0x03A1 {
+        return u + 0x20
+    }
+    if u >= 0x03A3 && u <= 0x03AB {
+        return u + 0x20
+    }
+    if u == 0x03C2 {
+        return 0x03C3
+    }
+    if u >= 0x0400 && u <= 0x040F {
+        return u + 0x50
+    }
+    if u >= 0x0410 && u <= 0x042F {
+        return u + 0x20
+    }
+    return u
+}
+
+fn fl_split_ws_tokens(trimmed Str) List<Str> {
+    var units = str_to_utf16(trimmed)
+    var tokens = List<Str>.new()
+    var n = units.len()
+    var i = 0
+    while i < n {
+        while i < n && is_es_whitespace_unit(units.get(i)) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        var tok_units = List<int>.new()
+        while i < n && !is_es_whitespace_unit(units.get(i)) {
+            tok_units.push(units.get(i))
+            i = i + 1
+        }
+        tokens.push(utf16_to_str(tok_units))
+    }
+    return tokens
+}
+
+fn fl_escape_regex_token(tok Str) Str {
+    var units = str_to_utf16(tok)
+    var out = List<int>.new()
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if fl_is_regex_meta(u) {
+            out.push(0x5C)
+        }
+        out.push(u)
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn fl_fold_units(units List<int>) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    while i < units.len() {
+        out.push(fl_fold_unit(units.get(i)))
+        i = i + 1
+    }
+    return out
+}
+
+fn fl_match_at(hay List<int>, pos int, folded_tokens JsVal) bool {
+    var cur = pos
+    var hlen = hay.len()
+    var tcount = folded_tokens.arr_len()
+    var ti = 0
+    while ti < tcount {
+        if ti > 0 {
+            var ws_start = cur
+            while cur < hlen && is_es_whitespace_unit(hay.get(cur)) {
+                cur = cur + 1
+            }
+            if cur == ws_start {
+                return false
+            }
+        }
+        var tok_str = folded_tokens.arr_get(ti).as_str()
+        var tok_u = str_to_utf16(tok_str)
+        var tlen = tok_u.len()
+        if cur + tlen > hlen {
+            return false
+        }
+        var j = 0
+        while j < tlen {
+            if hay.get(cur + j) != tok_u.get(j) {
+                return false
+            }
+            j = j + 1
+        }
+        cur = cur + tlen
+        ti = ti + 1
+    }
+    return true
+}
+
+fn fl_test_compiled(folded_tokens JsVal, text Str) bool {
+    var hay = fl_fold_units(str_to_utf16(text))
+    var hlen = hay.len()
+    var pos = 0
+    while pos <= hlen {
+        if fl_match_at(hay, pos, folded_tokens.share()) {
+            return true
+        }
+        pos = pos + 1
+    }
+    return false
+}
+
+type TextFilterCb as JsCallable {
+    pub tokens JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var input = ""
+        if args.len() > 0 {
+            var av = args.get(0).share()
+            if av.tag() == TAG_STR {
+                input = av.as_str()
+            } else {
+                input = fl_to_str(av)
+            }
+        }
+        return JsVal.of_bool(fl_test_compiled(.tokens.share(), input))
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TextFilterCb { tokens: .tokens.share() }
+        return c
+    }
+}
+
+/// Compile a literal case-insensitive, whitespace-flexible semantic-text match (`compileSessionTextFilter`).
+pub fn compile_session_text_filter(text JsVal) JsVal {
+    var raw = ""
+    if text.tag() == TAG_STR {
+        raw = text.as_str()
+    } else {
+        raw = fl_to_str(text)
+    }
+    var trimmed = es_trim_str(raw)
+    if trimmed.len() == 0 {
+        throw_session_query_error("session text filter must contain non-whitespace text", "SESSION_QUERY_INVALID_FILTER", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    var tokens = fl_split_ws_tokens(trimmed)
+    var escaped_parts = ""
+    var folded_arr = JsVal.of_array()
+    var i = 0
+    while i < tokens.len() {
+        var tok = tokens.get(i).clone()
+        var esc = fl_escape_regex_token(tok.clone())
+        if i == 0 {
+            escaped_parts = esc
+        } else {
+            escaped_parts = escaped_parts + "\\s+" + esc
+        }
+        var folded = utf16_to_str(fl_fold_units(str_to_utf16(tok)))
+        folded_arr.arr_push(JsVal.of_str(folded))
+        i = i + 1
+    }
+    var re_obj = JsVal.of_object()
+    re_obj.set_str("source", JsVal.of_str(escaped_parts))
+    re_obj.set_str("flags", JsVal.of_str("iu"))
+    re_obj.set_str("ignoreCase", JsVal.of_bool(true))
+    re_obj.set_str("unicode", JsVal.of_bool(true))
+    var cb JsCallable = TextFilterCb { tokens: folded_arr }
+    re_obj.set_str("test", register_js_function("test", 1, false, JsVal.of_undefined(), cb))
+    return re_obj
+}
+
+fn fl_validate_session_filter(filter JsVal) void {
+    var kind_v = fl_gp(filter.share(), "kind")
+    if kind_v.tag() != TAG_STR {
+        fl_unknown_filter(filter)
+        return
+    }
+    var kind = kind_v.as_str()
+    if kind == "id" || kind == "cwd" || kind == "parent" {
+        return
+    }
+    if kind == "created-at" {
+        fl_validate_range(kind, filter)
+        return
+    }
+    if kind == "availability" {
+        fl_assert_allowed_values(kind, fl_gp(filter, "values"), fl_availability_allowed())
+        return
+    }
+    fl_unknown_filter(filter)
+}
+
+fn fl_match_session_filter(record JsVal, filter JsVal) bool {
+    var kind = fl_gp(filter.share(), "kind").as_str()
+    var header = fl_gp(record.share(), "header")
+    if kind == "id" {
+        return fl_arr_includes_val(fl_gp(filter, "values"), fl_gp(header, "id"))
+    }
+    if kind == "cwd" {
+        return fl_arr_includes_val(fl_gp(filter, "values"), fl_nullish_to_null(fl_gp(header, "cwd")))
+    }
+    if kind == "created-at" {
+        return fl_matches_range(fl_gp(header, "createdAt"), filter)
+    }
+    if kind == "parent" {
+        return fl_arr_includes_val(fl_gp(filter, "values"), fl_nullish_to_null(fl_gp(header, "parentSession")))
+    }
+    if kind == "availability" {
+        var values = fl_gp(filter, "values")
+        if !fl_is_array(values.share()) {
+            return false
+        }
+        var n = values.arr_len()
+        var i = 0
+        while i < n {
+            var item = values.arr_get(i)
+            if item.tag() == TAG_STR {
+                var sval = item.as_str()
+                if sval == "live" {
+                    var lv = fl_gp(record.share(), "live")
+                    if lv.tag() == TAG_BOOL && lv.as_bool() {
+                        return true
+                    }
+                } else {
+                    var pv = fl_gp(record.share(), "persisted")
+                    if pv.tag() == TAG_BOOL && pv.as_bool() {
+                        return true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return false
+    }
+    return false
+}
+
+/// Apply ANDed logical-session filters while preserving input order (`filterSessionResults`).
+pub fn filter_session_results(records JsVal, filters JsVal) JsVal {
+    var eff_filters = filters
+    if eff_filters.tag() == TAG_UNDEFINED {
+        eff_filters = JsVal.of_array()
+    }
+    var flen = eff_filters.arr_len()
+    var fi = 0
+    while fi < flen {
+        fl_validate_session_filter(eff_filters.arr_get(fi))
+        fi = fi + 1
+    }
+    var out = JsVal.of_array()
+    if !fl_is_array(records.share()) {
+        return out
+    }
+    var rlen = records.arr_len()
+    var ri = 0
+    while ri < rlen {
+        var rec = records.arr_get(ri)
+        var keep = true
+        var j = 0
+        while j < flen {
+            if !fl_match_session_filter(rec.share(), eff_filters.arr_get(j)) {
+                keep = false
+                break
+            }
+            j = j + 1
+        }
+        if keep {
+            out.arr_push(rec)
+        }
+        ri = ri + 1
+    }
+    return out
+}
+
+fn fl_validate_event_filter(filter JsVal, compiled_out JsVal) void {
+    var kind_v = fl_gp(filter.share(), "kind")
+    if kind_v.tag() != TAG_STR {
+        fl_unknown_filter(filter)
+        compiled_out.arr_push(JsVal.of_undefined())
+        return
+    }
+    var kind = kind_v.as_str()
+    if kind == "seq" || kind == "time" {
+        fl_validate_range(kind, filter)
+        compiled_out.arr_push(JsVal.of_undefined())
+        return
+    }
+    if kind == "type" {
+        compiled_out.arr_push(JsVal.of_undefined())
+        return
+    }
+    if kind == "surface" {
+        fl_assert_allowed_values(kind, fl_gp(filter, "values"), fl_surface_allowed())
+        compiled_out.arr_push(JsVal.of_undefined())
+        return
+    }
+    if kind == "text" {
+        var compiled = compile_session_text_filter(fl_gp(filter, "text"))
+        compiled_out.arr_push(compiled)
+        return
+    }
+    fl_unknown_filter(filter)
+    compiled_out.arr_push(JsVal.of_undefined())
+}
+
+fn fl_match_event_filter(doc JsVal, filter JsVal, compiled JsVal) bool {
+    var kind = fl_gp(filter.share(), "kind").as_str()
+    if kind == "seq" {
+        return fl_matches_range(fl_gp(doc, "seq"), filter)
+    }
+    if kind == "time" {
+        return fl_matches_range(fl_gp(doc, "time"), filter)
+    }
+    if kind == "type" {
+        return fl_arr_includes_val(fl_gp(filter, "values"), fl_gp(doc, "type"))
+    }
+    if kind == "surface" {
+        return fl_arr_includes_val(fl_gp(filter, "values"), fl_gp(doc, "surface"))
+    }
+    if kind == "text" {
+        var test_fn = fl_gp(compiled.share(), "test")
+        var text_v = fl_gp(doc, "text")
+        var args = List<JsVal>.new()
+        args.push(text_v.move)
+        var res = proxy_apply(test_fn, compiled, args)
+        return res.tag() == TAG_BOOL && res.as_bool()
+    }
+    return false
+}
+
+/// Apply ANDed event filters to extracted semantic documents (`filterSessionEventDocuments`).
+pub fn filter_session_event_documents(documents JsVal, filters JsVal) JsVal {
+    var eff_filters = filters
+    if eff_filters.tag() == TAG_UNDEFINED {
+        eff_filters = JsVal.of_array()
+    }
+    var compiled = JsVal.of_array()
+    var flen = eff_filters.arr_len()
+    var fi = 0
+    while fi < flen {
+        fl_validate_event_filter(eff_filters.arr_get(fi), compiled.share())
+        fi = fi + 1
+    }
+    var out = JsVal.of_array()
+    if !fl_is_array(documents.share()) {
+        return out
+    }
+    var dlen = documents.arr_len()
+    var di = 0
+    while di < dlen {
+        var doc = documents.arr_get(di)
+        var keep = true
+        var j = 0
+        while j < flen {
+            if !fl_match_event_filter(doc.share(), eff_filters.arr_get(j), compiled.arr_get(j)) {
+                keep = false
+                break
+            }
+            j = j + 1
+        }
+        if keep {
+            out.arr_push(doc)
+        }
+        di = di + 1
+    }
+    return out
+}
+
+/// Copy and validate logical-session filters before an asynchronous boundary (`materializeSessionResultFilters`).
+pub fn materialize_session_result_filters(filters JsVal) JsVal {
+    fl_assert_array(filters.share())
+    var out = JsVal.of_array()
+    var n = filters.arr_len()
+    var i = 0
+    while i < n {
+        var filter = filters.arr_get(i)
+        var kind_v = fl_gp(filter.share(), "kind")
+        if kind_v.tag() != TAG_STR {
+            fl_unknown_filter(filter)
+            return out
+        }
+        var kind = kind_v.as_str()
+        if kind == "id" {
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("id"))
+            c.set_str("values", fl_copy_strings("id", fl_gp(filter, "values")))
+            out.arr_push(c)
+        } else if kind == "cwd" {
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("cwd"))
+            c.set_str("values", fl_copy_nullable_strings("cwd", fl_gp(filter, "values")))
+            out.arr_push(c)
+        } else if kind == "created-at" {
+            out.arr_push(fl_copy_range("created-at", filter))
+        } else if kind == "parent" {
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("parent"))
+            c.set_str("values", fl_copy_nullable_strings("parent", fl_gp(filter, "values")))
+            out.arr_push(c)
+        } else if kind == "availability" {
+            var values = fl_copy_strings("availability", fl_gp(filter, "values"))
+            fl_assert_allowed_values("availability", values.share(), fl_availability_allowed())
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("availability"))
+            c.set_str("values", values)
+            out.arr_push(c)
+        } else {
+            fl_unknown_filter(filter)
+            return out
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Copy and validate event filters before an asynchronous boundary (`materializeSessionEventResultFilters`).
+pub fn materialize_session_event_result_filters(filters JsVal) JsVal {
+    fl_assert_array(filters.share())
+    var out = JsVal.of_array()
+    var n = filters.arr_len()
+    var i = 0
+    while i < n {
+        var filter = filters.arr_get(i)
+        var kind_v = fl_gp(filter.share(), "kind")
+        if kind_v.tag() != TAG_STR {
+            fl_unknown_filter(filter)
+            return out
+        }
+        var kind = kind_v.as_str()
+        if kind == "seq" || kind == "time" {
+            out.arr_push(fl_copy_range(kind, filter))
+        } else if kind == "type" {
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("type"))
+            c.set_str("values", fl_copy_strings("type", fl_gp(filter, "values")))
+            out.arr_push(c)
+        } else if kind == "surface" {
+            var values = fl_copy_strings("surface", fl_gp(filter, "values"))
+            fl_assert_allowed_values("surface", values.share(), fl_surface_allowed())
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("surface"))
+            c.set_str("values", values)
+            out.arr_push(c)
+        } else if kind == "text" {
+            var tv = fl_gp(filter, "text")
+            if tv.tag() != TAG_STR {
+                fl_invalid_filter("text filter text must be a string")
+                return out
+            }
+            var c = JsVal.of_object()
+            c.set_str("kind", JsVal.of_str("text"))
+            c.set_str("text", tv)
+            out.arr_push(c)
+        } else {
+            fl_unknown_filter(filter)
+            return out
+        }
+        i = i + 1
+    }
+    return out
+}

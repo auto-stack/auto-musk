@@ -1,0 +1,547 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` event and lineage tracing mirrored from
+// `packages/session-query/session-query/src/tracing.ts`
+// (blob 0cd3fccfbb8e5f740bd88014d36b52bf23a4740a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_llm.error.is_js_error
+use dsh_session.index.snapshot_session_event
+use dsh_session.surface.fold_surface
+use dsh_session.surface.is_surface_event
+use dsh_session_format_catalog.message_projections.current_session_message_projections
+use config.throw_session_query_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn tr_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tr_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn tr_is_num(t int) bool {
+    return t == TAG_INT || t == TAG_NEG_ZERO || t == TAG_FLOAT
+}
+
+fn tr_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    return v.as_f64()
+}
+
+fn tr_num_i64(v JsVal) i64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(i64)
+    }
+    if t == TAG_NEG_ZERO {
+        return 0i64
+    }
+    return v.as_f64().to(i64)
+}
+
+fn tr_seq_key(v JsVal) Str {
+    return tr_num_i64(v).to(Str)
+}
+
+fn tr_seq_eq(a JsVal, b JsVal) bool {
+    if !tr_is_num(a.tag()) || !tr_is_num(b.tag()) {
+        return false
+    }
+    return tr_num_f64(a) == tr_num_f64(b)
+}
+
+fn tr_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn tr_copy_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    if !tr_is_array(arr.share()) {
+        return out
+    }
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn tr_event_sources(ev JsVal) JsVal {
+    var srcs = tr_gp(ev, "sourceEventSeqs")
+    if tr_is_array(srcs.share()) {
+        return srcs
+    }
+    return JsVal.of_array()
+}
+
+fn tr_arr_has_seq(arr JsVal, seq_val JsVal) bool {
+    if !tr_is_array(arr.share()) {
+        return false
+    }
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if tr_seq_eq(arr.arr_get(i), seq_val.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn tr_deep_clone(v JsVal, depth int) JsVal {
+    if depth > 64 {
+        return v
+    }
+    var t = v.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var out = JsVal.of_array()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            out.arr_push(tr_deep_clone(v.arr_get(i), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var out = JsVal.of_object()
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            out.set_str(k.clone(), tr_deep_clone(tr_gp(v.share(), k), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn tr_clone_record(record JsVal) JsVal {
+    var out = JsVal.of_object()
+    if record.tag() == TAG_OBJECT {
+        var ks = record.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            if k == "header" {
+                out.set_str("header", tr_deep_clone(tr_gp(record.share(), k), 0))
+            } else {
+                out.set_str(k.clone(), tr_gp(record.share(), k))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn tr_analyze_event_log(session_id JsVal, events JsVal) JsVal {
+    var folded = JsVal.of_undefined()
+    try {
+        folded = fold_surface(events.share(), current_session_message_projections())
+    } catch m {
+        var err = take_thrown_val(m.clone())
+        var msg = "unknown error"
+        if is_js_error(err.share()) {
+            var mv = tr_gp(err.share(), "message")
+            if mv.tag() == TAG_STR {
+                msg = mv.as_str()
+            }
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        throw_session_query_error("invalid session surface: " + msg, "SESSION_QUERY_INVALID_SURFACE", opts)
+        return JsVal.of_object()
+    }
+    var current_map = JsVal.of_object()
+    var current_seqs = tr_copy_arr(tr_gp(folded.share(), "nodes"))
+    var ci = 0
+    var clen = current_seqs.arr_len()
+    while ci < clen {
+        current_map.set_str(tr_seq_key(current_seqs.arr_get(ci)), JsVal.of_bool(true))
+        ci = ci + 1
+    }
+    var replaced_by = JsVal.of_object()
+    var replaced_event_seqs = JsVal.of_object()
+    var replacements = tr_gp(folded, "replacements")
+    if tr_is_array(replacements.share()) {
+        var ri = 0
+        var rlen = replacements.arr_len()
+        while ri < rlen {
+            var rep = replacements.arr_get(ri)
+            var rep_seq = tr_gp(rep.share(), "seq")
+            var rep_key = tr_seq_key(rep_seq.share())
+            var removed = tr_copy_arr(tr_gp(rep, "shadowedSeqs"))
+            replaced_event_seqs.set_str(rep_key, removed.share())
+            var si = 0
+            var slen = removed.arr_len()
+            while si < slen {
+                replaced_by.set_str(tr_seq_key(removed.arr_get(si)), rep_seq.share())
+                si = si + 1
+            }
+            ri = ri + 1
+        }
+    }
+    var records = JsVal.of_array()
+    if tr_is_array(events.share()) {
+        var ei = 0
+        var elen = events.arr_len()
+        while ei < elen {
+            var ev = events.arr_get(ei)
+            var seq_v = tr_gp(ev.share(), "seq")
+            var sk = tr_seq_key(seq_v.share())
+            var surface = "log-only"
+            if current_map.has_own(JsKey.str(sk.clone())) {
+                surface = "current"
+            } else if replaced_by.has_own(JsKey.str(sk)) {
+                surface = "shadowed"
+            }
+            var rec = JsVal.of_object()
+            rec.set_str("sessionId", session_id.share())
+            rec.set_str("seq", seq_v)
+            rec.set_str("type", tr_gp(ev.share(), "type"))
+            rec.set_str("time", tr_gp(ev, "time"))
+            rec.set_str("surface", JsVal.of_str(surface))
+            records.arr_push(rec)
+            ei = ei + 1
+        }
+    }
+    var analysis = JsVal.of_object()
+    analysis.set_str("records", records)
+    analysis.set_str("replacedBy", replaced_by)
+    analysis.set_str("replacedEventSeqs", replaced_event_seqs)
+    analysis.set_str("currentSeqs", current_seqs)
+    return analysis
+}
+
+/// Classify a raw event log with one canonical surface fold (`eventRecords`).
+pub fn event_records(session_id JsVal, events JsVal) JsVal {
+    return tr_gp(tr_analyze_event_log(session_id, events), "records")
+}
+
+/// Fold and return the current model surface after validating the whole log (`currentSurfaceEvents`).
+pub fn current_surface_events(session_id JsVal, events JsVal) JsVal {
+    var analysis = tr_analyze_event_log(session_id, events.share())
+    var current_seqs = tr_gp(analysis, "currentSeqs")
+    var out = JsVal.of_array()
+    var elen = 0
+    if tr_is_array(events.share()) {
+        elen = events.arr_len()
+    }
+    var i = 0
+    var n = current_seqs.arr_len()
+    while i < n {
+        var seq_v = current_seqs.arr_get(i)
+        var seq_i = tr_num_i64(seq_v.share()).to(int)
+        var ev = JsVal.of_undefined()
+        if seq_i >= 0 && seq_i < elen {
+            ev = events.arr_get(seq_i)
+        }
+        var ok_ev = ev.tag() != TAG_UNDEFINED && tr_seq_eq(tr_gp(ev.share(), "seq"), seq_v.share()) && is_surface_event(ev.share())
+        if !ok_ev {
+            throw_session_query_error("invalid session surface: current node " + tr_seq_key(seq_v) + " is not a surface event", "SESSION_QUERY_INVALID_SURFACE", JsVal.of_undefined())
+            return out
+        }
+        out.arr_push(snapshot_session_event(ev))
+        i = i + 1
+    }
+    return out
+}
+
+/// Trace one target after one canonical surface fold and whole-log validation (`traceEvent`).
+pub fn trace_event(session_id JsVal, events JsVal, seq JsVal) JsVal {
+    var elen = 0
+    if tr_is_array(events.share()) {
+        elen = events.arr_len()
+    }
+    var seq_ok = tr_is_num(seq.tag())
+    var seq_i = -1
+    if seq_ok {
+        var f = tr_num_f64(seq.share())
+        var fi = tr_num_i64(seq.share())
+        if fi.to(f64) == f && fi >= 0i64 && fi < elen.to(i64) {
+            seq_i = fi.to(int)
+        }
+    }
+    var target = JsVal.of_undefined()
+    if seq_i >= 0 {
+        target = events.arr_get(seq_i)
+    }
+    if target.tag() == TAG_UNDEFINED || !tr_seq_eq(tr_gp(target.share(), "seq"), seq.share()) {
+        throw_session_query_error("session \"" + tr_str(session_id) + "\" has no event at seq " + tr_seq_key(seq), "SESSION_QUERY_EVENT_NOT_FOUND", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    var analysis = tr_analyze_event_log(session_id, events.share())
+    var replaced_by_map = tr_gp(analysis.share(), "replacedBy")
+    var replaced_event_seqs_map = tr_gp(analysis.share(), "replacedEventSeqs")
+    var records = tr_gp(analysis, "records")
+
+    var replacement_chain = JsVal.of_array()
+    var cur_key = tr_seq_key(seq.share())
+    while replaced_by_map.has_own(JsKey.str(cur_key.clone())) {
+        var next_rep = tr_gp(replaced_by_map.share(), cur_key)
+        replacement_chain.arr_push(next_rep.share())
+        cur_key = tr_seq_key(next_rep)
+    }
+
+    var derived = JsVal.of_array()
+    var seq_num = tr_num_f64(seq.share())
+    var ei = 0
+    while ei < elen {
+        var ev = events.arr_get(ei)
+        var ev_seq = tr_gp(ev.share(), "seq")
+        if tr_is_num(ev_seq.tag()) && tr_num_f64(ev_seq.share()) > seq_num {
+            if tr_arr_has_seq(tr_event_sources(ev), seq.share()) {
+                derived.arr_push(ev_seq)
+            }
+        }
+        ei = ei + 1
+    }
+
+    var sk = tr_seq_key(seq)
+    var replaced_seqs = JsVal.of_array()
+    if replaced_event_seqs_map.has_own(JsKey.str(sk.clone())) {
+        replaced_seqs = tr_copy_arr(tr_gp(replaced_event_seqs_map, sk.clone()))
+    }
+    var out = JsVal.of_object()
+    out.set_str("target", records.arr_get(seq_i))
+    if replaced_by_map.has_own(JsKey.str(sk.clone())) {
+        out.set_str("replacedBy", tr_gp(replaced_by_map, sk))
+    }
+    out.set_str("replacementChain", replacement_chain)
+    out.set_str("replacedEventSeqs", replaced_seqs)
+    out.set_str("sourceEventSeqs", tr_copy_arr(tr_event_sources(target)))
+    out.set_str("derivedEventSeqs", derived)
+    return out
+}
+
+fn tr_compare_str(a Str, b Str) int {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var la = ua.len()
+    var lb = ub.len()
+    var n = la
+    if lb < n {
+        n = lb
+    }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+fn tr_sort_children(children JsVal) void {
+    var n = children.arr_len()
+    var i = 1
+    while i < n {
+        var cur = children.arr_get(i)
+        var cur_h = tr_gp(cur.share(), "header")
+        var cur_t = tr_num_f64(tr_gp(cur_h.share(), "createdAt"))
+        var cur_id = tr_str(tr_gp(cur_h, "id"))
+        var j = i - 1
+        while j >= 0 {
+            var prev = children.arr_get(j)
+            var prev_h = tr_gp(prev.share(), "header")
+            var prev_t = tr_num_f64(tr_gp(prev_h.share(), "createdAt"))
+            var prev_id = tr_str(tr_gp(prev_h, "id"))
+            var greater = false
+            if prev_t > cur_t {
+                greater = true
+            } else if prev_t == cur_t && tr_compare_str(prev_id, cur_id.clone()) > 0 {
+                greater = true
+            }
+            if !greater {
+                break
+            }
+            children.arr_set(j + 1, prev)
+            j = j - 1
+        }
+        children.arr_set(j + 1, cur)
+        i = i + 1
+    }
+}
+
+fn tr_build_descendants(children_by_parent JsVal, root_session_id Str) JsVal {
+    var descendants = JsVal.of_array()
+    var stack_ids = JsVal.of_array()
+    var stack_lists = JsVal.of_array()
+    stack_ids.arr_push(JsVal.of_str(root_session_id))
+    stack_lists.arr_push(descendants.share())
+    var sp = 1
+    while sp > 0 {
+        sp = sp - 1
+        var cur_id = tr_str(stack_ids.arr_get(sp))
+        var cur_list = stack_lists.arr_get(sp)
+        var nodes = JsVal.of_array()
+        if children_by_parent.has_own(JsKey.str(cur_id.clone())) {
+            var kids = tr_gp(children_by_parent.share(), cur_id)
+            var ki = 0
+            var klen = kids.arr_len()
+            while ki < klen {
+                var child = kids.arr_get(ki)
+                var node = JsVal.of_object()
+                node.set_str("session", tr_clone_record(child))
+                node.set_str("descendants", JsVal.of_array())
+                nodes.arr_push(node.share())
+                cur_list.arr_push(node)
+                ki = ki + 1
+            }
+        }
+        var idx = nodes.arr_len() - 1
+        while idx >= 0 {
+            var node = nodes.arr_get(idx)
+            var sess = tr_gp(node.share(), "session")
+            var hdr = tr_gp(sess, "header")
+            var nid = JsVal.of_str(tr_str(tr_gp(hdr, "id")))
+            var nlist = tr_gp(node, "descendants")
+            if sp < stack_ids.arr_len() {
+                stack_ids.arr_set(sp, nid)
+                stack_lists.arr_set(sp, nlist)
+            } else {
+                stack_ids.arr_push(nid)
+                stack_lists.arr_push(nlist)
+            }
+            sp = sp + 1
+            idx = idx - 1
+        }
+    }
+    return descendants
+}
+
+/// Trace one target's known ancestry and recursively known descendants (`traceSession`).
+pub fn trace_session(records JsVal, session_id JsVal) JsVal {
+    var by_id = JsVal.of_object()
+    var rlen = 0
+    if tr_is_array(records.share()) {
+        rlen = records.arr_len()
+    }
+    var i = 0
+    while i < rlen {
+        var rec = records.arr_get(i)
+        var hdr = tr_gp(rec.share(), "header")
+        var rid = tr_str(tr_gp(hdr, "id"))
+        by_id.set_str(rid, rec)
+        i = i + 1
+    }
+    var target_id = tr_str(session_id)
+    if !by_id.has_own(JsKey.str(target_id.clone())) {
+        throw_session_query_error("session \"" + target_id + "\" not found", "SESSION_QUERY_SESSION_NOT_FOUND", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    var target = tr_gp(by_id.share(), target_id.clone())
+    var ancestors = JsVal.of_array()
+    var ancestry_seen = JsVal.of_object()
+    ancestry_seen.set_str(target_id.clone(), JsVal.of_bool(true))
+    var unresolved_parent = JsVal.of_undefined()
+    var parent_v = tr_gp(tr_gp(target.share(), "header"), "parentSession")
+    while parent_v.tag() != TAG_UNDEFINED && parent_v.tag() != TAG_NULL {
+        var pid = tr_str(parent_v.share())
+        if ancestry_seen.has_own(JsKey.str(pid.clone())) {
+            throw_session_query_error("session lineage contains a cycle at \"" + pid + "\"", "SESSION_QUERY_INVALID_LINEAGE", JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        ancestry_seen.set_str(pid.clone(), JsVal.of_bool(true))
+        if !by_id.has_own(JsKey.str(pid.clone())) {
+            unresolved_parent = parent_v
+            break
+        }
+        var parent_rec = tr_gp(by_id.share(), pid)
+        ancestors.arr_push(parent_rec.share())
+        parent_v = tr_gp(tr_gp(parent_rec, "header"), "parentSession")
+    }
+
+    var children_by_parent = JsVal.of_object()
+    var j = 0
+    while j < rlen {
+        var rec = records.arr_get(j)
+        var pv = tr_gp(tr_gp(rec.share(), "header"), "parentSession")
+        if pv.tag() != TAG_UNDEFINED && pv.tag() != TAG_NULL {
+            var pkey = tr_str(pv)
+            var kids = JsVal.of_array()
+            if children_by_parent.has_own(JsKey.str(pkey.clone())) {
+                kids = tr_gp(children_by_parent.share(), pkey.clone())
+            } else {
+                children_by_parent.set_str(pkey.clone(), kids.share())
+            }
+            kids.arr_push(rec)
+        }
+        j = j + 1
+    }
+    var pkeys = children_by_parent.own_enumerable_string_keys()
+    var pk = 0
+    while pk < pkeys.len() {
+        tr_sort_children(tr_gp(children_by_parent.share(), pkeys.get(pk).clone()))
+        pk = pk + 1
+    }
+
+    var descendants = tr_build_descendants(children_by_parent, target_id)
+    var out = JsVal.of_object()
+    out.set_str("target", tr_clone_record(target.share()))
+    var anc_cloned = JsVal.of_array()
+    var ai = 0
+    var alen = ancestors.arr_len()
+    while ai < alen {
+        anc_cloned.arr_push(tr_clone_record(ancestors.arr_get(ai)))
+        ai = ai + 1
+    }
+    out.set_str("ancestors", anc_cloned)
+    out.set_str("descendants", descendants)
+    if unresolved_parent.tag() != TAG_UNDEFINED {
+        out.set_str("complete", JsVal.of_bool(false))
+        out.set_str("unresolvedParentId", unresolved_parent)
+    } else {
+        out.set_str("complete", JsVal.of_bool(true))
+        if alen > 0 {
+            out.set_str("root", tr_clone_record(ancestors.arr_get(alen - 1)))
+        } else {
+            out.set_str("root", tr_clone_record(target))
+        }
+    }
+    return out
+}

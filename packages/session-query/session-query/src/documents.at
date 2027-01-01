@@ -1,0 +1,165 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` event records and search documents mirrored from
+// `packages/session-query/session-query/src/documents.ts`
+// (blob 8788c8ea35270340a866003edcc229efd7140ee2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_llm.error.is_js_error
+use dsh_session.surface.fold_surface
+use dsh_session_format_catalog.message_projections.current_session_message_projections
+use config.throw_session_query_error
+use extraction.extract_session_event_text
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn doc_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn doc_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn doc_seq_key(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(Str)
+    }
+    if t == TAG_NEG_ZERO {
+        return "0"
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        return f.to(i64).to(Str)
+    }
+    return ""
+}
+
+fn doc_classify_surface(events JsVal) JsVal {
+    var folded = JsVal.of_undefined()
+    try {
+        folded = fold_surface(events, current_session_message_projections())
+    } catch m {
+        var err = take_thrown_val(m.clone())
+        var msg = "unknown error"
+        if is_js_error(err.share()) {
+            var mv = doc_gp(err.share(), "message")
+            if mv.tag() == TAG_STR {
+                msg = mv.as_str()
+            }
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        throw_session_query_error("invalid session surface: " + msg, "SESSION_QUERY_INVALID_SURFACE", opts)
+        return JsVal.of_object()
+    }
+    var result = JsVal.of_object()
+    var nodes = doc_gp(folded.share(), "nodes")
+    if doc_is_array(nodes.share()) {
+        var ni = 0
+        var nlen = nodes.arr_len()
+        while ni < nlen {
+            var sk = doc_seq_key(nodes.arr_get(ni))
+            result.set_str(sk, JsVal.of_str("current"))
+            ni = ni + 1
+        }
+    }
+    var replacements = doc_gp(folded, "replacements")
+    if doc_is_array(replacements.share()) {
+        var ri = 0
+        var rlen = replacements.arr_len()
+        while ri < rlen {
+            var rep = replacements.arr_get(ri)
+            var shadowed = doc_gp(rep, "shadowedSeqs")
+            if doc_is_array(shadowed.share()) {
+                var si = 0
+                var slen = shadowed.arr_len()
+                while si < slen {
+                    var sk = doc_seq_key(shadowed.arr_get(si))
+                    result.set_str(sk, JsVal.of_str("shadowed"))
+                    si = si + 1
+                }
+            }
+            ri = ri + 1
+        }
+    }
+    return result
+}
+
+fn doc_surface_for(surface_map JsVal, seq_v JsVal) Str {
+    var sk = doc_seq_key(seq_v)
+    if surface_map.has_own(JsKey.str(sk.clone())) {
+        var v = doc_gp(surface_map, sk)
+        if v.tag() == TAG_STR {
+            return v.as_str()
+        }
+    }
+    return "log-only"
+}
+
+/// Project a raw log into lightweight surface-aware event records (`buildSessionEventRecords`).
+pub fn build_session_event_records(session_id JsVal, events JsVal) JsVal {
+    var surface_by_seq = doc_classify_surface(events.share())
+    var out = JsVal.of_array()
+    if !doc_is_array(events.share()) {
+        return out
+    }
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var seq_v = doc_gp(ev.share(), "seq")
+        var rec = JsVal.of_object()
+        rec.set_str("sessionId", session_id.share())
+        rec.set_str("seq", seq_v.share())
+        rec.set_str("type", doc_gp(ev.share(), "type"))
+        rec.set_str("time", doc_gp(ev, "time"))
+        rec.set_str("surface", JsVal.of_str(doc_surface_for(surface_by_seq.share(), seq_v)))
+        out.arr_push(rec)
+        i = i + 1
+    }
+    return out
+}
+
+/// Build first-party semantic documents for one complete raw event log (`buildSessionEventSearchDocuments`).
+pub fn build_session_event_search_documents(session_id JsVal, events JsVal) JsVal {
+    var surface_by_seq = doc_classify_surface(events.share())
+    var out = JsVal.of_array()
+    if !doc_is_array(events.share()) {
+        return out
+    }
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var text = extract_session_event_text(ev.share())
+        if text.len() > 0 {
+            var seq_v = doc_gp(ev.share(), "seq")
+            var doc = JsVal.of_object()
+            doc.set_str("sessionId", session_id.share())
+            doc.set_str("seq", seq_v.share())
+            doc.set_str("type", doc_gp(ev.share(), "type"))
+            doc.set_str("time", doc_gp(ev, "time"))
+            doc.set_str("surface", JsVal.of_str(doc_surface_for(surface_by_seq.share(), seq_v)))
+            doc.set_str("text", JsVal.of_str(text))
+            out.arr_push(doc)
+        }
+        i = i + 1
+    }
+    return out
+}

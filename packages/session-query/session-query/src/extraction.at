@@ -1,0 +1,188 @@
+// Pure Auto `@deepseek-ai/dsh-session-query` semantic text extraction mirrored from
+// `packages/session-query/session-query/src/extraction.ts`
+// (blob 198b11819796c6dd73a1156267aa7fb5793e8533) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cosmokit.string.utf16_to_str
+use cordis.index.proxy_get
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+
+fn ex_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ex_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn ex_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+/// Full ECMAScript WhiteSpace + LineTerminator code unit check.
+pub fn is_es_whitespace_unit(u int) bool {
+    if u == 0x09 || u == 0x0A || u == 0x0B || u == 0x0C || u == 0x0D || u == 0x20 {
+        return true
+    }
+    if u == 0xA0 || u == 0xFEFF || u == 0x1680 || u == 0x2028 || u == 0x2029 || u == 0x202F || u == 0x205F || u == 0x3000 {
+        return true
+    }
+    if u >= 0x2000 && u <= 0x200A {
+        return true
+    }
+    return false
+}
+
+/// ECMAScript Unicode-aware `String.prototype.trim()`.
+pub fn es_trim_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var start = 0
+    var end = units.len()
+    while start < end && is_es_whitespace_unit(units.get(start)) {
+        start = start + 1
+    }
+    while end > start && is_es_whitespace_unit(units.get(end - 1)) {
+        end = end - 1
+    }
+    if start == 0 && end == units.len() {
+        return utf16_to_str(units)
+    }
+    var out = List<int>.new()
+    var i = start
+    while i < end {
+        out.push(units.get(i))
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn ex_join_text(parts List<Str>) Str {
+    var out = ""
+    var first = true
+    var i = 0
+    while i < parts.len() {
+        var trimmed = es_trim_str(parts.get(i).clone())
+        if trimmed.len() > 0 {
+            if first {
+                out = trimmed
+                first = false
+            } else {
+                out = out + "\n" + trimmed
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ex_content_text(content JsVal) Str {
+    var parts = List<Str>.new()
+    if !ex_is_array(content.share()) {
+        return ""
+    }
+    var n = content.arr_len()
+    var i = 0
+    while i < n {
+        var block = content.arr_get(i)
+        var btype = ex_str(ex_gp(block.share(), "type"))
+        if btype == "text" {
+            parts.push(ex_str(ex_gp(block, "text")))
+        } else if btype == "tool-call" {
+            parts.push(ex_str(ex_gp(block.share(), "name")))
+            parts.push(ex_str(ex_gp(block, "arguments")))
+        }
+        i = i + 1
+    }
+    return ex_join_text(parts)
+}
+
+fn ex_turn_end_text(reason JsVal) Str {
+    var kind = ex_str(ex_gp(reason.share(), "kind"))
+    if kind == "error" {
+        var err = ex_gp(reason, "error")
+        var parts = List<Str>.new()
+        parts.push("error")
+        parts.push(ex_str(ex_gp(err, "message")))
+        return ex_join_text(parts)
+    }
+    if kind == "aborted" {
+        return "aborted"
+    }
+    if kind == "max-tokens" || kind == "interrupted" {
+        return kind
+    }
+    return ""
+}
+
+/// Extract searchable semantic text from one first-party session event (`extractSessionEventText`).
+pub fn extract_session_event_text(event JsVal) Str {
+    var ev_type = ex_str(ex_gp(event.share(), "type"))
+    var data = ex_gp(event, "data")
+    if ev_type == "user/message" {
+        return ex_content_text(ex_gp(data, "content"))
+    }
+    if ev_type == "assistant/message" {
+        var msg = ex_gp(data, "message")
+        return ex_content_text(ex_gp(msg, "content"))
+    }
+    if ev_type == "tool/call" {
+        var parts = List<Str>.new()
+        parts.push(ex_str(ex_gp(data.share(), "name")))
+        parts.push(ex_str(ex_gp(data, "arguments")))
+        return ex_join_text(parts)
+    }
+    if ev_type == "tool/result" {
+        var msg = ex_gp(data.share(), "message")
+        var err = ex_gp(data, "error")
+        var parts = List<Str>.new()
+        parts.push(ex_content_text(ex_gp(msg, "content")))
+        var err_name = ""
+        var err_code = ""
+        if err.tag() != TAG_UNDEFINED && err.tag() != TAG_NULL {
+            err_name = ex_str(ex_gp(err.share(), "name"))
+            err_code = ex_str(ex_gp(err, "code"))
+        }
+        parts.push(err_name.move)
+        parts.push(err_code.move)
+        return ex_join_text(parts)
+    }
+    if ev_type == "todo/write" {
+        var todos = ex_gp(data, "todos")
+        var parts = List<Str>.new()
+        if ex_is_array(todos.share()) {
+            var i = 0
+            var n = todos.arr_len()
+            while i < n {
+                var todo = todos.arr_get(i)
+                parts.push(ex_str(ex_gp(todo.share(), "status")))
+                parts.push(ex_str(ex_gp(todo, "content")))
+                i = i + 1
+            }
+        }
+        return ex_join_text(parts)
+    }
+    if ev_type == "turn/end" {
+        return ex_turn_end_text(ex_gp(data, "reason"))
+    }
+    return ""
+}
+
+pub fn extract_session_event_text_js(event JsVal) JsVal {
+    return JsVal.of_str(extract_session_event_text(event))
+}
