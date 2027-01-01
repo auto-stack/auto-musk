@@ -1,6 +1,6 @@
 # PLAN-269: `@deepseek-ai/dsh-file-reference-local`
 
-- **Status**: In Progress
+- **Status**: Completed (archived)
 - **Upstream Anchor**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-file-reference-local` (2/2 closure)
 - **Depends On**: `022`, `027`, `056`, `058`, `069`, `090`
