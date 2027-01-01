@@ -1,0 +1,299 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-session-format-catalog/message-projections` (PLAN-222).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_llm.message.create_user_message
+use dsh_session.known_event_types.message_projection_event_types
+use dsh_compaction_image_offload.projection.image_offload_projection
+use dsh_session_format_catalog.message_projections.current_session_message_projections
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+fn mp_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mp_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn mp_emit(case_id Str, step int, op Str, payload JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_id))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var ks = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        row.set_str(k.clone(), payload.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn mp_str_list_to_js_arr(items List<Str>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < items.len() {
+        arr.arr_push(JsVal.of_str(items.get(i).clone()))
+        i = i + 1
+    }
+    return arr
+}
+
+fn mp_txt(text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    return b
+}
+
+fn mp_img(tag Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("image"))
+    b.set_str("tag", JsVal.of_str(tag))
+    return b
+}
+
+fn mp_msg(id Str, content JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("id", JsVal.of_str(id))
+    m.set_str("role", JsVal.of_str("user"))
+    m.set_str("content", content)
+    return m
+}
+
+fn mp_offload_event(targets JsVal) JsVal {
+    var data = JsVal.of_object()
+    data.set_str("targets", targets)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("image/offload"))
+    ev.set_str("seq", JsVal.of_int(1))
+    ev.set_str("time", JsVal.of_int(0))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn mp_target(seq int, idx0 int) JsVal {
+    var idxs = JsVal.of_array()
+    idxs.arr_push(JsVal.of_int(idx0))
+    var t = JsVal.of_object()
+    t.set_str("seq", JsVal.of_int(seq))
+    t.set_str("imageIndexes", idxs)
+    return t
+}
+
+fn mp_ctx(events JsVal) JsVal {
+    var nodes = JsVal.of_array()
+    nodes.arr_push(JsVal.of_int(0))
+    var ctx = JsVal.of_object()
+    ctx.set_str("nodes", nodes)
+    ctx.set_str("events", events)
+    ctx.set_str("baseSeq", JsVal.of_int(0))
+    ctx.set_str("messages", JsVal.of_object())
+    return ctx
+}
+
+fn mp_try_project(proj JsVal, ev JsVal, ctx JsVal) Str {
+    var project_fn = mp_gp(proj.share(), "project")
+    var args = List<JsVal>.new()
+    args.push(ev)
+    args.push(ctx)
+    try {
+        var _call = proxy_apply(project_fn, proj, args)
+        return "ok"
+    } catch m {
+        var thrown = take_thrown_val(m.clone())
+        var msg_v = mp_gp(thrown.share(), "message")
+        if msg_v.tag() == TAG_STR {
+            return msg_v.as_str()
+        }
+        if thrown.tag() == TAG_STR {
+            return thrown.as_str()
+        }
+        return m
+    }
+}
+
+fn mp_is_offloaded(block JsVal) bool {
+    var off_v = mp_gp(block, "offloaded")
+    return off_v.tag() == TAG_BOOL && off_v.as_bool()
+}
+
+fn case_1() void {
+    var id = "case_1_catalog_membership_and_identity"
+    var first = current_session_message_projections()
+    var second = current_session_message_projections()
+    var is_arr = mp_is_array(first.share())
+    var length = 0
+    var first_matches = false
+    var types_arr = JsVal.of_array()
+    if is_arr {
+        length = first.arr_len()
+        if length > 0 {
+            var item0 = first.arr_get(0)
+            first_matches = item0.same_ref(image_offload_projection())
+        }
+        var i = 0
+        while i < length {
+            var p = first.arr_get(i)
+            types_arr.arr_push(mp_gp(p, "type"))
+            i = i + 1
+        }
+    }
+    var expected_arr = mp_str_list_to_js_arr(message_projection_event_types())
+    var types_match = js_json_stringify(types_arr.share()) == js_json_stringify(expected_arr.share())
+    var payload = JsVal.of_object()
+    payload.set_str("isArray", JsVal.of_bool(is_arr))
+    payload.set_str("length", JsVal.of_int(length))
+    payload.set_str("isFrozen", JsVal.of_bool(first.is_frozen()))
+    payload.set_str("singletonSame", JsVal.of_bool(first.same_ref(second)))
+    payload.set_str("firstMatchesImageOffload", JsVal.of_bool(first_matches))
+    payload.set_str("types", types_arr)
+    payload.set_str("expectedTypes", expected_arr)
+    payload.set_str("typesMatch", JsVal.of_bool(types_match))
+    mp_emit(id, 1, "catalog_identity", payload)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2() void {
+    var id = "case_2_project_valid_user_message_image_offload"
+    var catalog = current_session_message_projections()
+    if !mp_is_array(catalog.share()) || catalog.arr_len() == 0 {
+        var missing_payload = JsVal.of_object()
+        missing_payload.set_str("missingProjection", JsVal.of_bool(true))
+        mp_emit(id, 1, "project_valid", missing_payload)
+        print("CASE_PASS|" + id)
+        return
+    }
+    var proj = catalog.arr_get(0)
+    if proj.tag() != TAG_OBJECT {
+        var invalid_payload = JsVal.of_object()
+        invalid_payload.set_str("invalidProjection", JsVal.of_bool(true))
+        mp_emit(id, 1, "project_valid", invalid_payload)
+        print("CASE_PASS|" + id)
+        return
+    }
+    var content = JsVal.of_array()
+    content.arr_push(mp_txt("hi"))
+    content.arr_push(mp_img("a"))
+    content.arr_push(mp_img("b"))
+    var ev0 = JsVal.of_object()
+    ev0.set_str("type", JsVal.of_str("user/message"))
+    ev0.set_str("seq", JsVal.of_int(0))
+    ev0.set_str("time", JsVal.of_int(0))
+    ev0.set_str("data", mp_msg("u0", content))
+    var events = JsVal.of_array()
+    events.arr_push(ev0)
+    var targets = JsVal.of_array()
+    targets.arr_push(mp_target(0, 0))
+    var project_fn = mp_gp(proj.share(), "project")
+    var args = List<JsVal>.new()
+    args.push(mp_offload_event(targets))
+    args.push(mp_ctx(events))
+    var res = proxy_apply(project_fn, proj.share(), args)
+    var has_seq0 = res.tag() == TAG_OBJECT && res.has_own(JsKey.str("0"))
+    var projected = mp_gp(res, "0")
+    var proj_content = mp_gp(projected.share(), "content")
+    var blk0 = proj_content.arr_get(0)
+    var blk1 = proj_content.arr_get(1)
+    var blk2 = proj_content.arr_get(2)
+    var frozen = projected.is_frozen() && proj_content.is_frozen() && blk1.is_frozen()
+    var payload = JsVal.of_object()
+    payload.set_str("projType", mp_gp(proj, "type"))
+    payload.set_str("hasSeq0", JsVal.of_bool(has_seq0))
+    payload.set_str("contentLen", JsVal.of_int(proj_content.arr_len()))
+    payload.set_str("textType", mp_gp(blk0.share(), "type"))
+    payload.set_str("textVal", mp_gp(blk0, "text"))
+    payload.set_str("img0Offloaded", JsVal.of_bool(mp_is_offloaded(blk1)))
+    payload.set_str("img1Offloaded", JsVal.of_bool(mp_is_offloaded(blk2)))
+    payload.set_str("frozen", JsVal.of_bool(frozen))
+    mp_emit(id, 1, "project_valid", payload)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3() void {
+    var id = "case_3_project_rejects_missing_image_and_duplicate_target"
+    var catalog = current_session_message_projections()
+    if !mp_is_array(catalog.share()) || catalog.arr_len() == 0 {
+        var missing_payload = JsVal.of_object()
+        missing_payload.set_str("missingProjection", JsVal.of_bool(true))
+        mp_emit(id, 1, "project_rejects", missing_payload)
+        print("CASE_PASS|" + id)
+        return
+    }
+    var proj = catalog.arr_get(0)
+    if proj.tag() != TAG_OBJECT {
+        var invalid_payload = JsVal.of_object()
+        invalid_payload.set_str("invalidProjection", JsVal.of_bool(true))
+        mp_emit(id, 1, "project_rejects", invalid_payload)
+        print("CASE_PASS|" + id)
+        return
+    }
+
+    var txt_content = JsVal.of_array()
+    txt_content.arr_push(mp_txt("no image"))
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", txt_content)
+    msg_in.set_str("source", src)
+    var text_only = create_user_message(msg_in)
+
+    var ev_missing = JsVal.of_object()
+    ev_missing.set_str("type", JsVal.of_str("user/message"))
+    ev_missing.set_str("seq", JsVal.of_int(0))
+    ev_missing.set_str("time", JsVal.of_int(0))
+    ev_missing.set_str("data", text_only)
+    var events_missing = JsVal.of_array()
+    events_missing.arr_push(ev_missing)
+    var targets_missing = JsVal.of_array()
+    targets_missing.arr_push(mp_target(0, 0))
+    var missing_err = mp_try_project(proj.share(), mp_offload_event(targets_missing), mp_ctx(events_missing))
+
+    var dup_content = JsVal.of_array()
+    dup_content.arr_push(mp_img("a"))
+    dup_content.arr_push(mp_img("b"))
+    var ev_dup = JsVal.of_object()
+    ev_dup.set_str("type", JsVal.of_str("user/message"))
+    ev_dup.set_str("seq", JsVal.of_int(0))
+    ev_dup.set_str("time", JsVal.of_int(0))
+    ev_dup.set_str("data", mp_msg("u0", dup_content))
+    var events_dup = JsVal.of_array()
+    events_dup.arr_push(ev_dup)
+    var targets_dup = JsVal.of_array()
+    targets_dup.arr_push(mp_target(0, 0))
+    targets_dup.arr_push(mp_target(0, 1))
+    var dup_err = mp_try_project(proj, mp_offload_event(targets_dup), mp_ctx(events_dup))
+
+    var payload = JsVal.of_object()
+    payload.set_str("missingErr", JsVal.of_str(missing_err))
+    payload.set_str("dupErr", JsVal.of_str(dup_err))
+    mp_emit(id, 1, "project_rejects", payload)
+    print("CASE_PASS|" + id)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
