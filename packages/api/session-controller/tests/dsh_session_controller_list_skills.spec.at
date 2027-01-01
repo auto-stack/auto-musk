@@ -1,0 +1,864 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-api-session-controller`
+// Batch 6 (`skill-catalog.ts` + `list.ts`, PLAN-225, cumulative 37/40).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.string.utf16_to_str
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.sym_dispose
+use dsh_session_query.index.session_query_error_create
+use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
+use dsh_api_session_controller.skill_catalog.SessionSkillCatalog
+use dsh_api_session_controller.skill_catalog.js_session_skill_catalog_proto
+use dsh_api_session_controller.list.ApiSessionList
+use dsh_api_session_controller.list.apply_session_list_metadata
+use dsh_api_session_controller.list.truncate_unicode_code_points
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn s_sym_async_dispose() JsSymbol {
+    return JsSymbol.for_key("Symbol.asyncDispose")
+}
+
+fn s_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn s_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn s_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn s_flush(n int) void {
+    var i = 0
+    while i < n {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn s_emit(case_id Str, step int, op Str, payload JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_id))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var ks = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        row.set_str(k.clone(), payload.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn s_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), 2, false, JsVal.of_undefined(), LSpecCb { op: op, st: st })
+}
+
+fn s_bind_ctx(ctx Context, props JsVal) Context {
+    var ks = props.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        var _r = proxy_set(ctx.js_val.share(), JsKey.str(k.clone()), props.get_str(k), ctx.js_val.share())
+        i = i + 1
+    }
+    return ctx
+}
+
+fn s_make_signal(aborted bool) JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(aborted))
+    sig.set_str("throwIfAborted", s_mk_cb("sig_throw", sig.share()))
+    return sig
+}
+
+fn s_save_ok(p JsVal, st JsVal, key Str) void {
+    var dst = JsVal.of_object()
+    dst.set_str("st", st)
+    dst.set_str("key", JsVal.of_str(key))
+    var _p = promise_then(p, s_mk_cb("save_val", dst), JsVal.of_undefined())
+}
+
+fn s_save_err(p JsVal, st JsVal, key Str) void {
+    var dst = JsVal.of_object()
+    dst.set_str("st", st)
+    dst.set_str("key", JsVal.of_str(key))
+    var _p = promise_then(p, JsVal.of_undefined(), s_mk_cb("save_val", dst))
+}
+
+fn s_map_prop(arr JsVal, key Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(s_gp(arr.arr_get(i), key.clone()))
+        i = i + 1
+    }
+    return out
+}
+
+fn s_map_proj_kind(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var p = s_gp(arr.arr_get(i), "projections")
+        if p.tag() == TAG_UNDEFINED || p.tag() == TAG_NULL {
+            out.arr_push(JsVal.of_null())
+        } else {
+            out.arr_push(s_gp(p, "kind"))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+type LSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var st = .st.share()
+        if .op == "save_val" {
+            s_gp(st.share(), "st").set_str(s_str(s_gp(st, "key")), s_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if .op == "sig_throw" {
+            if s_gp(st, "aborted").as_bool() {
+                throw_plain_error("Error", "aborted")
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ret_st" {
+            return st
+        }
+        if .op == "ret_prom_st" {
+            return promise_resolve(st)
+        }
+        if .op == "ret_undef" {
+            return JsVal.of_undefined()
+        }
+        if .op == "dispose_push" {
+            s_gp(st.share(), "arr").arr_push(s_gp(st, "tag"))
+            return JsVal.of_undefined()
+        }
+        if .op == "async_dispose_push" {
+            s_gp(st.share(), "arr").arr_push(s_gp(st, "tag"))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if .op == "set_flag_true" {
+            s_gp(st.share(), "obj").set_str(s_str(s_gp(st, "key")), JsVal.of_bool(true))
+            return JsVal.of_undefined()
+        }
+        if .op == "async_set_flag_true" {
+            s_gp(st.share(), "obj").set_str(s_str(s_gp(st, "key")), JsVal.of_bool(true))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if .op == "fake_skills_list" {
+            var req = s_arg(args, 0)
+            var sc = s_gp(req.share(), "scope")
+            var rec = JsVal.of_object()
+            rec.set_str("cwd", s_gp(req, "cwd"))
+            rec.set_str("hasScope", JsVal.of_bool(sc.tag() != TAG_UNDEFINED))
+            rec.set_str("scopeKind", s_gp(sc, "kind"))
+            st.arr_push(rec)
+            var inv1 = JsVal.of_object()
+            inv1.set_str("userInvocable", JsVal.of_bool(true))
+            inv1.set_str("modelInvocable", JsVal.of_bool(true))
+            var sk1 = JsVal.of_object()
+            sk1.set_str("name", JsVal.of_str("alpha"))
+            sk1.set_str("path", JsVal.of_str("/a"))
+            sk1.set_str("description", JsVal.of_str("A"))
+            sk1.set_str("whenToUse", JsVal.of_str("always"))
+            sk1.set_str("invocation", inv1)
+            var inv2 = JsVal.of_object()
+            inv2.set_str("userInvocable", JsVal.of_bool(false))
+            inv2.set_str("modelInvocable", JsVal.of_bool(true))
+            var sk2 = JsVal.of_object()
+            sk2.set_str("name", JsVal.of_str("hidden"))
+            sk2.set_str("description", JsVal.of_str("H"))
+            sk2.set_str("invocation", inv2)
+            var inv3 = JsVal.of_object()
+            inv3.set_str("userInvocable", JsVal.of_bool(true))
+            inv3.set_str("modelInvocable", JsVal.of_bool(false))
+            var sk3 = JsVal.of_object()
+            sk3.set_str("name", JsVal.of_str("beta"))
+            sk3.set_str("description", JsVal.of_str("B"))
+            sk3.set_str("invocation", inv3)
+            var arr = JsVal.of_array()
+            arr.arr_push(sk1)
+            arr.arr_push(sk2)
+            arr.arr_push(sk3)
+            return promise_resolve(arr)
+        }
+        if .op == "scoped_skills_list" {
+            var req = s_arg(args, 0)
+            var rec = JsVal.of_object()
+            rec.set_str("cwd", s_gp(req.share(), "cwd"))
+            rec.set_str("hasScope", JsVal.of_bool(s_gp(req, "scope").tag() != TAG_UNDEFINED))
+            rec.set_str("scopeKind", JsVal.of_str("live-scoped"))
+            st.arr_push(rec)
+            var inv1 = JsVal.of_object()
+            inv1.set_str("userInvocable", JsVal.of_bool(true))
+            inv1.set_str("modelInvocable", JsVal.of_bool(false))
+            var sk1 = JsVal.of_object()
+            sk1.set_str("name", JsVal.of_str("scoped-1"))
+            sk1.set_str("path", JsVal.of_str("/s1"))
+            sk1.set_str("description", JsVal.of_str("S1"))
+            sk1.set_str("invocation", inv1)
+            var arr = JsVal.of_array()
+            arr.arr_push(sk1)
+            return promise_resolve(arr)
+        }
+        if .op == "presets_service_for" {
+            var live = s_arg(args, 0)
+            var svc = s_str(s_arg(args, 1))
+            if live.tag() != TAG_UNDEFINED && svc == "skills" {
+                var o = JsVal.of_object()
+                o.set_str("list", s_mk_cb("scoped_skills_list", st))
+                return o
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "presets_acquire" {
+            var preset = s_str(s_arg(args, 0))
+            var key = JsVal.of_object()
+            key.set_str("kind", JsVal.of_str("lease:" + preset))
+            var d_st = JsVal.of_object()
+            d_st.set_str("arr", st)
+            d_st.set_str("tag", JsVal.of_str(preset))
+            var lease = JsVal.of_object()
+            lease.set_str("key", key)
+            lease.set_prop(JsKey.sym(s_sym_async_dispose()), s_mk_cb("async_dispose_push", d_st))
+            return promise_resolve(lease)
+        }
+        if .op == "presets_acquire_flag" {
+            var lease = JsVal.of_object()
+            lease.set_str("key", JsVal.of_str("k"))
+            lease.set_prop(JsKey.sym(s_sym_async_dispose()), s_mk_cb("async_set_flag_true", st))
+            return promise_resolve(lease)
+        }
+        if .op == "ctx_get_c1" {
+            var name = s_str(s_arg(args, 0))
+            if name == "agentPresets" {
+                return s_gp(st, "presets")
+            }
+            if name == "skills" {
+                return s_gp(st, "skills")
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ctx_get_c2_fail" {
+            var name = s_str(s_arg(args, 0))
+            if name == "agentPresets" {
+                var p = JsVal.of_object()
+                p.set_str("acquireScope", s_mk_cb("presets_acquire_flag", st))
+                return p
+            }
+            if name == "skills" {
+                var sk = JsVal.of_object()
+                sk.set_str("list", s_mk_cb("throw_boom", JsVal.of_undefined()))
+                return sk
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "throw_boom" {
+            throw_plain_error("Error", "boom")
+            return JsVal.of_undefined()
+        }
+        if .op == "throw_sqe_nf" {
+            return promise_reject(session_query_error_create("missing", "SESSION_QUERY_SESSION_NOT_FOUND", JsVal.of_undefined()))
+        }
+        if .op == "throw_sqe_aborted" {
+            return promise_reject(session_query_error_create("aborted", "SESSION_QUERY_ABORTED", JsVal.of_undefined()))
+        }
+        if .op == "c3_register" {
+            var def = s_arg(args, 0)
+            var key = s_gp(def, "key")
+            s_gp(st.share(), "regs").arr_push(key.share())
+            var h = JsVal.of_object()
+            h.set_str("stateOf", s_mk_cb("c3_state_of", JsVal.of_undefined()))
+            if s_str(key) == "sessionListMetadata" {
+                st.set_str("hasMetaHandle", JsVal.of_bool(true))
+            }
+            return promise_resolve(h)
+        }
+        if .op == "c3_state_of" {
+            var o = JsVal.of_object()
+            o.set_str("blank", JsVal.of_bool(false))
+            o.set_str("lastPromptAt", JsVal.of_int(250))
+            return o
+        }
+        if .op == "c3_summary_keys" {
+            var a = JsVal.of_array()
+            a.arr_push(JsVal.of_str("title"))
+            return a
+        }
+        if .op == "c3_snapshot" {
+            var vals = JsVal.of_object()
+            vals.set_str("title", JsVal.of_str("LiveTitle"))
+            var o = JsVal.of_object()
+            o.set_str("asOfSeq", JsVal.of_int(3))
+            o.set_str("values", vals)
+            return o
+        }
+        if .op == "c3_get_by_id" {
+            if s_str(s_arg(args, 0)) == "live-1" {
+                return st
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "c3_ctx_get" {
+            if s_str(s_arg(args, 0)) == "sessionProjectionCache" {
+                var c = JsVal.of_object()
+                c.set_str("cachedSnapshot", s_mk_cb("ret_undef", JsVal.of_undefined()))
+                c.set_str("cachedPredecessorTitle", s_mk_cb("c3_pred_title", JsVal.of_undefined()))
+                return c
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "c3_pred_title" {
+            var vals = JsVal.of_object()
+            vals.set_str("title", JsVal.of_str("ColdTitle"))
+            var o = JsVal.of_object()
+            o.set_str("asOfSeq", JsVal.of_int(1))
+            o.set_str("values", vals)
+            return o
+        }
+        if .op == "c4_ctx_get" {
+            if s_str(s_arg(args, 0)) == "sessionQuery" {
+                return st
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "c4_search" {
+            var req = s_arg(args, 0)
+            var step = s_gp(st.share(), "step").as_int() + 1
+            st.set_str("step", JsVal.of_int(step))
+            s_gp(st, "seenLimits").arr_push(s_gp(req, "limit"))
+            if step == 1 {
+                return promise_reject(session_query_error_create("limit too large", "SESSION_QUERY_INVALID_LIMIT", JsVal.of_undefined()))
+            }
+            if step == 2 {
+                var h1 = JsVal.of_object()
+                h1.set_str("id", JsVal.of_str("s1"))
+                var bm1 = JsVal.of_object()
+                bm1.set_str("sessionId", JsVal.of_str("s1"))
+                bm1.set_str("surface", JsVal.of_str("current"))
+                bm1.set_str("type", JsVal.of_str("user/message"))
+                bm1.set_str("snippet", JsVal.of_str("first"))
+                var i1 = JsVal.of_object()
+                i1.set_str("header", h1)
+                i1.set_str("bestMatch", bm1)
+
+                var h2 = JsVal.of_object()
+                h2.set_str("id", JsVal.of_str("no-cwd"))
+                var bm2 = JsVal.of_object()
+                bm2.set_str("sessionId", JsVal.of_str("no-cwd"))
+                bm2.set_str("surface", JsVal.of_str("current"))
+                bm2.set_str("type", JsVal.of_str("user/message"))
+                bm2.set_str("snippet", JsVal.of_str("skip"))
+                var i2 = JsVal.of_object()
+                i2.set_str("header", h2)
+                i2.set_str("bestMatch", bm2)
+
+                var items = JsVal.of_array()
+                items.arr_push(i1)
+                items.arr_push(i2)
+                var page = JsVal.of_object()
+                page.set_str("items", items)
+                page.set_str("nextCursor", JsVal.of_str("c1"))
+                return promise_resolve(page)
+            }
+            if step == 3 {
+                return promise_reject(session_query_error_create("stale", "SESSION_QUERY_STALE_CURSOR", JsVal.of_undefined()))
+            }
+            var hs2 = JsVal.of_object()
+            hs2.set_str("id", JsVal.of_str("s2"))
+            var bms2 = JsVal.of_object()
+            bms2.set_str("sessionId", JsVal.of_str("s2"))
+            bms2.set_str("surface", JsVal.of_str("current"))
+            bms2.set_str("type", JsVal.of_str("assistant/message"))
+            bms2.set_str("snippet", JsVal.of_str("final"))
+            var r1 = JsVal.of_object()
+            r1.set_str("header", hs2.share())
+            r1.set_str("bestMatch", bms2)
+
+            var bms2d = JsVal.of_object()
+            bms2d.set_str("sessionId", JsVal.of_str("s2"))
+            bms2d.set_str("surface", JsVal.of_str("current"))
+            bms2d.set_str("type", JsVal.of_str("assistant/message"))
+            bms2d.set_str("snippet", JsVal.of_str("dup"))
+            var r2 = JsVal.of_object()
+            r2.set_str("header", hs2)
+            r2.set_str("bestMatch", bms2d)
+
+            var hs1 = JsVal.of_object()
+            hs1.set_str("id", JsVal.of_str("s1"))
+            var bmsh = JsVal.of_object()
+            bmsh.set_str("sessionId", JsVal.of_str("s1"))
+            bmsh.set_str("surface", JsVal.of_str("shadow"))
+            bmsh.set_str("type", JsVal.of_str("user/message"))
+            bmsh.set_str("snippet", JsVal.of_str("shadow"))
+            var r3 = JsVal.of_object()
+            r3.set_str("header", hs1)
+            r3.set_str("bestMatch", bmsh)
+
+            var items = JsVal.of_array()
+            items.arr_push(r1)
+            items.arr_push(r2)
+            items.arr_push(r3)
+            var page = JsVal.of_object()
+            page.set_str("items", items)
+            return promise_resolve(page)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn case_1() void {
+    var id = "case_1_skill_catalog_cold_and_live"
+    var disposed = JsVal.of_array()
+    var async_disposed = JsVal.of_array()
+    var seen_reqs = JsVal.of_array()
+
+    var d_cold = JsVal.of_object()
+    d_cold.set_str("arr", disposed.share())
+    d_cold.set_str("tag", JsVal.of_str("cold"))
+    var hdr_cold = JsVal.of_object()
+    hdr_cold.set_str("id", JsVal.of_str("s-cold"))
+    hdr_cold.set_str("cwd", JsVal.of_str("/hdr-cwd"))
+    var pv_cold = JsVal.of_object()
+    pv_cold.set_str("workingDirectory", JsVal.of_str("/proj-cwd"))
+    pv_cold.set_str("agentPreset", JsVal.of_str("preset-a"))
+    var pr_cold = JsVal.of_object()
+    pr_cold.set_str("values", pv_cold)
+    var obs_cold = JsVal.of_object()
+    obs_cold.set_str("source", JsVal.of_str("prepared"))
+    obs_cold.set_str("header", hdr_cold)
+    obs_cold.set_str("projections", pr_cold)
+    obs_cold.set_prop(JsKey.sym(sym_dispose()), s_mk_cb("dispose_push", d_cold))
+
+    var fake_skills = JsVal.of_object()
+    fake_skills.set_str("list", s_mk_cb("fake_skills_list", seen_reqs.share()))
+    var fake_presets = JsVal.of_object()
+    fake_presets.set_str("serviceFor", s_mk_cb("presets_service_for", seen_reqs.share()))
+    fake_presets.set_str("acquireScope", s_mk_cb("presets_acquire", async_disposed.share()))
+    var get_st = JsVal.of_object()
+    get_st.set_str("presets", fake_presets.share())
+    get_st.set_str("skills", fake_skills.share())
+
+    var agents_c = JsVal.of_object()
+    agents_c.set_str("get", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var sq_c = JsVal.of_object()
+    sq_c.set_str("observeSession", s_mk_cb("ret_prom_st", obs_cold))
+    var wd_c = JsVal.of_object()
+    wd_c.set_str("defaultDirectory", JsVal.of_str("/def"))
+    wd_c.set_str("ensure", s_mk_cb("ret_prom_st", JsVal.of_str("/ensured")))
+    var props_c = JsVal.of_object()
+    props_c.set_str("agents", agents_c)
+    props_c.set_str("sessionQuery", sq_c)
+    props_c.set_str("workingDirectory", wd_c)
+    props_c.set_str("get", s_mk_cb("ctx_get_c1", get_st.share()))
+
+    var svc_cold = SessionSkillCatalog.create(s_bind_ctx(Context.new(), props_c))
+    var res = JsVal.of_object()
+    var req_c = JsVal.of_object()
+    req_c.set_str("sessionId", JsVal.of_str("s-cold"))
+    s_save_ok(svc_cold.list(req_c, s_make_signal(false)), res.share(), "cold")
+    s_flush(24)
+
+    var desc = s_gp(js_session_skill_catalog_proto(), REMOTE_METHOD_DESCRIPTOR)
+    var p1 = JsVal.of_object()
+    p1.set_str("skills", s_gp(s_gp(res.share(), "cold"), "skills"))
+    p1.set_str("disposed", disposed.share())
+    p1.set_str("asyncDisposed", async_disposed)
+    p1.set_str("seenReq", seen_reqs.arr_get(0))
+    p1.set_str("remoteMethods", s_map_prop(s_gp(desc, "methods"), "method"))
+    s_emit(id, 1, "skill_catalog_cold", p1)
+
+    var live_agent = JsVal.of_object()
+    var live_sess = JsVal.of_object()
+    live_sess.set_str("id", JsVal.of_str("s-live"))
+    live_agent.set_str("session", live_sess)
+    var d_live = JsVal.of_object()
+    d_live.set_str("arr", disposed.share())
+    d_live.set_str("tag", JsVal.of_str("live"))
+    var hdr_live = JsVal.of_object()
+    hdr_live.set_str("id", JsVal.of_str("s-live"))
+    hdr_live.set_str("cwd", JsVal.of_str("/hdr-live"))
+    var pv_live = JsVal.of_object()
+    pv_live.set_str("workingDirectory", JsVal.of_str("/old-cwd"))
+    var pr_live = JsVal.of_object()
+    pr_live.set_str("values", pv_live)
+    var obs_live = JsVal.of_object()
+    obs_live.set_str("source", JsVal.of_str("live"))
+    obs_live.set_str("header", hdr_live)
+    obs_live.set_str("projections", pr_live)
+    obs_live.set_prop(JsKey.sym(sym_dispose()), s_mk_cb("dispose_push", d_live))
+
+    var agents_l = JsVal.of_object()
+    agents_l.set_str("get", s_mk_cb("ret_st", live_agent))
+    var sq_l = JsVal.of_object()
+    sq_l.set_str("observeSession", s_mk_cb("ret_prom_st", obs_live))
+    var wd_l = JsVal.of_object()
+    wd_l.set_str("defaultDirectory", JsVal.of_str("/def"))
+    wd_l.set_str("ensure", s_mk_cb("ret_prom_st", JsVal.of_str("/live-ensured")))
+    var props_l = JsVal.of_object()
+    props_l.set_str("agents", agents_l)
+    props_l.set_str("sessionQuery", sq_l)
+    props_l.set_str("workingDirectory", wd_l)
+    props_l.set_str("get", s_mk_cb("ctx_get_c1", get_st))
+
+    var svc_live = SessionSkillCatalog.create(s_bind_ctx(Context.new(), props_l))
+    var req_l = JsVal.of_object()
+    req_l.set_str("sessionId", JsVal.of_str("s-live"))
+    s_save_ok(svc_live.list(req_l, s_make_signal(false)), res.share(), "live")
+    s_flush(24)
+    var p2 = JsVal.of_object()
+    p2.set_str("skills", s_gp(s_gp(res, "live"), "skills"))
+    p2.set_str("disposed", disposed)
+    p2.set_str("seenReq", seen_reqs.arr_get(1))
+    s_emit(id, 2, "skill_catalog_live", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2() void {
+    var id = "case_2_skill_catalog_errors_and_missing_registry"
+    var res = JsVal.of_object()
+    var flags = JsVal.of_object()
+    flags.set_str("disposedOnNoProj", JsVal.of_bool(false))
+    flags.set_str("leaseDisposedOnFail", JsVal.of_bool(false))
+
+    var ag_u = JsVal.of_object()
+    ag_u.set_str("get", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var wd_d = JsVal.of_object()
+    wd_d.set_str("defaultDirectory", JsVal.of_str("/def"))
+    wd_d.set_str("ensure", s_mk_cb("ret_prom_st", JsVal.of_str("/def")))
+    var sq_nf = JsVal.of_object()
+    sq_nf.set_str("observeSession", s_mk_cb("throw_sqe_nf", JsVal.of_undefined()))
+    var p_nf = JsVal.of_object()
+    p_nf.set_str("agents", ag_u.share())
+    p_nf.set_str("sessionQuery", sq_nf)
+    p_nf.set_str("workingDirectory", wd_d.share())
+    p_nf.set_str("get", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var rq_nf = JsVal.of_object()
+    rq_nf.set_str("sessionId", JsVal.of_str("nope"))
+    s_save_err(SessionSkillCatalog.create(s_bind_ctx(Context.new(), p_nf)).list(rq_nf, s_make_signal(false)), res.share(), "nf")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("obj", flags.share())
+    f1.set_str("key", JsVal.of_str("disposedOnNoProj"))
+    var hdr1 = JsVal.of_object()
+    hdr1.set_str("id", JsVal.of_str("s1"))
+    var obs_np = JsVal.of_object()
+    obs_np.set_str("header", hdr1)
+    obs_np.set_prop(JsKey.sym(sym_dispose()), s_mk_cb("set_flag_true", f1))
+    var sq_np = JsVal.of_object()
+    sq_np.set_str("observeSession", s_mk_cb("ret_prom_st", obs_np))
+    var p_np = JsVal.of_object()
+    p_np.set_str("agents", ag_u.share())
+    p_np.set_str("sessionQuery", sq_np)
+    p_np.set_str("workingDirectory", wd_d.share())
+    p_np.set_str("get", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var rq_np = JsVal.of_object()
+    rq_np.set_str("sessionId", JsVal.of_str("s1"))
+    s_save_err(SessionSkillCatalog.create(s_bind_ctx(Context.new(), p_np)).list(rq_np, s_make_signal(false)), res.share(), "noProj")
+    s_flush(24)
+
+    var nf_e = s_gp(res.share(), "nf")
+    var np_e = s_gp(res.share(), "noProj")
+    var p1 = JsVal.of_object()
+    p1.set_str("nfCode", s_gp(nf_e.share(), "code"))
+    p1.set_str("nfSid", s_gp(s_gp(nf_e, "details"), "sessionId"))
+    p1.set_str("noProjCode", s_gp(np_e, "code"))
+    p1.set_str("disposedOnNoProj", s_gp(flags.share(), "disposedOnNoProj"))
+    s_emit(id, 1, "skill_catalog_inspect_errors", p1)
+
+    var hdr2 = JsVal.of_object()
+    hdr2.set_str("id", JsVal.of_str("s2"))
+    hdr2.set_str("cwd", JsVal.of_str("/c"))
+    var pr2 = JsVal.of_object()
+    pr2.set_str("values", JsVal.of_object())
+    var obs_ok = JsVal.of_object()
+    obs_ok.set_str("header", hdr2)
+    obs_ok.set_str("projections", pr2)
+    obs_ok.set_prop(JsKey.sym(sym_dispose()), s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var sq_ok = JsVal.of_object()
+    sq_ok.set_str("observeSession", s_mk_cb("ret_prom_st", obs_ok))
+    var p_nr = JsVal.of_object()
+    p_nr.set_str("agents", ag_u.share())
+    p_nr.set_str("sessionQuery", sq_ok.share())
+    p_nr.set_str("workingDirectory", wd_d.share())
+    p_nr.set_str("get", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var rq2 = JsVal.of_object()
+    rq2.set_str("sessionId", JsVal.of_str("s2"))
+    s_save_err(SessionSkillCatalog.create(s_bind_ctx(Context.new(), p_nr)).list(rq2.share(), s_make_signal(false)), res.share(), "noReg")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("obj", flags.share())
+    f2.set_str("key", JsVal.of_str("leaseDisposedOnFail"))
+    var p_lf = JsVal.of_object()
+    p_lf.set_str("agents", ag_u)
+    p_lf.set_str("sessionQuery", sq_ok)
+    p_lf.set_str("workingDirectory", wd_d)
+    p_lf.set_str("get", s_mk_cb("ctx_get_c2_fail", f2))
+    s_save_err(SessionSkillCatalog.create(s_bind_ctx(Context.new(), p_lf)).list(rq2, s_make_signal(false)), res.share(), "listFail")
+    s_flush(24)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("noRegCode", s_gp(s_gp(res.share(), "noReg"), "code"))
+    p2.set_str("listFailCode", s_gp(s_gp(res, "listFail"), "code"))
+    p2.set_str("leaseDisposedOnFail", s_gp(flags, "leaseDisposedOnFail"))
+    s_emit(id, 2, "skill_catalog_registry_errors", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3() void {
+    var id = "case_3_list_metadata_truncate_and_summaries"
+    var s0 = JsVal.of_object()
+    s0.set_str("blank", JsVal.of_bool(true))
+    s0.set_str("lastPromptAt", JsVal.of_null())
+    var ev_asst = JsVal.of_object()
+    ev_asst.set_str("type", JsVal.of_str("assistant/message"))
+    ev_asst.set_str("time", JsVal.of_int(10))
+    var s_same = apply_session_list_metadata(s0.share(), ev_asst)
+
+    var src_u = JsVal.of_object()
+    src_u.set_str("kind", JsVal.of_str("user"))
+    var data_u = JsVal.of_object()
+    data_u.set_str("source", src_u)
+    var ev_u = JsVal.of_object()
+    ev_u.set_str("type", JsVal.of_str("user/message"))
+    ev_u.set_str("time", JsVal.of_int(42))
+    ev_u.set_str("data", data_u)
+    var s_user = apply_session_list_metadata(s0.share(), ev_u)
+
+    var ev_t1 = JsVal.of_object()
+    ev_t1.set_str("type", JsVal.of_str("turn/start"))
+    ev_t1.set_str("time", JsVal.of_int(50))
+    var s_turn = apply_session_list_metadata(s_user.share(), ev_t1)
+    var ev_t2 = JsVal.of_object()
+    ev_t2.set_str("type", JsVal.of_str("turn/start"))
+    ev_t2.set_str("time", JsVal.of_int(60))
+    var s_turn_same = apply_session_list_metadata(s_turn.share(), ev_t2)
+
+    var em_units = List<int>.new()
+    em_units.push(0xD83D)
+    em_units.push(0xDE00)
+    var emoji = utf16_to_str(em_units)
+    var p1 = JsVal.of_object()
+    p1.set_str("sameRefNoop", JsVal.of_bool(s_same.same_ref(s0)))
+    p1.set_str("sameRefTurn", JsVal.of_bool(s_turn_same.same_ref(s_turn)))
+    p1.set_str("userBlank", s_gp(s_user.share(), "blank"))
+    p1.set_str("userLpa", s_gp(s_user, "lastPromptAt"))
+    p1.set_str("turnBlank", s_gp(s_turn, "blank"))
+    p1.set_str("trunc0", JsVal.of_str(truncate_unicode_code_points("abc", 0)))
+    p1.set_str("truncEmoji", JsVal.of_str(truncate_unicode_code_points("a" + emoji.clone() + "b" + emoji + "c", 3)))
+    p1.set_str("truncAscii", JsVal.of_str(truncate_unicode_code_points("hello", 10)))
+    s_emit(id, 1, "metadata_and_truncate", p1)
+
+    var regs = JsVal.of_array()
+    var reg_st = JsVal.of_object()
+    reg_st.set_str("regs", regs.share())
+    reg_st.set_str("hasMetaHandle", JsVal.of_bool(false))
+
+    var lh = JsVal.of_object()
+    lh.set_str("id", JsVal.of_str("live-1"))
+    lh.set_str("createdAt", JsVal.of_int(10))
+    lh.set_str("cwd", JsVal.of_str("/w1"))
+    var live_sess = JsVal.of_object()
+    live_sess.set_str("id", JsVal.of_str("live-1"))
+    live_sess.set_str("header", lh.share())
+    var live_agent = JsVal.of_object()
+    live_agent.set_str("session", live_sess.share())
+    live_agent.set_str("status", JsVal.of_str("running"))
+
+    var ch = JsVal.of_object()
+    ch.set_str("id", JsVal.of_str("cold-1"))
+    ch.set_str("createdAt", JsVal.of_int(100))
+    ch.set_str("cwd", JsVal.of_str("/w2"))
+    ch.set_str("origin", JsVal.of_str("subagent"))
+    ch.set_str("parentSession", JsVal.of_str("live-1"))
+    var cold_rec = JsVal.of_object()
+    cold_rec.set_str("header", ch)
+    cold_rec.set_str("formatStatus", JsVal.of_str("legacy"))
+
+    var hh = JsVal.of_object()
+    hh.set_str("id", JsVal.of_str("hidden-1"))
+    hh.set_str("createdAt", JsVal.of_int(999))
+    var hidden_rec = JsVal.of_object()
+    hidden_rec.set_str("header", hh)
+
+    var live_rec = JsVal.of_object()
+    live_rec.set_str("header", lh)
+    var recs = JsVal.of_array()
+    recs.arr_push(live_rec)
+    recs.arr_push(cold_rec)
+    recs.arr_push(hidden_rec)
+
+    var sp = JsVal.of_object()
+    sp.set_str("register", s_mk_cb("c3_register", reg_st.share()))
+    sp.set_str("summaryKeys", s_mk_cb("c3_summary_keys", JsVal.of_undefined()))
+    sp.set_str("snapshot", s_mk_cb("c3_snapshot", JsVal.of_undefined()))
+    var lim = JsVal.of_object()
+    lim.set_str("maxImageBytes", JsVal.of_int(10))
+    lim.set_str("maxImagesPerMessage", JsVal.of_int(1))
+    lim.set_str("maxMessageImageBytes", JsVal.of_int(10))
+    lim.set_str("maxImagePixels", JsVal.of_int(10))
+    lim.set_str("maxImageDimension", JsVal.of_int(10))
+    var mts = JsVal.of_array()
+    mts.arr_push(JsVal.of_str("image/png"))
+    lim.set_str("mediaTypes", mts)
+    var att = JsVal.of_object()
+    att.set_str("imageLimits", lim)
+    var sessions = JsVal.of_object()
+    sessions.set_str("get", s_mk_cb("c3_get_by_id", live_sess))
+    var agents = JsVal.of_object()
+    agents.set_str("get", s_mk_cb("c3_get_by_id", live_agent))
+    var sq = JsVal.of_object()
+    sq.set_str("listSessions", s_mk_cb("ret_prom_st", recs))
+    var logger = JsVal.of_object()
+    logger.set_str("warn", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var props = JsVal.of_object()
+    props.set_str("sessionProjections", sp)
+    props.set_str("attachments", att)
+    props.set_str("sessions", sessions)
+    props.set_str("agents", agents)
+    props.set_str("sessionQuery", sq)
+    props.set_str("logger", logger)
+    props.set_str("get", s_mk_cb("c3_ctx_get", JsVal.of_undefined()))
+
+    var lst = ApiSessionList.create(s_bind_ctx(Context.new(), props), 50)
+    var res = JsVal.of_object()
+    s_save_ok(lst.initialize(), res.share(), "init")
+    s_flush(16)
+    s_save_ok(lst.list(s_make_signal(false)), res.share(), "rows")
+    s_flush(24)
+    var rows = s_gp(res, "rows")
+    var p2 = JsVal.of_object()
+    p2.set_str("regs", regs)
+    p2.set_str("ids", s_map_prop(rows.share(), "sessionId"))
+    p2.set_str("updatedAts", s_map_prop(rows.share(), "updatedAt"))
+    p2.set_str("running", s_map_prop(rows.share(), "running"))
+    p2.set_str("projKinds", s_map_proj_kind(rows))
+    p2.set_str("hasMetaHandle", s_gp(reg_st, "hasMetaHandle"))
+    s_emit(id, 2, "list_initialize_and_summaries", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4() void {
+    var id = "case_4_list_search_auth_retry_and_errors"
+    var p_bad = JsVal.of_object()
+    p_bad.set_str("get", s_mk_cb("ret_undef", JsVal.of_undefined()))
+    var lst_bad = ApiSessionList.create(s_bind_ctx(Context.new(), p_bad), 50)
+    var res = JsVal.of_object()
+    s_save_err(lst_bad.search("   ", s_make_signal(false)), res.share(), "empty")
+    var nul_u = List<int>.new()
+    nul_u.push(97)
+    nul_u.push(0)
+    nul_u.push(98)
+    s_save_err(lst_bad.search(utf16_to_str(nul_u), s_make_signal(false)), res.share(), "nul")
+    var long_s = ""
+    var li = 0
+    while li < 501 {
+        long_s = long_s + "x"
+        li = li + 1
+    }
+    s_save_err(lst_bad.search(long_s, s_make_signal(false)), res.share(), "long")
+    s_save_err(lst_bad.search("ok", s_make_signal(false)), res.share(), "miss")
+    s_flush(20)
+    var p1 = JsVal.of_object()
+    p1.set_str("emptyCode", s_gp(s_gp(res.share(), "empty"), "code"))
+    p1.set_str("nulCode", s_gp(s_gp(res.share(), "nul"), "code"))
+    p1.set_str("longCode", s_gp(s_gp(res.share(), "long"), "code"))
+    p1.set_str("missCode", s_gp(s_gp(res.share(), "miss"), "code"))
+    s_emit(id, 1, "search_validation_and_missing", p1)
+
+    var vis = JsVal.of_array()
+    var v1 = JsVal.of_object()
+    var vh1 = JsVal.of_object()
+    vh1.set_str("id", JsVal.of_str("s1"))
+    vh1.set_str("cwd", JsVal.of_str("/w1"))
+    v1.set_str("header", vh1)
+    var v2 = JsVal.of_object()
+    var vh2 = JsVal.of_object()
+    vh2.set_str("id", JsVal.of_str("s2"))
+    vh2.set_str("cwd", JsVal.of_str("/w2"))
+    v2.set_str("header", vh2)
+    var v3 = JsVal.of_object()
+    var vh3 = JsVal.of_object()
+    vh3.set_str("id", JsVal.of_str("no-cwd"))
+    v3.set_str("header", vh3)
+    vis.arr_push(v1)
+    vis.arr_push(v2)
+    vis.arr_push(v3)
+
+    var seen_limits = JsVal.of_array()
+    var sst = JsVal.of_object()
+    sst.set_str("step", JsVal.of_int(0))
+    sst.set_str("seenLimits", seen_limits.share())
+    var sq_s = JsVal.of_object()
+    sq_s.set_str("listSessions", s_mk_cb("ret_prom_st", vis))
+    sq_s.set_str("searchSessions", s_mk_cb("c4_search", sst))
+    var p_s = JsVal.of_object()
+    p_s.set_str("get", s_mk_cb("c4_ctx_get", sq_s))
+    s_save_ok(ApiSessionList.create(s_bind_ctx(Context.new(), p_s), 50).search("hello", s_make_signal(false)), res.share(), "found")
+
+    var sq_a = JsVal.of_object()
+    sq_a.set_str("listSessions", s_mk_cb("throw_sqe_aborted", JsVal.of_undefined()))
+    var p_a = JsVal.of_object()
+    p_a.set_str("get", s_mk_cb("c4_ctx_get", sq_a))
+    s_save_err(ApiSessionList.create(s_bind_ctx(Context.new(), p_a), 50).search("hello", s_make_signal(false)), res.share(), "aborted")
+    s_flush(32)
+    var found = s_gp(res.share(), "found")
+    var p2 = JsVal.of_object()
+    p2.set_str("seenLimits", seen_limits)
+    p2.set_str("items", s_gp(found.share(), "items"))
+    p2.set_str("hasMore", s_gp(found, "hasMore"))
+    p2.set_str("abortCode", s_gp(s_gp(res, "aborted"), "code"))
+    s_emit(id, 2, "search_retry_stale_and_abort", p2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
