@@ -1,6 +1,8 @@
 # PLAN-221: `@deepseek-ai/dsh-api-session-controller` Client Manager, Service & Entrypoint
 
-- **状态**: `in_progress`
+- **状态**: `archived`（已完成）
+- **实现提交**: `f90153b`
+- **验证**: `check-source 221` PASS（`symbols=16`）；`compare 221` PASS（`vitest=173/173 auto_cases=4 traces=8 bin_sha256=2f72560871fb76eb`）；全量 `unittest` `4/4 OK`（8/8 变异击杀）；独立复审 `VERDICT: PASS`（`blocking_findings: 0`）。
 - **分组**: `### Desktop 直连关键路径（PLAN-201+）`
 - **上游基线**: `D:/github/deepseek-harness @ 9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Worktree**: `D:/autostack/.wt/musk-221/auto-musk` (`plan-221-dev`)
