@@ -1,0 +1,208 @@
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_command_goal.index.PLUGIN_NAME
+use dsh_command_goal.index.apply
+use dsh_command_goal.index.inject_services
+use dsh_goal.runtime.create_goal_error
+use schemastery.index.js_json_stringify
+
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "register" {
+        st.set_str("registered", sp_arg(args, 0))
+        return register_js_function("unreg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "noop", st: JsVal.of_undefined() })
+    }
+    if op == "goals_get" {
+        return gp(st, "goal")
+    }
+    if op == "goals_create" {
+        var req = sp_arg(args, 1)
+        var g = JsVal.of_object()
+        g.set_str("id", JsVal.of_str("g1"))
+        g.set_str("revision", JsVal.of_int(1))
+        g.set_str("phase", JsVal.of_str("active"))
+        g.set_str("objective", gp(req, "objective"))
+        g.set_str("roundsStarted", JsVal.of_int(0))
+        g.set_str("maxGoalRounds", JsVal.of_int(4))
+        g.set_str("activation", JsVal.of_str("armed"))
+        st.set_str("goal", g.share())
+        return g
+    }
+    if op == "goals_edit" {
+        var g = gp(st.share(), "goal")
+        var req = sp_arg(args, 2)
+        g.set_str("objective", gp(req, "objective"))
+        g.set_str("revision", JsVal.of_int(2))
+        return g
+    }
+    if op == "goals_pause" {
+        var g = gp(st.share(), "goal")
+        g.set_str("phase", JsVal.of_str("paused"))
+        g.set_str("activation", JsVal.of_str("disarmed"))
+        return g
+    }
+    if op == "goals_resume" {
+        var g = gp(st.share(), "goal")
+        g.set_str("phase", JsVal.of_str("active"))
+        g.set_str("activation", JsVal.of_str("armed"))
+        return g
+    }
+    if op == "goals_clear" {
+        st.set_str("goal", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "goals_err_get" {
+        var _e = create_goal_error("conflict", "conflict")
+        return JsVal.of_undefined()
+    }
+    if op == "agent_followup" {
+        gp(st, "followups").arr_push(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_ctx(st JsVal) JsVal {
+    var commands = JsVal.of_object()
+    commands.set_str("register", register_js_function("reg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "register", st: st.share() }))
+    var goals = JsVal.of_object()
+    goals.set_str("get", register_js_function("gg", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_get", st: st.share() }))
+    goals.set_str("create", register_js_function("gc", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_create", st: st.share() }))
+    goals.set_str("edit", register_js_function("ge", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_edit", st: st.share() }))
+    goals.set_str("pause", register_js_function("gp", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_pause", st: st.share() }))
+    goals.set_str("resume", register_js_function("gr", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_resume", st: st.share() }))
+    goals.set_str("clear", register_js_function("gcl", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "goals_clear", st: st.share() }))
+    var ctx = JsVal.of_object()
+    ctx.set_str("commands", commands)
+    ctx.set_str("goals", goals)
+    return ctx
+}
+
+fn invoke_cmd(st JsVal, raw Str, atts JsVal) JsVal {
+    var agent = JsVal.of_object()
+    agent.set_str("followup", register_js_function("fu", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "agent_followup", st: st.share() }))
+    var inv = JsVal.of_object()
+    inv.set_str("rawInput", JsVal.of_str(raw))
+    inv.set_str("attachments", atts)
+    inv.set_str("agent", agent)
+    var reg = gp(st, "registered")
+    var a = List<JsVal>.new()
+    a.push(inv.move)
+    return proxy_apply(gp(reg, "handler"), JsVal.of_undefined(), a)
+}
+
+fn case_1_registration_and_show() void {
+    var st = JsVal.of_object()
+    st.set_str("goal", JsVal.of_undefined())
+    st.set_str("followups", JsVal.of_array())
+    var ctx = make_ctx(st.share())
+    var _disp = apply(ctx)
+    var reg = gp(st.share(), "registered")
+    var show = invoke_cmd(st, "   ", JsVal.of_array())
+    var inj = inject_services()
+    var inj_arr = JsVal.of_array()
+    var i = 0
+    while i < inj.len() { inj_arr.arr_push(JsVal.of_str(inj.get(i).clone())); i = i + 1 }
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_registration_and_show"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("registration_and_show"))
+    tr.set_str("pluginName", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("inject", inj_arr)
+    tr.set_str("defId", gp(reg.share(), "definitionId"))
+    tr.set_str("cmdName", gp(reg, "name"))
+    tr.set_str("showKind", gp(show.share(), "kind"))
+    tr.set_str("showText", gp(show, "text"))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_1_registration_and_show")
+}
+
+fn case_2_create_edit_pause_resume_clear() void {
+    var st = JsVal.of_object()
+    st.set_str("goal", JsVal.of_undefined())
+    st.set_str("followups", JsVal.of_array())
+    var _disp = apply(make_ctx(st.share()))
+    var r_create = invoke_cmd(st.share(), "Ship feature", JsVal.of_array())
+    var r_edit_bad = invoke_cmd(st.share(), "EDIT", JsVal.of_array())
+    var r_edit = invoke_cmd(st.share(), "EDIT   Updated feature", JsVal.of_array())
+    var r_pause = invoke_cmd(st.share(), "pause", JsVal.of_array())
+    var r_resume = invoke_cmd(st.share(), "RESUME", JsVal.of_array())
+    var r_clear = invoke_cmd(st, "clear", JsVal.of_array())
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_create_edit_pause_resume_clear"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("create_edit_pause_resume_clear"))
+    tr.set_str("created", gp(r_create, "text"))
+    tr.set_str("editBadKind", gp(r_edit_bad, "kind"))
+    tr.set_str("edited", gp(r_edit, "text"))
+    tr.set_str("paused", gp(r_pause, "text"))
+    tr.set_str("resumed", gp(r_resume, "text"))
+    tr.set_str("cleared", gp(r_clear, "text"))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_2_create_edit_pause_resume_clear")
+}
+
+fn case_3_attachments_and_missing_goal() void {
+    var st = JsVal.of_object()
+    st.set_str("goal", JsVal.of_undefined())
+    st.set_str("followups", JsVal.of_array())
+    var _disp = apply(make_ctx(st.share()))
+    var att = JsVal.of_object()
+    att.set_str("type", JsVal.of_str("text"))
+    att.set_str("text", JsVal.of_str("spec"))
+    var atts = JsVal.of_array()
+    atts.arr_push(att)
+    var r_att_bad = invoke_cmd(st.share(), "pause", atts.share())
+    var r_miss = invoke_cmd(st.share(), "pause", JsVal.of_array())
+    var r_att_ok = invoke_cmd(st.share(), "With attachment", atts)
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_attachments_and_missing_goal"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("attachments_and_missing_goal"))
+    tr.set_str("attBadKind", gp(r_att_bad.share(), "kind"))
+    tr.set_str("attBadText", gp(r_att_bad, "text"))
+    tr.set_str("missKind", gp(r_miss.share(), "kind"))
+    tr.set_str("missText", gp(r_miss, "text"))
+    tr.set_str("attOkKind", gp(r_att_ok, "kind"))
+    tr.set_str("followupCount", JsVal.of_int(gp(st, "followups").arr_len()))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_3_attachments_and_missing_goal")
+}
+
+fn main() void {
+    case_1_registration_and_show()
+    case_2_create_edit_pause_resume_clear()
+    case_3_attachments_and_missing_goal()
+    print("ALL_SPEC_PASS|3")
+}
