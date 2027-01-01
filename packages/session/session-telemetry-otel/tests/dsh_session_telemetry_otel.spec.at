@@ -1,0 +1,299 @@
+// Behavioral parity spec for PLAN-260 (`@deepseek-ai/dsh-session-telemetry-otel`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_anonymous_user_id.index.anonymous_user_id_reset_all
+use dsh_anonymous_user_id.index.anonymous_user_id_set_default_env
+use dsh_session_telemetry_otel.index.DEFAULT_SHUTDOWN_TIMEOUT_MILLIS
+use dsh_session_telemetry_otel.index.DEFAULT_TELEMETRY_MODE
+use dsh_session_telemetry_otel.index.SEVERITY_ERROR
+use dsh_session_telemetry_otel.index.SEVERITY_INFO
+use dsh_session_telemetry_otel.index.SEVERITY_WARN
+use dsh_session_telemetry_otel.index.inject_services
+use dsh_session_telemetry_otel.index.is_feedback
+use dsh_session_telemetry_otel.index.otel_session_backend_create
+use dsh_session_telemetry_otel.index.resolve_mode
+use dsh_session_telemetry_otel.index.severity_number_for
+use dsh_session_telemetry_otel.index.sharing_status_for
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn provide_svc(ctx_js JsVal, svc_name Str, svc_val JsVal) void {
+    var pf = gp(ctx_js.share(), "provide")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(svc_name))
+    a.push(svc_val)
+    var _r = proxy_apply(pf, ctx_js, a)
+}
+
+fn sp_dispatch(kind Str, data JsVal, args List<JsVal>) JsVal {
+    if kind == "noop" {
+        return JsVal.of_undefined()
+    }
+    if kind == "create_rep" {
+        var opts = args.get(0).share()
+        var box = gp(data, "optsBox")
+        box.arr_push(opts)
+        var rep = JsVal.of_object()
+        rep.set_str("reportSessionLog", register_js_function("reportSessionLog", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "noop", data: JsVal.of_object() }))
+        rep.set_str("shutdown", register_js_function("shutdown", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "ret_resolved", data: JsVal.of_object() }))
+        rep.set_str("stopPending", register_js_function("stopPending", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "noop", data: JsVal.of_object() }))
+        return rep
+    }
+    if kind == "ret_resolved" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub kind Str
+    pub data JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.kind.clone(), .data.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { kind: .kind.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn make_mock_otel(opts_box JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("optsBox", opts_box)
+    var otel = JsVal.of_object()
+    otel.set_str("createSessionLogReporter", register_js_function("createSessionLogReporter", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "create_rep", data: d }))
+    return otel
+}
+
+fn case_1_constants_and_modes() void {
+    var inj = inject_services()
+    var bad_mode = false
+    try {
+        var _r = resolve_mode(JsVal.of_str("ALL"))
+    } catch m {
+        bad_mode = str_contains(err_msg(take_thrown_val(m)), "unsupported mode")
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("defaultMode", JsVal.of_str(DEFAULT_TELEMETRY_MODE))
+    f1.set_str("defaultTimeout", JsVal.of_int(DEFAULT_SHUTDOWN_TIMEOUT_MILLIS))
+    f1.set_str("injectLen", JsVal.of_int(inj.len()))
+    f1.set_str("inject0", JsVal.of_str(inj.get(0).clone()))
+    f1.set_str("inject1", JsVal.of_str(inj.get(1).clone()))
+    emit("case_1_constants_and_modes", 1, "constants", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("fbStatus", JsVal.of_str(sharing_status_for("FEEDBACK_ONLY")))
+    f2.set_str("disStatus", JsVal.of_str(sharing_status_for("DISABLED")))
+    f2.set_str("badMode", JsVal.of_bool(bad_mode))
+    f2.set_str("sevInfo", JsVal.of_int(severity_number_for("info")))
+    f2.set_str("sevWarn", JsVal.of_int(severity_number_for("warn")))
+    f2.set_str("sevError", JsVal.of_int(severity_number_for("error")))
+    emit("case_1_constants_and_modes", 2, "modes_and_severity", f2)
+    print("CASE_PASS|case_1_constants_and_modes")
+}
+
+fn case_2_validation_errors() void {
+    var missing_url = false
+    try {
+        var c = Context.new()
+        var _b = otel_session_backend_create(c, JsVal.of_object())
+    } catch m {
+        missing_url = str_contains(err_msg(take_thrown_val(m)), "exporter.url is required")
+    }
+
+    var bad_url = false
+    try {
+        var c = Context.new()
+        var cfg = JsVal.of_object()
+        var exp = JsVal.of_object()
+        exp.set_str("url", JsVal.of_str("not-a-url"))
+        cfg.set_str("exporter", exp)
+        var _b = otel_session_backend_create(c, cfg)
+    } catch m {
+        bad_url = str_contains(err_msg(take_thrown_val(m)), "is not a valid URL")
+    }
+
+    var bad_scheme = false
+    try {
+        var c = Context.new()
+        var cfg = JsVal.of_object()
+        var exp = JsVal.of_object()
+        exp.set_str("url", JsVal.of_str("ftp://example.com/v1/logs"))
+        cfg.set_str("exporter", exp)
+        var _b = otel_session_backend_create(c, cfg)
+    } catch m {
+        bad_scheme = str_contains(err_msg(take_thrown_val(m)), "must be http(s)")
+    }
+
+    var bad_batch = false
+    try {
+        var c = Context.new()
+        var cfg = JsVal.of_object()
+        var exp = JsVal.of_object()
+        exp.set_str("url", JsVal.of_str("http://127.0.0.1:4318/v1/logs"))
+        cfg.set_str("exporter", exp)
+        var proc = JsVal.of_object()
+        proc.set_str("maxExportBatchSize", JsVal.of_int(0))
+        cfg.set_str("processor", proc)
+        var _b = otel_session_backend_create(c, cfg)
+    } catch m {
+        bad_batch = str_contains(err_msg(take_thrown_val(m)), "maxExportBatchSize must be a positive integer")
+    }
+
+    var bad_timeout = false
+    try {
+        var c = Context.new()
+        var cfg = JsVal.of_object()
+        var exp = JsVal.of_object()
+        exp.set_str("url", JsVal.of_str("http://127.0.0.1:4318/v1/logs"))
+        cfg.set_str("exporter", exp)
+        cfg.set_str("shutdownTimeoutMillis", JsVal.of_int(0))
+        var _b = otel_session_backend_create(c, cfg)
+    } catch m {
+        bad_timeout = str_contains(err_msg(take_thrown_val(m)), "shutdownTimeoutMillis must be a positive finite number")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("missingUrl", JsVal.of_bool(missing_url))
+    f1.set_str("badUrl", JsVal.of_bool(bad_url))
+    f1.set_str("badScheme", JsVal.of_bool(bad_scheme))
+    emit("case_2_validation_errors", 1, "url_errors", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badBatch", JsVal.of_bool(bad_batch))
+    f2.set_str("badTimeout", JsVal.of_bool(bad_timeout))
+    emit("case_2_validation_errors", 2, "numeric_errors", f2)
+    print("CASE_PASS|case_2_validation_errors")
+}
+
+fn case_3_disabled_and_feedback_filter() void {
+    anonymous_user_id_reset_all()
+    var env = JsVal.of_object()
+    env.set_str("DSH_HOME", JsVal.of_str("/tmp/dsh-260-home"))
+    anonymous_user_id_set_default_env(env)
+
+    var ctx_dis = Context.new()
+    var dcfg = JsVal.of_object()
+    dcfg.set_str("mode", JsVal.of_str("DISABLED"))
+    var dis_backend = otel_session_backend_create(ctx_dis, dcfg)
+    var dis_sharing_v = gp(dis_backend, "sharing")
+    var dis_sharing = ""
+    if dis_sharing_v.tag() == TAG_STR { dis_sharing = dis_sharing_v.as_str() }
+
+    var ctx_on = Context.new()
+    var opts_box = JsVal.of_array()
+    provide_svc(ctx_on.js_val.share(), "otel", make_mock_otel(opts_box.share()))
+    var on_cfg = JsVal.of_object()
+    var on_exp = JsVal.of_object()
+    on_exp.set_str("url", JsVal.of_str("https://collector.example.com/v1/logs"))
+    on_cfg.set_str("exporter", on_exp)
+    var on_backend = otel_session_backend_create(ctx_on, on_cfg)
+    var on_sharing_v = gp(on_backend, "sharing")
+    var on_sharing = ""
+    if on_sharing_v.tag() == TAG_STR { on_sharing = on_sharing_v.as_str() }
+    var rep_created = opts_box.arr_len()
+    var scope_name_v = JsVal.of_undefined()
+    if rep_created > 0 {
+        scope_name_v = gp(gp(opts_box.arr_get(0), "scope"), "name")
+    }
+    var scope_name = ""
+    if scope_name_v.tag() == TAG_STR { scope_name = scope_name_v.as_str() }
+
+    var sess = JsVal.of_object()
+    sess.set_str("id", JsVal.of_str("s1"))
+    sess.set_str("inheritedEventCount", JsVal.of_int(2))
+    var ev_inh = JsVal.of_object()
+    ev_inh.set_str("seq", JsVal.of_int(1))
+    ev_inh.set_str("type", JsVal.of_str("feedback/record"))
+    var ev_rec = JsVal.of_object()
+    ev_rec.set_str("seq", JsVal.of_int(2))
+    ev_rec.set_str("type", JsVal.of_str("feedback/record"))
+    var ev_other_msg = JsVal.of_object()
+    ev_other_msg.set_str("seq", JsVal.of_int(3))
+    ev_other_msg.set_str("type", JsVal.of_str("feedback/message-put"))
+    var od = JsVal.of_object()
+    od.set_str("sessionId", JsVal.of_str("other"))
+    ev_other_msg.set_str("data", od)
+    var ev_own_msg = JsVal.of_object()
+    ev_own_msg.set_str("seq", JsVal.of_int(4))
+    ev_own_msg.set_str("type", JsVal.of_str("feedback/message-put"))
+    var md = JsVal.of_object()
+    md.set_str("sessionId", JsVal.of_str("s1"))
+    ev_own_msg.set_str("data", md)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("disSharing", JsVal.of_str(dis_sharing))
+    f1.set_str("onSharing", JsVal.of_str(on_sharing))
+    f1.set_str("repCreated", JsVal.of_int(rep_created))
+    f1.set_str("scopeName", JsVal.of_str(scope_name))
+    emit("case_3_disabled_and_feedback_filter", 1, "backends", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("inhAllowed", JsVal.of_bool(is_feedback(sess.share(), ev_inh)))
+    f2.set_str("recAllowed", JsVal.of_bool(is_feedback(sess.share(), ev_rec)))
+    f2.set_str("otherMsgAllowed", JsVal.of_bool(is_feedback(sess.share(), ev_other_msg)))
+    f2.set_str("ownMsgAllowed", JsVal.of_bool(is_feedback(sess, ev_own_msg)))
+    emit("case_3_disabled_and_feedback_filter", 2, "feedback_filter", f2)
+    print("CASE_PASS|case_3_disabled_and_feedback_filter")
+}
+
+fn main() {
+    case_1_constants_and_modes()
+    case_2_validation_errors()
+    case_3_disabled_and_feedback_filter()
+    print("ALL_SPEC_PASS|3")
+}

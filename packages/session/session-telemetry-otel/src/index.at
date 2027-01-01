@@ -1,0 +1,637 @@
+// Pure Auto `@deepseek-ai/dsh-session-telemetry-otel` mirrored from
+// `packages/session/session-telemetry-otel/src/index.ts`
+// (blob 1e5dc258b84dbaa625c4ffeb912a1712211489be) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.misc.js_strict_equal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use dsh_llm.index.app_identity
+use dsh_anonymous_user_id.index.get_or_create_anonymous_user_id
+use dsh_session_telemetry.index.SessionTelemetryCoordinator
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default session-sharing policy for schema and direct construction.
+pub const DEFAULT_TELEMETRY_MODE Str = "FEEDBACK_ONLY"
+
+/// Default outer allowance for the SDK's complete shutdown sequence (ms).
+pub const DEFAULT_SHUTDOWN_TIMEOUT_MILLIS int = 3000
+
+/// Node timer delay upper bound (runtime protocol limit).
+pub const MAX_TIMER_DELAY_MILLIS int = 2147483647
+
+pub const DISABLED_FEEDBACK_WARNING Str = "OpenTelemetry session upload is DISABLED; this feedback is not uploaded through OpenTelemetry"
+pub const NON_CANONICAL_EVENT_WARNING Str = "session telemetry ignored an event absent from the canonical session log"
+
+/// OTel `SeverityNumber` mappings from `@opentelemetry/api-logs`.
+pub const SEVERITY_INFO int = 9
+pub const SEVERITY_WARN int = 13
+pub const SEVERITY_ERROR int = 17
+
+/// Cordis plugin inject services.
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("sessions")
+    out.push("otel")
+    return out
+}
+
+/// Type marker for `SessionTelemetryMode`.
+pub type SessionTelemetryMode {
+    pub raw Str
+}
+
+/// Type marker for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Type marker for `OpenTelemetrySessionBackend`.
+pub type OpenTelemetrySessionBackend {
+    pub js_val JsVal
+}
+
+/// Optional host seam for `createRequire('../package.json').version` and shutdown timers.
+var _sto_host_box List<JsVal> = List<JsVal>.new()
+
+pub fn set_session_telemetry_otel_host(host JsVal) void {
+    _sto_host_box.clear()
+    _sto_host_box.push(host.share())
+}
+
+pub fn reset_session_telemetry_otel_host() void {
+    _sto_host_box.clear()
+}
+
+fn sto_get_host() JsVal {
+    if _sto_host_box.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return _sto_host_box.get(0).share()
+}
+
+fn sto_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sto_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sto_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn sto_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sto_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sto_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg, ""))
+}
+
+/// Build the `SessionTelemetryMode` enum object.
+pub fn session_telemetry_mode_enum() JsVal {
+    var e = JsVal.of_object()
+    e.set_str("FEEDBACK_ONLY", JsVal.of_str("FEEDBACK_ONLY"))
+    e.set_str("DISABLED", JsVal.of_str("DISABLED"))
+    return e
+}
+
+/// Build Config schema metadata.
+pub fn config_schema() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("kind", JsVal.of_str("object"))
+    var fields = JsVal.of_object()
+    var mode_s = JsVal.of_object()
+    mode_s.set_str("kind", JsVal.of_str("union"))
+    var modes = JsVal.of_array()
+    modes.arr_push(JsVal.of_str("FEEDBACK_ONLY"))
+    modes.arr_push(JsVal.of_str("DISABLED"))
+    mode_s.set_str("values", modes)
+    mode_s.set_str("default", JsVal.of_str(DEFAULT_TELEMETRY_MODE))
+    fields.set_str("mode", mode_s)
+    var tm = JsVal.of_object()
+    tm.set_str("kind", JsVal.of_str("number"))
+    fields.set_str("shutdownTimeoutMillis", tm)
+    var mrb = JsVal.of_object()
+    mrb.set_str("kind", JsVal.of_str("number"))
+    mrb.set_str("min", JsVal.of_int(1))
+    mrb.set_str("max", JsVal.of_int(4000000))
+    fields.set_str("maxRequestBytes", mrb)
+    s.set_str("fields", fields)
+    return s
+}
+
+/// Resolve and validate `SessionTelemetryMode`.
+pub fn resolve_mode(mode_v JsVal) Str {
+    var resolved = DEFAULT_TELEMETRY_MODE
+    if mode_v.tag() != TAG_UNDEF && mode_v.tag() != TAG_NULL {
+        if mode_v.tag() == TAG_STR {
+            resolved = mode_v.as_str()
+        } else {
+            sto_throw("session-telemetry-otel: unsupported mode " + js_json_stringify(mode_v))
+            return ""
+        }
+    }
+    if resolved == "FEEDBACK_ONLY" || resolved == "DISABLED" {
+        return resolved
+    }
+    sto_throw("session-telemetry-otel: unsupported mode " + js_json_stringify(JsVal.of_str(resolved)))
+    return ""
+}
+
+/// Map `SessionTelemetryMode` onto the backend-independent sharing vocabulary.
+pub fn sharing_status_for(mode Str) Str {
+    if mode == "FEEDBACK_ONLY" { return "feedback-only" }
+    if mode == "DISABLED" { return "disabled" }
+    sto_throw("session-telemetry-otel: unsupported mode " + js_json_stringify(JsVal.of_str(mode)))
+    return ""
+}
+
+/// Map severity string onto OTel `SeverityNumber`.
+pub fn severity_number_for(sev Str) int {
+    if sev == "info" { return SEVERITY_INFO }
+    if sev == "warn" { return SEVERITY_WARN }
+    if sev == "error" { return SEVERITY_ERROR }
+    return 0
+}
+
+/// Check whether `event` is explicit feedback owned by `session` (fork seeds excluded).
+pub fn is_feedback(session JsVal, ev JsVal) bool {
+    var seq_v = sto_gp(ev.share(), "seq")
+    var inh_v = sto_gp(session.share(), "inheritedEventCount")
+    var seq = 0
+    var inh = 0
+    if seq_v.tag() == TAG_INT { seq = seq_v.as_int() }
+    if inh_v.tag() == TAG_INT { inh = inh_v.as_int() }
+    if seq < inh {
+        return false
+    }
+    var ev_type_v = sto_gp(ev.share(), "type")
+    if ev_type_v.tag() != TAG_STR {
+        return false
+    }
+    var ev_type = ev_type_v.as_str()
+    if ev_type == "feedback/record" {
+        return true
+    }
+    if ev_type == "feedback/message-put" || ev_type == "feedback/message-delete" {
+        var data = sto_gp(ev, "data")
+        var ev_sid = sto_gp(data, "sessionId")
+        var sid = sto_gp(session, "id")
+        return js_strict_equal(ev_sid, sid)
+    }
+    return false
+}
+
+fn sto_extract_scheme(url Str) Str {
+    var i = 0
+    while i < url.len() {
+        var ch = url.slice(i, i + 1).to(Str)
+        if ch == ":" {
+            if i == 0 { return "" }
+            return url.slice(0, i + 1).to(Str)
+        }
+        var cp = url.char_at(i).to_codepoint()
+        var is_alpha = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+        var is_num = cp >= 48 && cp <= 57
+        var is_extra = cp == 43 || cp == 45 || cp == 46
+        if i == 0 && !is_alpha { return "" }
+        if i > 0 && !is_alpha && !is_num && !is_extra { return "" }
+        i = i + 1
+    }
+    return ""
+}
+
+fn sto_ascii_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sto_validate_exporter_url(url Str) void {
+    var scheme = sto_ascii_lower(sto_extract_scheme(url.clone()))
+    if scheme.len() == 0 {
+        sto_throw("session-telemetry-otel: exporter.url is not a valid URL: " + js_json_stringify(JsVal.of_str(url)))
+    }
+    // Check basic authority presence for http(s)
+    if scheme == "http:" || scheme == "https:" {
+        var sl = scheme.len()
+        if url.len() < sl + 3 || url.slice(sl, sl + 2).to(Str) != "//" {
+            sto_throw("session-telemetry-otel: exporter.url is not a valid URL: " + js_json_stringify(JsVal.of_str(url)))
+        }
+        var rest = url.slice(sl + 2, url.len()).to(Str)
+        if rest.len() == 0 || rest.slice(0, 1).to(Str) == "/" || rest.slice(0, 1).to(Str) == "?" || rest.slice(0, 1).to(Str) == "#" {
+            sto_throw("session-telemetry-otel: exporter.url is not a valid URL: " + js_json_stringify(JsVal.of_str(url)))
+        }
+    } else {
+        sto_throw("session-telemetry-otel: exporter.url must be http(s), got " + scheme)
+    }
+}
+
+fn sto_is_pos_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() >= 1
+    }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if (f - f) != 0.0d { return false }
+        var iv = f.to(i64)
+        return iv.to(f64) == f && iv >= 1
+    }
+    return false
+}
+
+fn sto_is_valid_shutdown_timeout(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        var n = v.as_int()
+        return n > 0 && n <= MAX_TIMER_DELAY_MILLIS
+    }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if (f - f) != 0.0d { return false }
+        return f > 0.0d && f <= MAX_TIMER_DELAY_MILLIS.to(f64)
+    }
+    return false
+}
+
+fn sto_val_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    if v.tag() == TAG_INT { return v.as_int().to(Str) }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(Str) }
+    if v.tag() == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if v.tag() == TAG_NULL { return "null" }
+    if v.tag() == TAG_UNDEF { return "undefined" }
+    return js_json_stringify(v)
+}
+
+fn sto_copy_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return out
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), src.get_prop(JsKey.str(k)))
+        i = i + 1
+    }
+    return out
+}
+
+fn sto_pkg_version() Str {
+    var host = sto_get_host()
+    if host.tag() == TAG_OBJECT {
+        var v = sto_gp(host, "packageVersion")
+        if v.tag() == TAG_STR {
+            return v.as_str()
+        }
+    }
+    return "0.2.2-rc.5"
+}
+
+fn sto_dispatch(op Str, data JsVal, args List<JsVal>) JsVal {
+    if op == "stoWarn" {
+        var ctx_js = sto_gp(data, "ctx")
+        var logger = sto_gp(ctx_js, "logger")
+        var warn_fn = sto_gp(logger.share(), "warn")
+        if warn_fn.tag() == TAG_FUNC {
+            var _r = sto_call_2(warn_fn, logger, sto_arg(args, 0), sto_arg(args, 1))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stoDisabledEvent" {
+        var ctx_js = sto_gp(data, "ctx")
+        var session = sto_arg(args, 0)
+        var ev = sto_arg(args, 1)
+        if is_feedback(session, ev) {
+            var logger = sto_gp(ctx_js, "logger")
+            var warn_fn = sto_gp(logger.share(), "warn")
+            if warn_fn.tag() == TAG_FUNC {
+                var _r = sto_call_1(warn_fn, logger, JsVal.of_str(DISABLED_FEEDBACK_WARNING))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stoSinkEmit" {
+        var ctx_js = sto_gp(data.share(), "ctx")
+        var reporter = sto_gp(data, "reporter")
+        var record = sto_arg(args, 0)
+        var src_ev = sto_gp(record.share(), "sourceEvent")
+        if src_ev.tag() == TAG_UNDEF || src_ev.tag() == TAG_NULL {
+            var logger = sto_gp(ctx_js, "logger")
+            var warn_fn = sto_gp(logger.share(), "warn")
+            if warn_fn.tag() == TAG_FUNC {
+                var _r = sto_call_1(warn_fn, logger, JsVal.of_str("Session log record withheld: redaction removed sourceEvent"))
+            }
+            return JsVal.of_undefined()
+        }
+        var env_copy = sto_copy_obj(sto_gp(src_ev.share(), "envelope"))
+        env_copy.set_str("data", sto_gp(record.share(), "body"))
+        var sev_v = sto_gp(record.share(), "severity")
+        var sev_s = ""
+        if sev_v.tag() == TAG_STR { sev_s = sev_v.as_str() }
+        var payload = JsVal.of_object()
+        payload.set_str("sessionId", sto_gp(src_ev, "sessionId"))
+        payload.set_str("event", env_copy)
+        payload.set_str("severityNumber", JsVal.of_int(severity_number_for(sev_s)))
+        payload.set_str("attributes", sto_gp(record, "attributes"))
+        var rep_fn = sto_gp(reporter.share(), "reportSessionLog")
+        if rep_fn.tag() == TAG_FUNC {
+            var _r = sto_call_1(rep_fn, reporter, payload)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stoSinkShutdown" {
+        return sto_shutdown(data)
+    }
+    if op == "stoEmit" {
+        return JsVal.of_undefined()
+    }
+    if op == "stoShutdown" {
+        return sto_shutdown(data)
+    }
+    if op == "stoSessionEvent" {
+        var ctx_js = sto_gp(data.share(), "ctx")
+        var coord = sto_gp(data, "coordinator")
+        var session = sto_arg(args, 0)
+        var ev = sto_arg(args, 1)
+        if !(is_feedback(session.share(), ev.share())) {
+            return JsVal.of_undefined()
+        }
+        var seq_v = sto_gp(ev.share(), "seq")
+        var ev_at_fn = sto_gp(session.share(), "eventAt")
+        var canonical = JsVal.of_undefined()
+        if ev_at_fn.tag() == TAG_FUNC {
+            canonical = sto_call_1(ev_at_fn, session.share(), seq_v.share())
+        }
+        if !(js_strict_equal(canonical, ev)) {
+            var logger = sto_gp(ctx_js, "logger")
+            var warn_fn = sto_gp(logger.share(), "warn")
+            if warn_fn.tag() == TAG_FUNC {
+                var _r = sto_call_1(warn_fn, logger, JsVal.of_str(NON_CANONICAL_EVENT_WARNING))
+            }
+            return JsVal.of_undefined()
+        }
+        var cap_fn = sto_gp(coord.share(), "captureSession")
+        if cap_fn.tag() == TAG_FUNC {
+            var _r = sto_call_2(cap_fn, coord, session, seq_v)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stoTimeoutFire" {
+        var prov = sto_gp(data.share(), "provider")
+        var reject_fn = sto_gp(data.share(), "reject")
+        var ms = sto_gp(data, "timeoutMs").as_int()
+        var stop_fn = sto_gp(prov.share(), "stopPending")
+        if stop_fn.tag() == TAG_FUNC {
+            var _r = sto_call_0(stop_fn, prov)
+        }
+        var err = new_error_with_stack("session-telemetry-otel: provider shutdown exceeded " + ms.to(Str) + "ms", "")
+        var _rj = sto_call_1(reject_fn, JsVal.of_undefined(), err)
+        return JsVal.of_undefined()
+    }
+    if op == "stoRaceOk" {
+        var rfn = sto_gp(data, "resolve")
+        var _r = sto_call_1(rfn, JsVal.of_undefined(), sto_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "stoRaceErr" {
+        var rfn = sto_gp(data, "reject")
+        var _r = sto_call_1(rfn, JsVal.of_undefined(), sto_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "stoClearTimer" {
+        var timer = sto_gp(data.share(), "timer")
+        var clear_fn = sto_gp(data, "clearTimeout")
+        if clear_fn.tag() == TAG_FUNC && timer.tag() != TAG_UNDEF {
+            var _r = sto_call_1(clear_fn, JsVal.of_undefined(), timer)
+        }
+        return sto_arg(args, 0)
+    }
+    if op == "stoClearTimerErr" {
+        var timer = sto_gp(data.share(), "timer")
+        var clear_fn = sto_gp(data, "clearTimeout")
+        if clear_fn.tag() == TAG_FUNC && timer.tag() != TAG_UNDEF {
+            var _r = sto_call_1(clear_fn, JsVal.of_undefined(), timer)
+        }
+        throw_js_val(sto_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type StoCb as JsCallable {
+    pub op Str
+    pub data JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sto_dispatch(.op.clone(), .data.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StoCb { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn sto_mk_fn(op Str, data JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), StoCb { op: op, data: data })
+}
+
+fn sto_shutdown(st JsVal) JsVal {
+    var prov = sto_gp(st.share(), "provider")
+    if prov.tag() == TAG_UNDEF || prov.tag() == TAG_NULL {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var sh_fn = sto_gp(prov.share(), "shutdown")
+    var prov_p = sto_call_0(sh_fn, prov.share())
+    var ms = sto_gp(st, "shutdownTimeoutMillis").as_int()
+    var host = sto_get_host()
+    if host.tag() != TAG_OBJECT {
+        return prov_p
+    }
+    var set_t = sto_gp(host.share(), "setTimeout")
+    var clear_t = sto_gp(host, "clearTimeout")
+    if set_t.tag() != TAG_FUNC {
+        return prov_p
+    }
+    var pwr = promise_with_resolvers()
+    var d_p = sto_gp(pwr.share(), "promise")
+    var rej = sto_gp(pwr, "reject")
+    var fbox = JsVal.of_object()
+    fbox.set_str("provider", prov)
+    fbox.set_str("reject", rej)
+    fbox.set_str("timeoutMs", JsVal.of_int(ms))
+    var timer = sto_call_2(set_t, JsVal.of_undefined(), sto_mk_fn("stoTimeoutFire", fbox), JsVal.of_int(ms))
+    var race_pwr = promise_with_resolvers()
+    var raced = sto_gp(race_pwr.share(), "promise")
+    var r_ok = sto_mk_fn("stoRaceOk", race_pwr.share())
+    var r_err = sto_mk_fn("stoRaceErr", race_pwr)
+    var _rp1 = promise_then(prov_p, r_ok.share(), r_err.share())
+    var _rp2 = promise_then(d_p, r_ok, r_err)
+    var cbox = JsVal.of_object()
+    cbox.set_str("timer", timer)
+    cbox.set_str("clearTimeout", clear_t)
+    return promise_then(raced, sto_mk_fn("stoClearTimer", cbox.share()), sto_mk_fn("stoClearTimerErr", cbox))
+}
+
+/// Construct and mount `OpenTelemetrySessionBackend` on `ctx` (`sessionTelemetry`).
+pub fn otel_session_backend_create(ctx Context, config JsVal) JsVal {
+    var mode = resolve_mode(sto_gp(config.share(), "mode"))
+    var ctx_js = ctx.js_val.share()
+    var inst = Service.construct(JsVal.of_object(), ctx, JsVal.of_str("sessionTelemetry"))
+    var sharing = sharing_status_for(mode.clone())
+    inst.set_str("sharing", JsVal.of_str(sharing))
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("provider", JsVal.of_undefined())
+    st.set_str("shutdownTimeoutMillis", JsVal.of_int(DEFAULT_SHUTDOWN_TIMEOUT_MILLIS))
+
+    inst.set_str("emit", sto_mk_fn("stoEmit", st.share()))
+    inst.set_str("shutdown", sto_mk_fn("stoShutdown", st.share()))
+
+    if mode == "DISABLED" {
+        var on_fn = sto_gp(ctx_js.share(), "on")
+        if on_fn.tag() == TAG_FUNC {
+            var dbox = JsVal.of_object()
+            dbox.set_str("ctx", ctx_js)
+            var _un = sto_call_2(on_fn, ctx_js, JsVal.of_str("session/event"), sto_mk_fn("stoDisabledEvent", dbox))
+        }
+        return inst
+    }
+
+    var exporter = sto_gp(config.share(), "exporter")
+    var url_v = sto_gp(exporter.share(), "url")
+    if url_v.tag() != TAG_STR || url_v.as_str().len() == 0 {
+        sto_throw("session-telemetry-otel: exporter.url is required (the full OTLP logs endpoint)")
+    }
+    var url = url_v.as_str()
+    sto_validate_exporter_url(url.clone())
+
+    var processor = sto_gp(config.share(), "processor")
+    var batch_v = sto_gp(processor.share(), "maxExportBatchSize")
+    if batch_v.tag() != TAG_UNDEF && !(sto_is_pos_int(batch_v.share())) {
+        sto_throw("session-telemetry-otel: processor.maxExportBatchSize must be a positive integer, got " + sto_val_str(batch_v))
+    }
+
+    var timeout_v = sto_gp(config.share(), "shutdownTimeoutMillis")
+    var timeout_ms = DEFAULT_SHUTDOWN_TIMEOUT_MILLIS
+    if timeout_v.tag() != TAG_UNDEF {
+        if !(sto_is_valid_shutdown_timeout(timeout_v.share())) {
+            sto_throw("session-telemetry-otel: shutdownTimeoutMillis must be a positive finite number no greater than " + MAX_TIMER_DELAY_MILLIS.to(Str) + ", got " + sto_val_str(timeout_v))
+        }
+        if timeout_v.tag() == TAG_INT {
+            timeout_ms = timeout_v.as_int()
+        } else {
+            timeout_ms = timeout_v.as_f64().to(i64).to(int)
+        }
+    }
+    st.set_str("shutdownTimeoutMillis", JsVal.of_int(timeout_ms))
+
+    var otel_svc = sto_gp(ctx_js.share(), "otel")
+    var create_rep = sto_gp(otel_svc.share(), "createSessionLogReporter")
+    var rep_opts = JsVal.of_object()
+    var scope = JsVal.of_object()
+    scope.set_str("name", JsVal.of_str("@deepseek-ai/dsh-session-telemetry-otel"))
+    scope.set_str("version", JsVal.of_str(sto_pkg_version()))
+    rep_opts.set_str("scope", scope)
+    var exp_copy = sto_copy_obj(exporter)
+    exp_copy.set_str("url", JsVal.of_str(url))
+    rep_opts.set_str("exporter", exp_copy)
+    if processor.tag() != TAG_UNDEF {
+        rep_opts.set_str("processor", processor)
+    }
+    var mrb = sto_gp(config, "maxRequestBytes")
+    if mrb.tag() != TAG_UNDEF {
+        rep_opts.set_str("maxRequestBytes", mrb)
+    }
+    var id_obj = app_identity()
+    var res_attrs = JsVal.of_object()
+    res_attrs.set_str("service.name", sto_gp(id_obj.share(), "product"))
+    res_attrs.set_str("service.version", sto_gp(id_obj, "version"))
+    res_attrs.set_str("user.id", JsVal.of_str(get_or_create_anonymous_user_id(JsVal.of_undefined())))
+    rep_opts.set_str("resourceAttributes", res_attrs)
+    var wbox = JsVal.of_object()
+    wbox.set_str("ctx", ctx_js.share())
+    rep_opts.set_str("onFailure", sto_mk_fn("stoWarn", wbox))
+
+    var reporter = JsVal.of_undefined()
+    if create_rep.tag() == TAG_FUNC {
+        reporter = sto_call_1(create_rep, otel_svc, rep_opts)
+    }
+    st.set_str("provider", reporter.share())
+
+    var sink_box = JsVal.of_object()
+    sink_box.set_str("ctx", ctx_js.share())
+    sink_box.set_str("reporter", reporter)
+    var sink = JsVal.of_object()
+    sink.set_str("emit", sto_mk_fn("stoSinkEmit", sink_box))
+    sink.set_str("shutdown", sto_mk_fn("stoSinkShutdown", st.share()))
+
+    var coord_opts = JsVal.of_object()
+    coord_opts.set_str("capture", JsVal.of_str("on-demand"))
+    coord_opts.set_str("includeHistory", JsVal.of_bool(true))
+    var coord = SessionTelemetryCoordinator.create(ctx_js.share(), sink, coord_opts)
+
+    var on_fn2 = sto_gp(ctx_js.share(), "on")
+    if on_fn2.tag() == TAG_FUNC {
+        var ebox = JsVal.of_object()
+        ebox.set_str("ctx", ctx_js.share())
+        ebox.set_str("coordinator", coord.js_val)
+        var _un2 = sto_call_2(on_fn2, ctx_js, JsVal.of_str("session/event"), sto_mk_fn("stoSessionEvent", ebox))
+    }
+    return inst
+}
