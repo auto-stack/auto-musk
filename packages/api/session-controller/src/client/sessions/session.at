@@ -1,0 +1,2016 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/sessions/session` mirrored from
+// `packages/api/session-controller/src/client/sessions/session.ts`
+// (blob 60194de5eb5bed57fb2d4ba10032678b77b4eaea) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host globals (`Date.now`, `requestAnimationFrame`/`setTimeout`, `console.error`)
+// are exposed via injectable pure-Auto seams with deterministic defaults,
+// documented in `upstream/maps/packages/api/session-controller/src/client/sessions/session.toml` `[gaps]`.
+
+use cosmokit.index.Binary
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.time.current_now_ms
+use cordis.index.JsCallable
+use cordis.index.enqueue_microtask
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use util_crypto.index.random_uuid
+use dsh_session.types.session_log_offset
+use dsh_session.types.session_seq
+use dsh_typert_protocol.index.remote_error_create
+use dsh_api_gateway.client.index.is_remote_failure
+use client.contract.events.create_mutable_session_event_source
+use client.sessions.assistant_stream.create_client_assistant_stream
+use client.sessions.notifier.create_notifier
+use client.sessions.projection_store.create_projection_value_store
+use client.time_zone.resolved_client_time_zone
+use client.transport.create_session_event_stream
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Minimum message count for ordinary history windows (`PAGE_MESSAGES`).
+pub const PAGE_MESSAGES int = 50
+
+/// Minimum messages per page while a turn jump loops backwards (`JUMP_PAGE_MESSAGES`).
+pub const JUMP_PAGE_MESSAGES int = 200
+
+/// Manager-owned observers of a Session object's local state edges (`SessionOptions`).
+pub type SessionOptions { pub raw JsVal }
+
+/// Client-side Session owning event window, lifecycle state, and snapshot (`Session`).
+pub type Session { pub raw JsVal }
+
+var _sess_now_box List<JsVal> = List<JsVal>.new()
+var _sess_frame_box List<JsVal> = List<JsVal>.new()
+var _sess_err_log_box List<JsVal> = List<JsVal>.new()
+
+/// Inject a zero-arg clock hook matching `Date.now()` (or `undefined` to restore default).
+pub fn set_session_now_hook(fn_val JsVal) void {
+    if _sess_now_box.len() == 0 {
+        _sess_now_box.push(fn_val.move)
+    } else {
+        _sess_now_box.set(0, fn_val.move)
+    }
+}
+
+/// Reset the injectable clock hook.
+pub fn reset_session_now_hook() void {
+    if _sess_now_box.len() > 0 {
+        _sess_now_box.set(0, JsVal.of_undefined())
+    }
+}
+
+/// Inject a `scheduleFrame(cb)` hook matching `requestAnimationFrame`/`setTimeout(cb, 0)`.
+pub fn set_session_frame_scheduler(fn_val JsVal) void {
+    if _sess_frame_box.len() == 0 {
+        _sess_frame_box.push(fn_val.move)
+    } else {
+        _sess_frame_box.set(0, fn_val.move)
+    }
+}
+
+/// Reset the injectable frame scheduler hook (restores `enqueue_microtask` fallback).
+pub fn reset_session_frame_scheduler() void {
+    if _sess_frame_box.len() > 0 {
+        _sess_frame_box.set(0, JsVal.of_undefined())
+    }
+}
+
+/// Inject a `(label, error)` logger matching `console.error`.
+pub fn set_session_error_logger(fn_val JsVal) void {
+    if _sess_err_log_box.len() == 0 {
+        _sess_err_log_box.push(fn_val.move)
+    } else {
+        _sess_err_log_box.set(0, fn_val.move)
+    }
+}
+
+/// Reset the injectable error logger hook.
+pub fn reset_session_error_logger() void {
+    if _sess_err_log_box.len() > 0 {
+        _sess_err_log_box.set(0, JsVal.of_undefined())
+    }
+}
+
+fn sess_now() JsVal {
+    if _sess_now_box.len() > 0 {
+        var hook = _sess_now_box.get(0).share()
+        if hook.tag() == TAG_FUNC {
+            return proxy_apply(hook, JsVal.of_undefined(), List<JsVal>.new())
+        }
+    }
+    return JsVal.of_float(current_now_ms().to(f64))
+}
+
+fn sess_schedule_frame(cb JsVal) void {
+    if _sess_frame_box.len() > 0 {
+        var hook = _sess_frame_box.get(0).share()
+        if hook.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(cb.move)
+            var _r = proxy_apply(hook, JsVal.of_undefined(), a)
+            return
+        }
+    }
+    enqueue_microtask(cb)
+}
+
+fn sess_log_error(label Str, err JsVal) void {
+    if _sess_err_log_box.len() > 0 {
+        var hook = _sess_err_log_box.get(0).share()
+        if hook.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(label))
+            a.push(err.move)
+            var _r = proxy_apply(hook, JsVal.of_undefined(), a)
+            return
+        }
+    }
+}
+
+fn ss_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ss_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ss_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn ss_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ss_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn ss_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn ss_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ss_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ss_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ss_make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at Session (<native>:1:1)")
+}
+
+fn ss_shallow_clone(obj JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(obj.share()) {
+        return out
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), ss_gp(obj.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn ss_history_page_options(min_messages int) JsVal {
+    var tw = JsVal.of_object()
+    tw.set_str("minMessages", JsVal.of_int(min_messages))
+    tw.set_str("minTurns", JsVal.of_int(2))
+    var opts = JsVal.of_object()
+    opts.set_str("maxMessages", JsVal.of_int(500))
+    opts.set_str("turnWindow", tw)
+    return opts
+}
+
+fn ss_prepend_request(before_seq JsVal, min_messages int) JsVal {
+    var tw = JsVal.of_object()
+    tw.set_str("minMessages", JsVal.of_int(min_messages))
+    tw.set_str("minTurns", JsVal.of_int(2))
+    var req = JsVal.of_object()
+    req.set_str("beforeSeq", before_seq)
+    req.set_str("maxMessages", JsVal.of_int(500))
+    req.set_str("turnWindow", tw)
+    return req
+}
+
+fn ss_projections_baseline(val JsVal) JsVal {
+    var out = ss_shallow_clone(val.share())
+    var as_of = ss_gp(val, "asOfSeq")
+    if as_of.tag() != TAG_NEG_ZERO && ss_num_f64(as_of.share()) == -1.0d {
+        out.set_str("asOfSeq", JsVal.of_int(-1))
+    } else {
+        out.set_str("asOfSeq", session_seq(as_of))
+    }
+    return out
+}
+
+// Prototype-key-safe ordered map backed by JS array of `[requestId, settlement]` pairs.
+fn ss_map_find(entries JsVal, key Str) int {
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        if ss_str(entries.arr_get(i).arr_get(0)) == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ss_map_get(entries JsVal, key Str) JsVal {
+    var idx = ss_map_find(entries.share(), key)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return entries.arr_get(idx).arr_get(1)
+}
+
+fn ss_map_set(entries JsVal, key Str, val JsVal) void {
+    var idx = ss_map_find(entries.share(), key.clone())
+    if idx >= 0 {
+        entries.arr_get(idx).arr_set(1, val)
+        return
+    }
+    var pair = JsVal.of_array()
+    pair.arr_push(JsVal.of_str(key))
+    pair.arr_push(val)
+    entries.arr_push(pair)
+}
+
+fn ss_map_delete(entries JsVal, key Str) void {
+    var idx = ss_map_find(entries.share(), key)
+    if idx < 0 { return }
+    entries.arr_splice_remove_one(idx)
+}
+
+fn ss_map_keys_copy(entries JsVal) List<Str> {
+    var keys = List<Str>.new()
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        keys.push(ss_str(entries.arr_get(i).arr_get(0)))
+        i = i + 1
+    }
+    return keys
+}
+
+fn ss_attachment_refs_in(content JsVal) JsVal {
+    var refs = JsVal.of_array()
+    if content.tag() != TAG_ARRAY {
+        return refs
+    }
+    var n = content.arr_len()
+    var i = 0
+    while i < n {
+        var block = content.arr_get(i)
+        var bt = block.tag()
+        if bt == TAG_OBJECT || bt == TAG_ARRAY {
+            var kind = ss_str(ss_gp(block.share(), "type"))
+            if kind == "image" || kind == "file" {
+                var att = ss_gp(block, "attachment")
+                var at = att.tag()
+                if at == TAG_OBJECT || at == TAG_ARRAY {
+                    refs.arr_push(att)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return refs
+}
+
+fn ss_mark_dirty(st JsVal) void {
+    var notifier = ss_gp(st, "notifier")
+    var _r = ss_call_0(ss_gp(notifier.share(), "markDirty"), notifier)
+}
+
+fn ss_refresh_accepted(st JsVal) void {
+    var pending = ss_gp(st.share(), "pendingSubmissions")
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    var out = JsVal.of_array()
+    var n = pending.arr_len()
+    var i = 0
+    while i < n {
+        var echo = pending.arr_get(i)
+        var req_id = ss_str(ss_gp(echo.share(), "requestId"))
+        var settlement = ss_map_get(settlements.share(), req_id)
+        if settlement.tag() != TAG_UNDEF && ss_bool(ss_gp(settlement, "accepted")) {
+            out.arr_push(echo)
+        }
+        i = i + 1
+    }
+    st.set_str("acceptedSubmissions", out)
+}
+
+fn ss_finish_submission(st JsVal, req_id Str, retirement JsVal) void {
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    var settlement = ss_map_get(settlements.share(), req_id.clone())
+    if settlement.tag() == TAG_UNDEF {
+        return
+    }
+    ss_map_delete(settlements, req_id.clone())
+    var pending = ss_gp(st.share(), "pendingSubmissions")
+    var next_pending = JsVal.of_array()
+    var n = pending.arr_len()
+    var i = 0
+    while i < n {
+        var echo = pending.arr_get(i)
+        if ss_str(ss_gp(echo.share(), "requestId")) != req_id {
+            next_pending.arr_push(echo)
+        }
+        i = i + 1
+    }
+    st.set_str("pendingSubmissions", next_pending)
+    if ss_bool(ss_gp(settlement.share(), "accepted")) {
+        ss_refresh_accepted(st.share())
+    }
+    ss_mark_dirty(st)
+    var on_retire = ss_gp(settlement.share(), "onRetire")
+    if on_retire.tag() == TAG_FUNC {
+        var _r = ss_call_1(on_retire, settlement, retirement)
+    }
+}
+
+fn ss_schedule_observed_retirement(st JsVal, req_id Str, attachments JsVal) void {
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    var settlement = ss_map_get(settlements, req_id.clone())
+    if settlement.tag() == TAG_UNDEF || ss_bool(ss_gp(settlement.share(), "retiring")) {
+        return
+    }
+    settlement.set_str("retiring", JsVal.of_bool(true))
+    var cst = JsVal.of_object()
+    cst.set_str("st", st)
+    cst.set_str("requestId", JsVal.of_str(req_id))
+    cst.set_str("attachments", attachments)
+    sess_schedule_frame(ss_mk_cb("finish_observed", cst))
+}
+
+fn ss_retire_failed_submission(st JsVal, req_id Str) void {
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    var settlement = ss_map_get(settlements, req_id.clone())
+    if settlement.tag() == TAG_UNDEF || ss_bool(ss_gp(settlement.share(), "retiring")) || ss_gp(settlement, "admitted").tag() != TAG_UNDEF {
+        return
+    }
+    settlement.set_str("retiring", JsVal.of_bool(true))
+    var ret = JsVal.of_object()
+    ret.set_str("reason", JsVal.of_str("failed"))
+    ss_finish_submission(st, req_id, ret)
+}
+
+fn ss_accept_prompt(st JsVal, req_id_val JsVal) void {
+    var settlement = JsVal.of_undefined()
+    if req_id_val.tag() != TAG_UNDEF {
+        var settlements = ss_gp(st.share(), "submissionSettlements")
+        settlement = ss_map_get(settlements, ss_str(req_id_val))
+    }
+    if settlement.tag() != TAG_UNDEF && ss_bool(ss_gp(settlement.share(), "accepted")) {
+        return
+    }
+    if settlement.tag() != TAG_UNDEF {
+        settlement.set_str("accepted", JsVal.of_bool(true))
+        ss_refresh_accepted(st.share())
+    }
+    st.set_str("promptAttempted", JsVal.of_bool(true))
+    st.set_str("blankBit", JsVal.of_bool(false))
+    ss_mark_dirty(st.share())
+    var opts = ss_gp(st.share(), "options")
+    var on_engaged = ss_gp(opts.share(), "onEngaged")
+    if on_engaged.tag() == TAG_FUNC {
+        var _e = ss_call_1(on_engaged, opts, ss_gp(st, "self"))
+    }
+    if settlement.tag() != TAG_UNDEF {
+        var on_accept = ss_gp(settlement.share(), "onAccept")
+        if on_accept.tag() == TAG_FUNC {
+            var _a = ss_call_0(on_accept, settlement)
+        }
+    }
+}
+
+fn ss_retire_admitted_submission(st JsVal, req_id Str) void {
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    var settlement = ss_map_get(settlements, req_id.clone())
+    if settlement.tag() == TAG_UNDEF {
+        return
+    }
+    var admitted = ss_gp(settlement.share(), "admitted")
+    if admitted.tag() == TAG_UNDEF {
+        return
+    }
+    var receipt = ss_gp(settlement, "receipt")
+    if receipt.tag() != TAG_UNDEF && ss_gp(receipt.share(), "index").tag() == TAG_NULL {
+        var projections = ss_gp(st.share(), "projections")
+        var inbox_seq = ss_call_1(ss_gp(projections.share(), "seqOf"), projections, JsVal.of_str("inbox"))
+        var inbox_seq_f = -1.0d
+        if inbox_seq.tag() != TAG_UNDEF {
+            inbox_seq_f = ss_num_f64(inbox_seq)
+        }
+        if inbox_seq_f < ss_num_f64(ss_gp(receipt, "seq")) {
+            return
+        }
+    }
+    ss_schedule_observed_retirement(st, req_id, admitted)
+}
+
+fn ss_observe_submission_insertions(st JsVal, target Str, messages JsVal, start int, seq_val JsVal) void {
+    if messages.tag() != TAG_ARRAY {
+        return
+    }
+    var seq_f = ss_num_f64(seq_val.share())
+    var n = messages.arr_len()
+    var i = 0
+    while i < n {
+        var message = messages.arr_get(i)
+        var source = ss_gp(message.share(), "source")
+        var src_kind = ss_str(ss_gp(source.share(), "kind"))
+        var has_rpc = !is_nullable(source.share()) && source.has_prop(JsKey.str("rpcId"))
+        if src_kind == "user" && has_rpc {
+            var rpc_id = ss_str(ss_gp(source, "rpcId"))
+            var settlements = ss_gp(st.share(), "submissionSettlements")
+            var settlement = ss_map_get(settlements, rpc_id.clone())
+            if settlement.tag() != TAG_UNDEF && !ss_bool(ss_gp(settlement.share(), "retiring")) {
+                var prev_receipt = ss_gp(settlement.share(), "receipt")
+                var prev_seq_f = -1.0d
+                if prev_receipt.tag() != TAG_UNDEF {
+                    prev_seq_f = ss_num_f64(ss_gp(prev_receipt, "seq"))
+                }
+                if prev_seq_f <= seq_f {
+                    var receipt = JsVal.of_object()
+                    receipt.set_str("target", JsVal.of_str(target.clone()))
+                    receipt.set_str("seq", seq_val.share())
+                    receipt.set_str("index", JsVal.of_int(start + i))
+                    receipt.set_str("attachments", ss_attachment_refs_in(ss_gp(message, "content")))
+                    settlement.set_str("receipt", receipt)
+                    ss_accept_prompt(st.share(), JsVal.of_str(rpc_id))
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn ss_observe_submission_message(st JsVal, message JsVal, admitted bool, retire_queued bool) void {
+    var source = ss_gp(message.share(), "source")
+    var src_kind = ss_str(ss_gp(source.share(), "kind"))
+    var has_rpc = !is_nullable(source.share()) && source.has_prop(JsKey.str("rpcId"))
+    if src_kind != "user" || !has_rpc {
+        return
+    }
+    var rpc_id = ss_str(ss_gp(source, "rpcId"))
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    var settlement = ss_map_get(settlements, rpc_id.clone())
+    if settlement.tag() == TAG_UNDEF || ss_bool(ss_gp(settlement.share(), "retiring")) {
+        return
+    }
+    var atts = ss_attachment_refs_in(ss_gp(message, "content"))
+    if !admitted {
+        if ss_str(ss_gp(settlement, "placement")) == "queued" && retire_queued {
+            ss_schedule_observed_retirement(st, rpc_id, atts)
+        }
+        return
+    }
+    settlement.set_str("admitted", atts)
+    ss_retire_admitted_submission(st, rpc_id)
+}
+
+fn ss_observe_submission_event(st JsVal, ev JsVal) void {
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    if settlements.arr_len() == 0 {
+        return
+    }
+    var ev_type = ss_str(ss_gp(ev.share(), "type"))
+    if ev_type == "agent/inbox/spliced" {
+        var data = ss_gp(ev.share(), "data")
+        var target = ss_str(ss_gp(data.share(), "target"))
+        var start_f = ss_num_f64(ss_gp(data.share(), "start"))
+        var start_i = start_f.to(int)
+        var removed_v = ss_gp(data.share(), "removedCount")
+        var removed_f = 0.0d
+        if removed_v.tag() != TAG_UNDEF {
+            removed_f = ss_num_f64(removed_v)
+        }
+        var inserted = ss_gp(data.share(), "inserted")
+        var inserted_len = 0
+        if inserted.tag() == TAG_ARRAY {
+            inserted_len = inserted.arr_len()
+        }
+        var outcome = ss_str(ss_gp(data, "outcome"))
+        var ev_seq = ss_gp(ev, "seq")
+        var ev_seq_f = ss_num_f64(ev_seq.share())
+        var keys = ss_map_keys_copy(settlements.share())
+        var ki = 0
+        while ki < keys.len() {
+            var req_id = keys.get(ki).clone()
+            var settlement = ss_map_get(settlements.share(), req_id.clone())
+            if settlement.tag() != TAG_UNDEF {
+                var receipt = ss_gp(settlement.share(), "receipt")
+                if receipt.tag() != TAG_UNDEF && ss_str(ss_gp(receipt.share(), "target")) == target {
+                    var idx_v = ss_gp(receipt.share(), "index")
+                    if idx_v.tag() != TAG_NULL && ss_num_f64(ss_gp(receipt.share(), "seq")) < ev_seq_f {
+                        var idx_f = ss_num_f64(idx_v.share())
+                        var removed = idx_f >= start_f && idx_f < start_f + removed_f
+                        if removed && outcome == "canceled" {
+                            ss_retire_failed_submission(st.share(), req_id)
+                        } else {
+                            var next_receipt = JsVal.of_object()
+                            next_receipt.set_str("target", ss_gp(receipt.share(), "target"))
+                            next_receipt.set_str("seq", ev_seq.share())
+                            if removed {
+                                next_receipt.set_str("index", JsVal.of_null())
+                            } else if idx_f < start_f {
+                                next_receipt.set_str("index", idx_v)
+                            } else {
+                                next_receipt.set_str("index", JsVal.of_float(idx_f + inserted_len.to(f64) - removed_f))
+                            }
+                            next_receipt.set_str("attachments", ss_gp(receipt, "attachments"))
+                            settlement.set_str("receipt", next_receipt)
+                        }
+                    }
+                }
+            }
+            ki = ki + 1
+        }
+        ss_observe_submission_insertions(st.share(), target, inserted.share(), start_i, ev_seq)
+        var ii = 0
+        while ii < inserted_len {
+            ss_observe_submission_message(st.share(), inserted.arr_get(ii), false, false)
+            ii = ii + 1
+        }
+        return
+    }
+    if ev_type == "request/context" || ev_type == "turn/end" {
+        var ev_seq_f = ss_num_f64(ss_gp(ev, "seq"))
+        var keys = ss_map_keys_copy(settlements.share())
+        var ki = 0
+        while ki < keys.len() {
+            var req_id = keys.get(ki).clone()
+            var settlement = ss_map_get(settlements.share(), req_id.clone())
+            if settlement.tag() != TAG_UNDEF && ss_gp(settlement.share(), "admitted").tag() == TAG_UNDEF {
+                var receipt = ss_gp(settlement, "receipt")
+                if receipt.tag() != TAG_UNDEF && ss_gp(receipt.share(), "index").tag() == TAG_NULL && ss_num_f64(ss_gp(receipt, "seq")) < ev_seq_f {
+                    ss_retire_failed_submission(st.share(), req_id)
+                }
+            }
+            ki = ki + 1
+        }
+        return
+    }
+    if ev_type == "user/message" {
+        ss_observe_submission_message(st, ss_gp(ev, "data"), true, true)
+    }
+}
+
+fn ss_observe_submission_inbox(st JsVal) void {
+    var settlements = ss_gp(st.share(), "submissionSettlements")
+    if settlements.arr_len() == 0 {
+        return
+    }
+    var projections = ss_gp(st.share(), "projections")
+    var inbox = ss_call_1(ss_gp(projections.share(), "get"), projections.share(), JsVal.of_str("inbox"))
+    if inbox.tag() == TAG_UNDEF {
+        return
+    }
+    var seq_val = ss_call_1(ss_gp(projections.share(), "seqOf"), projections, JsVal.of_str("inbox"))
+    var targets = List<Str>.new()
+    targets.push("next-turn")
+    targets.push("next-step")
+    var ti = 0
+    while ti < targets.len() {
+        var target = targets.get(ti).clone()
+        var rows = ss_gp(inbox.share(), target.clone())
+        if seq_val.tag() != TAG_UNDEF {
+            ss_observe_submission_insertions(st.share(), target, rows.share(), 0, seq_val.share())
+        }
+        if rows.tag() == TAG_ARRAY {
+            var ri = 0
+            while ri < rows.arr_len() {
+                ss_observe_submission_message(st.share(), rows.arr_get(ri), false, true)
+                ri = ri + 1
+            }
+        }
+        ti = ti + 1
+    }
+    var keys = ss_map_keys_copy(settlements)
+    var ki = 0
+    while ki < keys.len() {
+        ss_retire_admitted_submission(st.share(), keys.get(ki).clone())
+        ki = ki + 1
+    }
+}
+
+fn ss_clear_older_history(st JsVal) void {
+    st.set_str("olderRequest", JsVal.of_null())
+    if ss_gp(st.share(), "pendingHistory").tag() == TAG_NULL {
+        st.set_str("historyLoadStatus", JsVal.of_str("idle"))
+    } else {
+        st.set_str("historyLoadStatus", JsVal.of_str("loading"))
+    }
+    ss_mark_dirty(st)
+}
+
+fn ss_prepend_window(st JsVal, entries JsVal, has_more bool) void {
+    var pending = ss_gp(st.share(), "pendingHistory")
+    if pending.tag() != TAG_NULL {
+        if entries.arr_len() > 0 {
+            var first_seq = ss_gp(ss_gp(entries.arr_get(0), "event"), "seq")
+            pending.set_str("beforeSeq", session_log_offset(first_seq))
+        }
+        pending.set_str("hasMore", JsVal.of_bool(has_more))
+        ss_gp(pending, "pages").arr_push(entries)
+        return
+    }
+    if entries.arr_len() > 0 {
+        var first_seq = ss_gp(ss_gp(entries.arr_get(0), "event"), "seq")
+        st.set_str("baseSeq", session_log_offset(first_seq))
+    }
+    st.set_str("hasMore", JsVal.of_bool(has_more))
+    var prev_partial = ss_bool(ss_gp(st.share(), "historyWasPartial"))
+    st.set_str("historyWasPartial", JsVal.of_bool(prev_partial || has_more))
+    var ev_src = ss_gp(st, "eventSource")
+    var _r = ss_call_2(ss_gp(ev_src.share(), "prepend"), ev_src, entries, JsVal.of_bool(has_more))
+}
+
+fn ss_append_live(st JsVal, entry JsVal) bool {
+    var ev = ss_gp(entry.share(), "event")
+    var awaiting = ss_bool(ss_gp(st.share(), "firstPromptPendingTurn"))
+    if ss_str(ss_gp(ev.share(), "type")) == "turn/start" {
+        st.set_str("firstPromptPendingTurn", JsVal.of_bool(false))
+    }
+    var ev_src = ss_gp(st.share(), "eventSource")
+    var _r = ss_call_1(ss_gp(ev_src.share(), "append"), ev_src, entry)
+    ss_observe_submission_event(st.share(), ev)
+    return awaiting != ss_bool(ss_gp(st, "firstPromptPendingTurn"))
+}
+
+fn ss_install_window(st JsVal, entries JsVal, has_more bool, projections_base JsVal, assistant_base JsVal) void {
+    var astream = ss_gp(st.share(), "assistantStream")
+    var visible = ss_call_2(ss_gp(astream.share(), "replace"), astream, entries, assistant_base)
+    var older = ss_gp(st.share(), "olderRequest")
+    var loading_older = ss_str(ss_gp(st.share(), "historyLoadStatus")) == "loading"
+    if older.tag() != TAG_NULL && loading_older && !ss_bool(ss_gp(older.share(), "recovering")) {
+        older.set_str("invalidated", JsVal.of_bool(true))
+        older.set_str("page", JsVal.of_null())
+    } else {
+        ss_clear_older_history(st.share())
+    }
+    var first_seq = JsVal.of_int(0)
+    if entries.arr_len() > 0 {
+        first_seq = ss_gp(ss_gp(entries.arr_get(0), "event"), "seq")
+    }
+    var base_seq = session_log_offset(first_seq)
+    st.set_str("baseSeq", base_seq.share())
+    st.set_str("hasMore", JsVal.of_bool(has_more))
+    var prev_partial = ss_bool(ss_gp(st.share(), "historyWasPartial"))
+    st.set_str("historyWasPartial", JsVal.of_bool(prev_partial || has_more))
+    var pending = ss_gp(st.share(), "pendingHistory")
+    if pending.tag() != TAG_NULL {
+        pending.set_str("beforeSeq", base_seq)
+        pending.set_str("hasMore", JsVal.of_bool(has_more))
+        var pages = ss_gp(pending, "pages")
+        while pages.arr_len() > 0 {
+            pages.arr_splice_remove_one(pages.arr_len() - 1)
+        }
+    }
+    var vn = visible.arr_len()
+    var vi = 0
+    var saw_turn_start = false
+    while vi < vn {
+        if ss_str(ss_gp(ss_gp(visible.arr_get(vi), "event"), "type")) == "turn/start" {
+            saw_turn_start = true
+            break
+        }
+        vi = vi + 1
+    }
+    if saw_turn_start {
+        st.set_str("firstPromptPendingTurn", JsVal.of_bool(false))
+    }
+    var proj = ss_gp(st.share(), "projections")
+    if projections_base.tag() != TAG_UNDEF {
+        var _s = ss_call_1(ss_gp(proj.share(), "seed"), proj, projections_base.share())
+    }
+    var ev_src = ss_gp(st.share(), "eventSource")
+    var _rep = ss_call_2(ss_gp(ev_src.share(), "replace"), ev_src, visible.share(), JsVal.of_bool(has_more))
+    if projections_base.tag() != TAG_UNDEF {
+        var as_of_f = ss_num_f64(ss_gp(projections_base.share(), "asOfSeq"))
+        var settlements = ss_gp(st.share(), "submissionSettlements")
+        var keys = ss_map_keys_copy(settlements.share())
+        var ki = 0
+        while ki < keys.len() {
+            var req_id = keys.get(ki).clone()
+            var settlement = ss_map_get(settlements.share(), req_id.clone())
+            if settlement.tag() != TAG_UNDEF {
+                var receipt = ss_gp(settlement, "receipt")
+                if receipt.tag() != TAG_UNDEF && ss_num_f64(ss_gp(receipt.share(), "seq")) <= as_of_f {
+                    ss_schedule_observed_retirement(st.share(), req_id, ss_gp(receipt, "attachments"))
+                }
+            }
+            ki = ki + 1
+        }
+    }
+    vi = 0
+    while vi < vn {
+        ss_observe_submission_event(st.share(), ss_gp(visible.arr_get(vi), "event"))
+        vi = vi + 1
+    }
+    if projections_base.tag() != TAG_UNDEF {
+        var values = ss_gp(projections_base.share(), "values")
+        var inbox = ss_gp(values, "inbox")
+        var as_of = ss_gp(projections_base, "asOfSeq")
+        var targets = List<Str>.new()
+        targets.push("next-turn")
+        targets.push("next-step")
+        var ti = 0
+        while ti < targets.len() {
+            var target = targets.get(ti).clone()
+            var rows = JsVal.of_array()
+            if !is_nullable(inbox.share()) {
+                var maybe_rows = ss_gp(inbox.share(), target.clone())
+                if maybe_rows.tag() == TAG_ARRAY {
+                    rows = maybe_rows
+                }
+            }
+            ss_observe_submission_insertions(st.share(), target, rows, 0, as_of.share())
+            ti = ti + 1
+        }
+    }
+    ss_mark_dirty(st)
+}
+
+fn ss_publish_assistant_entry(st JsVal, result JsVal) void {
+    if is_nullable(result.share()) {
+        return
+    }
+    var rtype = ss_str(ss_gp(result.share(), "type"))
+    if rtype == "rebaseline" {
+        var events = ss_gp(st.share(), "events")
+        var rst = JsVal.of_object()
+        rst.set_str("st", st)
+        rst.set_str("events", events)
+        enqueue_microtask(ss_mk_cb("assistant_rebaseline", rst))
+        return
+    }
+    if rtype == "settlement" {
+        var ev_src = ss_gp(st.share(), "eventSource")
+        var entry = ss_gp(result.share(), "entry")
+        var _s = ss_call_2(ss_gp(ev_src.share(), "settleAssistant"), ev_src, ss_gp(result, "attemptId"), entry.share())
+        ss_observe_submission_event(st.share(), ss_gp(entry, "event"))
+        ss_mark_dirty(st)
+        return
+    }
+    if rtype == "abandonment" {
+        var ev_src = ss_gp(st.share(), "eventSource")
+        var _s = ss_call_1(ss_gp(ev_src.share(), "settleAssistant"), ev_src, ss_gp(result, "attemptId"))
+        ss_mark_dirty(st)
+        return
+    }
+    if rtype == "publish" {
+        var changed = ss_append_live(st.share(), ss_gp(result.share(), "entry"))
+        var retire_id = ss_gp(result, "retireAttemptId")
+        if retire_id.tag() != TAG_UNDEF {
+            var ev_src = ss_gp(st.share(), "eventSource")
+            var _s = ss_call_1(ss_gp(ev_src.share(), "settleAssistant"), ev_src, retire_id.share())
+        }
+        if changed || retire_id.tag() != TAG_UNDEF {
+            ss_mark_dirty(st)
+        }
+        return
+    }
+    if rtype == "transient" {
+        var ev_src = ss_gp(st.share(), "eventSource")
+        var _a = ss_call_1(ss_gp(ev_src.share(), "append"), ev_src, ss_gp(result, "entry"))
+        ss_mark_dirty(st)
+    }
+}
+
+fn ss_accept_event_change(st JsVal, change JsVal) void {
+    var ctype = ss_str(ss_gp(change.share(), "type"))
+    if ctype == "replace" {
+        var page = ss_gp(change.share(), "page")
+        var p_raw = ss_gp(page.share(), "projections")
+        var p_base = JsVal.of_undefined()
+        if p_raw.tag() != TAG_UNDEF {
+            p_base = ss_projections_baseline(p_raw)
+        }
+        ss_install_window(
+            st,
+            ss_gp(change.share(), "entries"),
+            ss_bool(ss_gp(change, "hasMore")),
+            p_base,
+            ss_gp(page, "assistantStream")
+        )
+        return
+    }
+    if ctype == "prepend" {
+        var older = ss_gp(st.share(), "olderRequest")
+        if older.tag() != TAG_NULL {
+            var pg = JsVal.of_object()
+            pg.set_str("entries", ss_gp(change.share(), "entries"))
+            pg.set_str("hasMore", ss_gp(change, "hasMore"))
+            older.set_str("page", pg)
+        } else {
+            ss_prepend_window(st, ss_gp(change.share(), "entries"), ss_bool(ss_gp(change, "hasMore")))
+        }
+        return
+    }
+    if ctype == "append" {
+        var astream = ss_gp(st.share(), "assistantStream")
+        var res = ss_call_1(ss_gp(astream.share(), "acceptDurable"), astream, ss_gp(change, "entry"))
+        ss_publish_assistant_entry(st, res)
+        return
+    }
+    if ctype == "assistant-stream" {
+        var astream = ss_gp(st.share(), "assistantStream")
+        var res = ss_call_1(ss_gp(astream.share(), "acceptFrame"), astream, ss_gp(change, "frame"))
+        ss_publish_assistant_entry(st, res)
+    }
+}
+
+fn ss_session_address(st JsVal) JsVal {
+    var addr = ss_gp(st.share(), "address")
+    var out = JsVal.of_object()
+    if addr.tag() == TAG_UNDEF {
+        out.set_str("kind", JsVal.of_str("session"))
+        out.set_str("sessionId", ss_gp(st, "sessionId"))
+        return out
+    }
+    out.set_str("kind", JsVal.of_str("subagent"))
+    var keys = addr.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), ss_gp(addr.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn ss_build_snapshot(st JsVal) JsVal {
+    var proj = ss_gp(st.share(), "projections")
+    var pvals = ss_call_0(ss_gp(proj.share(), "values"), proj)
+    var identity = ss_gp(pvals, "subagent")
+    var addr = ss_gp(st.share(), "address")
+    var subagent = JsVal.of_null()
+    if addr.tag() != TAG_UNDEF {
+        var resolved_addr = addr.share()
+        if ss_str(ss_gp(addr.share(), "mode")) == "unknown" && !is_nullable(identity.share()) {
+            resolved_addr = ss_shallow_clone(addr)
+            resolved_addr.set_str("mode", ss_gp(identity, "mode"))
+        }
+        subagent = JsVal.of_object()
+        subagent.set_str("address", resolved_addr)
+    }
+    var hstatus = ss_str(ss_gp(st.share(), "historyLoadStatus"))
+    var blank_bit = ss_bool(ss_gp(st.share(), "blankBit"))
+    var first_pending = ss_bool(ss_gp(st.share(), "firstPromptPendingTurn"))
+    var snap = JsVal.of_object()
+    snap.set_str("sessionId", ss_gp(st.share(), "sessionId"))
+    snap.set_str("pendingSubmissions", ss_gp(st.share(), "acceptedSubmissions"))
+    snap.set_str("running", ss_gp(st.share(), "running"))
+    snap.set_str("subagent", subagent)
+    snap.set_str("removed", ss_gp(st.share(), "removed"))
+    snap.set_str("openState", ss_gp(st.share(), "openState"))
+    snap.set_str("openError", ss_gp(st.share(), "openError"))
+    snap.set_str("hasMore", ss_gp(st.share(), "hasMore"))
+    snap.set_str("historyWasPartial", ss_gp(st.share(), "historyWasPartial"))
+    snap.set_str("loadingOlder", JsVal.of_bool(hstatus == "loading"))
+    snap.set_str("historyLoadStatus", JsVal.of_str(hstatus))
+    snap.set_str("promptError", ss_gp(st.share(), "promptError"))
+    snap.set_str("blank", JsVal.of_bool(blank_bit))
+    snap.set_str("lastAgentError", ss_gp(st.share(), "lastAgentError"))
+    snap.set_str("promptAttempted", ss_gp(st.share(), "promptAttempted"))
+    snap.set_str("awaitingFirstTurn", JsVal.of_bool(first_pending && !blank_bit))
+    return snap
+}
+
+fn ss_fail_event_stream(st JsVal, events JsVal, gen int, err JsVal) void {
+    var cur_gen = ss_gp(st.share(), "openGeneration").as_int()
+    var cur_evs = ss_gp(st.share(), "events")
+    if gen != cur_gen || !cur_evs.same_ref(events.share()) {
+        return
+    }
+    if !is_remote_failure(err.share()) {
+        throw_js_val(err)
+    }
+    st.set_str("openGeneration", JsVal.of_int(cur_gen + 1))
+    ss_clear_older_history(st.share())
+    st.set_str("events", JsVal.of_undefined())
+    st.set_str("openPromise", JsVal.of_null())
+    st.set_str("openState", JsVal.of_str("error"))
+    st.set_str("openError", err)
+    var _d = ss_call_0(ss_gp(events.share(), "dispose"), events)
+    ss_mark_dirty(st)
+}
+
+fn ss_consume_older(st JsVal) bool {
+    var req = ss_gp(st.share(), "olderRequest")
+    if req.tag() == TAG_NULL || ss_bool(ss_gp(req.share(), "consuming")) || ss_str(ss_gp(st.share(), "historyLoadStatus")) != "pendingConsumption" || ss_gp(req.share(), "page").tag() == TAG_NULL {
+        return false
+    }
+    var stale_gen = ss_gp(req.share(), "generation").as_int() != ss_gp(st.share(), "openGeneration").as_int()
+    var stale_seq = ss_num_f64(ss_gp(req.share(), "beforeSeq")) != ss_num_f64(ss_gp(st.share(), "baseSeq"))
+    if ss_str(ss_gp(st.share(), "openState")) != "open" || ss_bool(ss_gp(req.share(), "invalidated")) || stale_gen || stale_seq {
+        ss_clear_older_history(st)
+        return false
+    }
+    var page = ss_gp(req.share(), "page")
+    req.set_str("consuming", JsVal.of_bool(true))
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        ss_prepend_window(st.share(), ss_gp(page.share(), "entries"), ss_bool(ss_gp(page, "hasMore")))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+        if ss_gp(st.share(), "olderRequest").same_ref(req.share()) {
+            st.set_str("historyLoadStatus", JsVal.of_str("error"))
+        }
+    }
+    if ss_gp(st.share(), "olderRequest").same_ref(req) {
+        st.set_str("olderRequest", JsVal.of_null())
+        if ss_str(ss_gp(st.share(), "historyLoadStatus")) != "error" {
+            st.set_str("historyLoadStatus", JsVal.of_str("idle"))
+        }
+    }
+    ss_mark_dirty(st)
+    if threw {
+        throw_js_val(err)
+    }
+    return true
+}
+
+fn ss_do_open(st JsVal, gen int) JsVal {
+    st.set_str("openState", JsVal.of_str("loading"))
+    st.set_str("openError", JsVal.of_null())
+    ss_mark_dirty(st.share())
+    var est = JsVal.of_object()
+    est.set_str("st", st.share())
+    est.set_str("gen", JsVal.of_int(gen))
+    est.set_str("events", JsVal.of_undefined())
+    var eopts = JsVal.of_object()
+    eopts.set_str("publish", ss_mk_cb("ev_publish", est.share()))
+    eopts.set_str("failed", ss_mk_cb("ev_failed", est.share()))
+    var events = create_session_event_stream(ss_gp(st.share(), "remote"), ss_session_address(st.share()), eopts)
+    est.set_str("events", events.share())
+    st.set_str("events", events.share())
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = ss_call_1(ss_gp(events.share(), "open"), events, ss_history_page_options(PAGE_MESSAGES))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        p = promise_reject(err)
+    }
+    var p2 = promise_then(promise_resolve(p), ss_mk_cb("open_ok", est.share()), ss_mk_cb("open_err", est.share()))
+    return promise_finally(p2, ss_mk_cb("open_fin", est))
+}
+
+fn ss_open(st JsVal) JsVal {
+    if ss_str(ss_gp(st.share(), "openState")) == "open" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var existing = ss_gp(st.share(), "openPromise")
+    if existing.tag() != TAG_NULL {
+        return existing
+    }
+    var gen = ss_gp(st.share(), "openGeneration").as_int()
+    var pst = JsVal.of_object()
+    pst.set_str("st", st.share())
+    pst.set_str("promise", JsVal.of_undefined())
+    var p = promise_finally(ss_do_open(st.share(), gen), ss_mk_cb("open_clear_promise", pst.share()))
+    pst.set_str("promise", p.share())
+    st.set_str("openPromise", p.share())
+    return p
+}
+
+fn ss_prepare_older(st JsVal) JsVal {
+    var existing = ss_gp(st.share(), "olderRequest")
+    if existing.tag() != TAG_NULL {
+        return existing
+    }
+    var events = ss_gp(st.share(), "events")
+    var loading_older = ss_str(ss_gp(st.share(), "historyLoadStatus")) == "loading"
+    if ss_str(ss_gp(st.share(), "openState")) != "open" || !ss_bool(ss_gp(st.share(), "hasMore")) || loading_older || events.tag() == TAG_UNDEF {
+        return JsVal.of_null()
+    }
+    var req = JsVal.of_object()
+    req.set_str("generation", ss_gp(st.share(), "openGeneration"))
+    req.set_str("beforeSeq", ss_gp(st.share(), "baseSeq"))
+    req.set_str("page", JsVal.of_null())
+    req.set_str("invalidated", JsVal.of_bool(false))
+    req.set_str("recovering", JsVal.of_bool(false))
+    req.set_str("consuming", JsVal.of_bool(false))
+    req.set_str("promise", JsVal.of_undefined())
+    st.set_str("olderRequest", req.share())
+    st.set_str("historyLoadStatus", JsVal.of_str("loading"))
+    ss_mark_dirty(st.share())
+
+    var rst = JsVal.of_object()
+    rst.set_str("st", st)
+    rst.set_str("req", req.share())
+    rst.set_str("events", events.share())
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = ss_call_1(ss_gp(events.share(), "prepend"), events, ss_prepend_request(ss_gp(req.share(), "beforeSeq"), PAGE_MESSAGES))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        p = promise_reject(err)
+    }
+    var p2 = promise_then(promise_resolve(p), ss_mk_cb("older_ok", rst.share()), ss_mk_cb("older_err", rst.share()))
+    var p3 = promise_finally(p2, ss_mk_cb("older_fin", rst))
+    req.set_str("promise", p3)
+    return req
+}
+
+fn ss_jump_finalize(st JsVal, pending JsVal, gen int) void {
+    var cur_ph = ss_gp(st.share(), "pendingHistory")
+    if !cur_ph.same_ref(pending.share()) {
+        return
+    }
+    st.set_str("jumpTargetSeq", JsVal.of_null())
+    st.set_str("jumpPromise", JsVal.of_null())
+    st.set_str("pendingHistory", JsVal.of_null())
+    if ss_str(ss_gp(st.share(), "historyLoadStatus")) == "loading" {
+        st.set_str("historyLoadStatus", JsVal.of_str("idle"))
+    }
+    var pages = ss_gp(pending.share(), "pages")
+    var pn = pages.arr_len()
+    if gen == ss_gp(st.share(), "openGeneration").as_int() && pn > 0 {
+        var flat = JsVal.of_array()
+        var pi = pn - 1
+        while pi >= 0 {
+            var pg = pages.arr_get(pi)
+            var gn = pg.arr_len()
+            var gi = 0
+            while gi < gn {
+                flat.arr_push(pg.arr_get(gi))
+                gi = gi + 1
+            }
+            pi = pi - 1
+        }
+        ss_prepend_window(st.share(), flat, ss_bool(ss_gp(pending, "hasMore")))
+    }
+    ss_mark_dirty(st)
+}
+
+fn ss_jump_step(jst JsVal) JsVal {
+    var st = ss_gp(jst.share(), "st")
+    var pending = ss_gp(jst.share(), "pending")
+    var events = ss_gp(jst.share(), "events")
+    var gen = ss_gp(jst.share(), "gen").as_int()
+    var target = ss_gp(st.share(), "jumpTargetSeq")
+    if target.tag() == TAG_NULL || ss_num_f64(ss_gp(pending.share(), "beforeSeq")) <= ss_num_f64(target) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if gen != ss_gp(st.share(), "openGeneration").as_int() {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var before = ss_gp(pending.share(), "beforeSeq")
+    jst.set_str("lastBefore", before.share())
+    var threw = false
+    var err = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = ss_call_1(ss_gp(events.share(), "prepend"), events, ss_prepend_request(before, JUMP_PAGE_MESSAGES))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    return promise_then(promise_resolve(p), ss_mk_cb("jump_after_page", jst), JsVal.of_undefined())
+}
+
+fn ss_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_inbox" {
+        ss_observe_submission_inbox(st)
+        return JsVal.of_undefined()
+    }
+    if op == "rebuild_snapshot" {
+        st.set_str("snapshotCache", ss_build_snapshot(st.share()))
+        return JsVal.of_undefined()
+    }
+    if op == "finish_observed" {
+        var ret = JsVal.of_object()
+        ret.set_str("reason", JsVal.of_str("observed"))
+        ret.set_str("attachments", ss_gp(st.share(), "attachments"))
+        ss_finish_submission(ss_gp(st.share(), "st"), ss_str(ss_gp(st, "requestId")), ret)
+        return JsVal.of_undefined()
+    }
+    if op == "assistant_rebaseline" {
+        var inner = ss_gp(st.share(), "st")
+        var evs = ss_gp(st, "events")
+        if evs.tag() != TAG_UNDEF && ss_gp(inner, "events").same_ref(evs.share()) {
+            var _r = ss_call_0(ss_gp(evs.share(), "restart"), evs)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "bindScope" {
+        var actx = ss_arg(args, 0)
+        if ss_gp(st.share(), "actx").tag() != TAG_UNDEF {
+            throw_js_val(ss_make_err("session " + ss_str(ss_gp(st, "sessionId")) + " already has a bound scope"))
+        }
+        st.set_str("actx", actx)
+        return JsVal.of_undefined()
+    }
+    if op == "unbindScope" {
+        st.set_str("actx", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "beginSubmission" {
+        var input = ss_arg(args, 0)
+        var req_id = random_uuid()
+        var running = ss_bool(ss_gp(st.share(), "running"))
+        var placement = "transcript"
+        if running {
+            if ss_str(ss_gp(input.share(), "mode")) == "steer" {
+                placement = "steering"
+            } else {
+                placement = "queued"
+            }
+        }
+        var echo = JsVal.of_object()
+        echo.set_str("requestId", JsVal.of_str(req_id.clone()))
+        echo.set_str("placement", JsVal.of_str(placement.clone()))
+        echo.set_str("time", sess_now())
+        echo.set_str("text", ss_gp(input.share(), "text"))
+        echo.set_str("attachments", ss_gp(input.share(), "attachments"))
+        var prev = ss_gp(st.share(), "pendingSubmissions")
+        var next_pending = JsVal.of_array()
+        var pi = 0
+        while pi < prev.arr_len() {
+            next_pending.arr_push(prev.arr_get(pi))
+            pi = pi + 1
+        }
+        next_pending.arr_push(echo)
+        st.set_str("pendingSubmissions", next_pending)
+
+        var settlement = JsVal.of_object()
+        settlement.set_str("placement", JsVal.of_str(placement))
+        settlement.set_str("receipt", JsVal.of_undefined())
+        settlement.set_str("admitted", JsVal.of_undefined())
+        settlement.set_str("accepted", JsVal.of_bool(false))
+        settlement.set_str("onAccept", ss_gp(input.share(), "onAccept"))
+        settlement.set_str("onRetire", ss_gp(input, "onRetire"))
+        settlement.set_str("retiring", JsVal.of_bool(false))
+        ss_map_set(ss_gp(st.share(), "submissionSettlements"), req_id.clone(), settlement)
+
+        var ast = JsVal.of_object()
+        ast.set_str("st", st)
+        ast.set_str("requestId", JsVal.of_str(req_id.clone()))
+        var handle = JsVal.of_object()
+        handle.set_str("requestId", JsVal.of_str(req_id))
+        handle.set_str("abandon", ss_mk_cb("abandon_submission", ast))
+        return handle
+    }
+    if op == "abandon_submission" {
+        ss_retire_failed_submission(ss_gp(st.share(), "st"), ss_str(ss_gp(st, "requestId")))
+        return JsVal.of_undefined()
+    }
+    if op == "prompt" {
+        var content = ss_arg(args, 0)
+        var mode = ss_arg(args, 1)
+        var signal = ss_arg(args, 2)
+        var req_id_arg = ss_arg(args, 3)
+        st.set_str("promptError", JsVal.of_null())
+        st.set_str("lastAgentError", JsVal.of_null())
+        var first_prompt = ss_bool(ss_gp(st.share(), "blankBit")) && !ss_bool(ss_gp(st.share(), "firstPromptPendingTurn"))
+        if first_prompt {
+            st.set_str("firstPromptPendingTurn", JsVal.of_bool(true))
+        }
+        var pst = JsVal.of_object()
+        pst.set_str("st", st.share())
+        pst.set_str("firstPrompt", JsVal.of_bool(first_prompt))
+        pst.set_str("requestId", req_id_arg.share())
+        var addr = ss_gp(st.share(), "address")
+        var remote = ss_gp(st.share(), "remote")
+        if addr.tag() == TAG_UNDEF {
+            var threw = false
+            var err = JsVal.of_undefined()
+            var p = JsVal.of_undefined()
+            try {
+                var tz = resolved_client_time_zone()
+                var rid = req_id_arg.share()
+                if is_nullable(rid.share()) {
+                    rid = JsVal.of_str(random_uuid())
+                }
+                var body = JsVal.of_object()
+                body.set_str("requestId", rid)
+                body.set_str("sessionId", ss_gp(st, "sessionId"))
+                body.set_str("mode", mode)
+                body.set_str("content", content)
+                body.set_str("clientTimeZone", JsVal.of_str(tz))
+                var sess_r = ss_gp(remote, "session")
+                p = ss_call_2(ss_gp(sess_r.share(), "prompt"), sess_r, body, signal)
+            } catch m {
+                threw = true
+                err = take_thrown_val(m)
+            }
+            if threw {
+                return promise_reject(err)
+            }
+            return promise_then(promise_resolve(p), ss_mk_cb("prompt_done", pst), JsVal.of_undefined())
+        }
+        var has_file = false
+        if content.tag() == TAG_ARRAY {
+            var ci = 0
+            while ci < content.arr_len() {
+                if ss_str(ss_gp(content.arr_get(ci), "type")) == "file" {
+                    has_file = true
+                    break
+                }
+                ci = ci + 1
+            }
+        }
+        if has_file {
+            var details = JsVal.of_object()
+            details.set_str("reason", JsVal.of_str("SUBAGENT_FILE_UNSUPPORTED"))
+            var rerr = remote_error_create(
+                "subagent/attachment-invalid",
+                "subagent continuation does not accept files",
+                details,
+                JsVal.of_undefined()
+            )
+            var res = JsVal.of_object()
+            res.set_str("ok", JsVal.of_bool(false))
+            res.set_str("error", rerr)
+            return promise_then(promise_resolve(res), ss_mk_cb("prompt_done", pst), JsVal.of_undefined())
+        }
+        var threw2 = false
+        var err2 = JsVal.of_undefined()
+        var p2 = JsVal.of_undefined()
+        try {
+            var tz = resolved_client_time_zone()
+            var rid = req_id_arg
+            if is_nullable(rid.share()) {
+                rid = JsVal.of_str(random_uuid())
+            }
+            var body = JsVal.of_object()
+            body.set_str("requestId", rid)
+            body.set_str("childSessionId", ss_gp(addr, "childSessionId"))
+            body.set_str("delivery", mode)
+            body.set_str("content", content)
+            body.set_str("clientTimeZone", JsVal.of_str(tz))
+            var sub_r = ss_gp(remote, "subagents")
+            p2 = ss_call_2(ss_gp(sub_r.share(), "prompt"), sub_r, body, signal)
+        } catch m {
+            threw2 = true
+            err2 = take_thrown_val(m)
+        }
+        if threw2 {
+            return promise_reject(err2)
+        }
+        return promise_then(promise_resolve(p2), ss_mk_cb("prompt_subagent_ok", pst), JsVal.of_undefined())
+    }
+    if op == "prompt_subagent_ok" {
+        var routed = ss_arg(args, 0)
+        var res = routed.share()
+        if ss_bool(ss_gp(routed, "ok")) {
+            var val = JsVal.of_object()
+            val.set_str("accepted", JsVal.of_bool(true))
+            res = JsVal.of_object()
+            res.set_str("ok", JsVal.of_bool(true))
+            res.set_str("value", val)
+        }
+        var next_args = List<JsVal>.new()
+        next_args.push(res.move)
+        return ss_dispatch("prompt_done", st, JsVal.of_undefined(), next_args)
+    }
+    if op == "prompt_done" {
+        var res = ss_arg(args, 0)
+        var inner = ss_gp(st.share(), "st")
+        var first_prompt = ss_bool(ss_gp(st.share(), "firstPrompt"))
+        var req_id_val = ss_gp(st, "requestId")
+        if !ss_bool(ss_gp(res.share(), "ok")) {
+            if first_prompt {
+                inner.set_str("firstPromptPendingTurn", JsVal.of_bool(false))
+            }
+            if req_id_val.tag() != TAG_UNDEF {
+                ss_retire_failed_submission(inner.share(), ss_str(req_id_val))
+            }
+            var pe = JsVal.of_object()
+            pe.set_str("op", JsVal.of_str("send"))
+            pe.set_str("error", ss_gp(res.share(), "error"))
+            inner.set_str("promptError", pe)
+            ss_mark_dirty(inner)
+            return res
+        }
+        ss_accept_prompt(inner, req_id_val)
+        return res
+    }
+    if op == "readAttachment" {
+        var att = ss_arg(args, 0)
+        var remote = ss_gp(st.share(), "remote")
+        var sess_r = ss_gp(remote, "session")
+        var body = JsVal.of_object()
+        body.set_str("sessionId", ss_gp(st, "sessionId"))
+        body.set_str("attachment", att)
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = ss_call_1(ss_gp(sess_r.share(), "attachment"), sess_r, body)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        return promise_then(promise_resolve(p), ss_mk_cb("read_attachment_ok", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "read_attachment_ok" {
+        var res = ss_arg(args, 0)
+        if !ss_bool(ss_gp(res.share(), "ok")) {
+            return res
+        }
+        var val = ss_gp(res, "value")
+        var b64 = ss_str(ss_gp(val.share(), "data"))
+        var data = Binary.from_base64_with_env(b64, false)
+        var out_val = JsVal.of_object()
+        out_val.set_str("attachment", ss_gp(val, "attachment"))
+        out_val.set_str("data", data)
+        var out = JsVal.of_object()
+        out.set_str("ok", JsVal.of_bool(true))
+        out.set_str("value", out_val)
+        return out
+    }
+    if op == "updateQueue" {
+        var remote = ss_gp(st.share(), "remote")
+        var sess_r = ss_gp(remote, "session")
+        var body = JsVal.of_object()
+        body.set_str("sessionId", ss_gp(st, "sessionId"))
+        body.set_str("itemId", ss_arg(args, 0))
+        body.set_str("action", ss_arg(args, 1))
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = ss_call_1(ss_gp(sess_r.share(), "updateQueue"), sess_r, body)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        return promise_resolve(p)
+    }
+    if op == "cancel" {
+        var addr = ss_gp(st.share(), "address")
+        var remote = ss_gp(st.share(), "remote")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            if addr.tag() != TAG_UNDEF {
+                var sub_r = ss_gp(remote, "subagents")
+                p = ss_call_1(ss_gp(sub_r.share(), "interruptByUser"), sub_r, ss_gp(addr, "childSessionId"))
+            } else {
+                var sess_r = ss_gp(remote, "session")
+                var body = JsVal.of_object()
+                body.set_str("sessionId", ss_gp(st.share(), "sessionId"))
+                p = ss_call_1(ss_gp(sess_r.share(), "cancel"), sess_r, body)
+            }
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        return promise_then(promise_resolve(p), ss_mk_cb("cancel_ok", st), JsVal.of_undefined())
+    }
+    if op == "cancel_ok" {
+        var res = ss_arg(args, 0)
+        if !ss_bool(ss_gp(res.share(), "ok")) {
+            var pe = JsVal.of_object()
+            pe.set_str("op", JsVal.of_str("stop"))
+            pe.set_str("error", ss_gp(res.share(), "error"))
+            st.set_str("promptError", pe)
+            ss_mark_dirty(st)
+        }
+        return res
+    }
+    if op == "rename" {
+        var remote = ss_gp(st.share(), "remote")
+        var sess_r = ss_gp(remote, "session")
+        var body = JsVal.of_object()
+        body.set_str("sessionId", ss_gp(st.share(), "sessionId"))
+        body.set_str("title", ss_arg(args, 0))
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = ss_call_1(ss_gp(sess_r.share(), "rename"), sess_r, body)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        return promise_then(promise_resolve(p), ss_mk_cb("rename_ok", st), JsVal.of_undefined())
+    }
+    if op == "rename_ok" {
+        var res = ss_arg(args, 0)
+        if !ss_bool(ss_gp(res.share(), "ok")) {
+            return res
+        }
+        var val = ss_gp(res, "value")
+        var seq = session_seq(ss_gp(val.share(), "seq"))
+        var title = ss_gp(val, "title")
+        var proj = ss_gp(st, "projections")
+        var _a = ss_call_3(ss_gp(proj.share(), "apply"), proj, JsVal.of_str("title"), title.share(), seq.share())
+        var out_val = JsVal.of_object()
+        out_val.set_str("title", title)
+        out_val.set_str("seq", seq)
+        var out = JsVal.of_object()
+        out.set_str("ok", JsVal.of_bool(true))
+        out.set_str("value", out_val)
+        return out
+    }
+    if op == "command" {
+        var remote = ss_gp(st.share(), "remote")
+        var cmd_r = ss_gp(remote, "commands")
+        var threw = false
+        var err = JsVal.of_undefined()
+        var p = JsVal.of_undefined()
+        try {
+            p = ss_call_3(ss_gp(cmd_r.share(), "execute"), cmd_r, ss_gp(st, "sessionId"), ss_arg(args, 0), JsVal.of_array())
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        return promise_then(promise_resolve(p), ss_mk_cb("command_ok", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "command_ok" {
+        var res = ss_arg(args, 0)
+        if !ss_bool(ss_gp(res.share(), "ok")) {
+            return res
+        }
+        var matched = ss_gp(res, "value").tag() != TAG_UNDEF
+        var out_val = JsVal.of_object()
+        out_val.set_str("matched", JsVal.of_bool(matched))
+        var out = JsVal.of_object()
+        out.set_str("ok", JsVal.of_bool(true))
+        out.set_str("value", out_val)
+        return out
+    }
+    if op == "open" {
+        return ss_open(st)
+    }
+    if op == "ev_publish" {
+        var inner = ss_gp(st.share(), "st")
+        var gen = ss_gp(st.share(), "gen").as_int()
+        var events = ss_gp(st, "events")
+        var cur_evs = ss_gp(inner.share(), "events")
+        if gen != ss_gp(inner.share(), "openGeneration").as_int() || !cur_evs.same_ref(events) {
+            return JsVal.of_undefined()
+        }
+        ss_accept_event_change(inner, ss_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ev_failed" {
+        var inner = ss_gp(st.share(), "st")
+        var gen = ss_gp(st.share(), "gen").as_int()
+        var events = ss_gp(st, "events")
+        ss_fail_event_stream(inner, events, gen, ss_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "open_ok" {
+        var inner = ss_gp(st.share(), "st")
+        var gen = ss_gp(st.share(), "gen").as_int()
+        var events = ss_gp(st, "events")
+        var cur_evs = ss_gp(inner.share(), "events")
+        if gen != ss_gp(inner.share(), "openGeneration").as_int() || !cur_evs.same_ref(events) {
+            return JsVal.of_undefined()
+        }
+        inner.set_str("openState", JsVal.of_str("open"))
+        return JsVal.of_undefined()
+    }
+    if op == "open_err" {
+        var err = ss_arg(args, 0)
+        var inner = ss_gp(st.share(), "st")
+        var gen = ss_gp(st.share(), "gen").as_int()
+        var events = ss_gp(st, "events")
+        var cur_evs = ss_gp(inner.share(), "events")
+        if gen != ss_gp(inner.share(), "openGeneration").as_int() || !cur_evs.same_ref(events) {
+            return JsVal.of_undefined()
+        }
+        if !is_remote_failure(err.share()) {
+            return promise_reject(err)
+        }
+        inner.set_str("events", JsVal.of_undefined())
+        inner.set_str("openState", JsVal.of_str("error"))
+        inner.set_str("openError", err)
+        return JsVal.of_undefined()
+    }
+    if op == "open_fin" {
+        var inner = ss_gp(st.share(), "st")
+        var gen = ss_gp(st, "gen").as_int()
+        if gen == ss_gp(inner.share(), "openGeneration").as_int() {
+            ss_mark_dirty(inner)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "open_clear_promise" {
+        var inner = ss_gp(st.share(), "st")
+        var p = ss_gp(st, "promise")
+        if ss_gp(inner.share(), "openPromise").same_ref(p) {
+            inner.set_str("openPromise", JsVal.of_null())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "loadOlder" {
+        var opts = ss_arg(args, 0)
+        var defer = !is_nullable(opts.share()) && ss_bool(ss_gp(opts, "deferConsumption"))
+        var req = ss_prepare_older(st.share())
+        if req.tag() == TAG_NULL {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var lst = JsVal.of_object()
+        lst.set_str("st", st)
+        lst.set_str("req", req.share())
+        lst.set_str("defer", JsVal.of_bool(defer))
+        return promise_then(ss_gp(req, "promise"), ss_mk_cb("load_older_after", lst), JsVal.of_undefined())
+    }
+    if op == "load_older_after" {
+        var inner = ss_gp(st.share(), "st")
+        var req = ss_gp(st.share(), "req")
+        var defer = ss_bool(ss_gp(st, "defer"))
+        if ss_gp(inner.share(), "olderRequest").same_ref(req.share()) {
+            var page = ss_gp(req, "page")
+            var empty_page = page.tag() != TAG_NULL && ss_gp(page, "entries").arr_len() == 0
+            if !defer || empty_page {
+                var _c = ss_consume_older(inner)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "older_ok" {
+        var inner = ss_gp(st.share(), "st")
+        var req = ss_gp(st, "req")
+        var cur_req = ss_gp(inner.share(), "olderRequest")
+        if !cur_req.same_ref(req.share()) {
+            return JsVal.of_undefined()
+        }
+        var stale_gen = ss_gp(req.share(), "generation").as_int() != ss_gp(inner.share(), "openGeneration").as_int()
+        var stale_seq = ss_num_f64(ss_gp(req.share(), "beforeSeq")) != ss_num_f64(ss_gp(inner.share(), "baseSeq"))
+        if ss_bool(ss_gp(req.share(), "invalidated")) || stale_gen || stale_seq {
+            return JsVal.of_undefined()
+        }
+        var page = ss_gp(req.share(), "page")
+        var is_err = page.tag() == TAG_NULL
+        if !is_err {
+            var entries = ss_gp(page.share(), "entries")
+            if entries.arr_len() == 0 {
+                is_err = ss_bool(ss_gp(page, "hasMore"))
+            } else {
+                var first_seq = ss_num_f64(ss_gp(ss_gp(entries.arr_get(0), "event"), "seq"))
+                is_err = first_seq >= ss_num_f64(ss_gp(req, "beforeSeq"))
+            }
+        }
+        if is_err {
+            inner.set_str("historyLoadStatus", JsVal.of_str("error"))
+        } else {
+            inner.set_str("historyLoadStatus", JsVal.of_str("pendingConsumption"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "older_err" {
+        var err = ss_arg(args, 0)
+        var inner = ss_gp(st.share(), "st")
+        var req = ss_gp(st, "req")
+        var cur_req = ss_gp(inner.share(), "olderRequest")
+        if !cur_req.same_ref(req.share()) {
+            return JsVal.of_undefined()
+        }
+        req.set_str("page", JsVal.of_null())
+        inner.set_str("historyLoadStatus", JsVal.of_str("error"))
+        if !is_remote_failure(err.share()) {
+            sess_log_error("[session-controller] loadOlder failed:", err)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "older_fin" {
+        var inner = ss_gp(st.share(), "st")
+        var req = ss_gp(st.share(), "req")
+        var events = ss_gp(st, "events")
+        if ss_gp(inner.share(), "olderRequest").same_ref(req.share()) {
+            if ss_bool(ss_gp(req.share(), "invalidated")) && ss_gp(inner.share(), "events").same_ref(events.share()) {
+                req.set_str("recovering", JsVal.of_bool(true))
+                inner.set_str("historyLoadStatus", JsVal.of_str("loading"))
+                var _r = ss_call_0(ss_gp(events.share(), "restart"), events)
+            } else if ss_str(ss_gp(inner.share(), "historyLoadStatus")) == "error" {
+                inner.set_str("olderRequest", JsVal.of_null())
+            }
+            ss_mark_dirty(inner)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "consumeOlder" {
+        return JsVal.of_bool(ss_consume_older(st))
+    }
+    if op == "loadThrough" {
+        var seq_arg = ss_arg(args, 0)
+        var _c = ss_consume_older(st.share())
+        if ss_gp(st.share(), "olderRequest").tag() != TAG_NULL {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if ss_str(ss_gp(st.share(), "openState")) != "open" || !ss_bool(ss_gp(st.share(), "hasMore")) || ss_num_f64(ss_gp(st.share(), "baseSeq")) <= ss_num_f64(seq_arg.share()) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var existing_jp = ss_gp(st.share(), "jumpPromise")
+        if existing_jp.tag() != TAG_NULL {
+            var cur_target = ss_gp(st.share(), "jumpTargetSeq")
+            var min_f = ss_num_f64(seq_arg.share())
+            if cur_target.tag() != TAG_NULL {
+                var ct_f = ss_num_f64(cur_target)
+                if ct_f < min_f {
+                    min_f = ct_f
+                }
+            }
+            st.set_str("jumpTargetSeq", session_seq(JsVal.of_float(min_f)))
+            return existing_jp
+        }
+        if ss_str(ss_gp(st.share(), "historyLoadStatus")) == "loading" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var events = ss_gp(st.share(), "events")
+        if events.tag() == TAG_UNDEF {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var pending = JsVal.of_object()
+        pending.set_str("beforeSeq", ss_gp(st.share(), "baseSeq"))
+        pending.set_str("hasMore", ss_gp(st.share(), "hasMore"))
+        pending.set_str("pages", JsVal.of_array())
+        st.set_str("pendingHistory", pending.share())
+        st.set_str("jumpTargetSeq", seq_arg)
+        st.set_str("historyLoadStatus", JsVal.of_str("loading"))
+        ss_mark_dirty(st.share())
+        var gen = ss_gp(st.share(), "openGeneration")
+        var jst = JsVal.of_object()
+        jst.set_str("st", st.share())
+        jst.set_str("pending", pending)
+        jst.set_str("events", events)
+        jst.set_str("gen", gen)
+        jst.set_str("lastBefore", JsVal.of_int(0))
+        var p1 = promise_then(ss_jump_step(jst.share()), JsVal.of_undefined(), ss_mk_cb("jump_err", jst.share()))
+        var p2 = promise_finally(p1, ss_mk_cb("jump_fin", jst))
+        st.set_str("jumpPromise", p2.share())
+        return p2
+    }
+    if op == "jump_after_page" {
+        var inner = ss_gp(st.share(), "st")
+        var pending = ss_gp(st.share(), "pending")
+        var gen = ss_gp(st.share(), "gen").as_int()
+        var cur_ph = ss_gp(inner.share(), "pendingHistory")
+        if gen != ss_gp(inner.share(), "openGeneration").as_int() || !cur_ph.same_ref(pending.share()) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var last_before_f = ss_num_f64(ss_gp(st.share(), "lastBefore"))
+        if ss_num_f64(ss_gp(pending.share(), "beforeSeq")) >= last_before_f {
+            if ss_bool(ss_gp(pending, "hasMore")) {
+                inner.set_str("historyLoadStatus", JsVal.of_str("error"))
+            }
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if !ss_bool(ss_gp(pending, "hasMore")) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return ss_jump_step(st)
+    }
+    if op == "jump_err" {
+        var err = ss_arg(args, 0)
+        var inner = ss_gp(st.share(), "st")
+        var pending = ss_gp(st.share(), "pending")
+        var gen = ss_gp(st, "gen").as_int()
+        if gen == ss_gp(inner.share(), "openGeneration").as_int() && ss_gp(inner.share(), "pendingHistory").same_ref(pending) {
+            inner.set_str("historyLoadStatus", JsVal.of_str("error"))
+        }
+        if !is_remote_failure(err.share()) {
+            sess_log_error("[session-controller] loadThrough failed:", err)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "jump_fin" {
+        ss_jump_finalize(ss_gp(st.share(), "st"), ss_gp(st.share(), "pending"), ss_gp(st, "gen").as_int())
+        return JsVal.of_undefined()
+    }
+    if op == "resync" {
+        if ss_str(ss_gp(st.share(), "openState")) == "cold" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var cur_gen = ss_gp(st.share(), "openGeneration").as_int()
+        st.set_str("openGeneration", JsVal.of_int(cur_gen + 1))
+        ss_clear_older_history(st.share())
+        var events = ss_gp(st.share(), "events")
+        st.set_str("events", JsVal.of_undefined())
+        var dp = promise_resolve(JsVal.of_undefined())
+        if events.tag() != TAG_UNDEF {
+            var d_threw = false
+            var d_err = JsVal.of_undefined()
+            try {
+                dp = ss_call_0(ss_gp(events.share(), "dispose"), events)
+            } catch m {
+                d_threw = true
+                d_err = take_thrown_val(m)
+            }
+            if d_threw {
+                dp = promise_reject(d_err)
+            }
+        }
+        return promise_then(promise_resolve(dp), ss_mk_cb("resync_after_dispose", st), JsVal.of_undefined())
+    }
+    if op == "resync_after_dispose" {
+        st.set_str("openPromise", JsVal.of_null())
+        st.set_str("openState", JsVal.of_str("cold"))
+        st.set_str("openError", JsVal.of_null())
+        st.set_str("baseSeq", session_log_offset(JsVal.of_int(0)))
+        ss_mark_dirty(st.share())
+        return ss_open(st)
+    }
+    if op == "subscribe" {
+        var notifier = ss_gp(st, "notifier")
+        return ss_call_1(ss_gp(notifier.share(), "subscribe"), notifier, ss_arg(args, 0))
+    }
+    if op == "getSnapshot" {
+        var notifier = ss_gp(st.share(), "notifier")
+        var _f = ss_call_0(ss_gp(notifier.share(), "ensureFresh"), notifier)
+        return ss_gp(st, "snapshotCache")
+    }
+    if op == "handleRunning" {
+        var running = ss_bool(ss_arg(args, 0))
+        if running && ss_bool(ss_gp(st.share(), "blankBit")) {
+            st.set_str("blankBit", JsVal.of_bool(false))
+            ss_mark_dirty(st.share())
+        }
+        if running {
+            st.set_str("firstPromptPendingTurn", JsVal.of_bool(false))
+        }
+        if ss_bool(ss_gp(st.share(), "running")) == running {
+            return JsVal.of_undefined()
+        }
+        st.set_str("running", JsVal.of_bool(running))
+        ss_mark_dirty(st)
+        return JsVal.of_undefined()
+    }
+    if op == "configureSubagent" {
+        var next_addr = ss_arg(args, 0)
+        var cur_addr = ss_gp(st.share(), "address")
+        var cur_p = ss_gp(cur_addr.share(), "parentSessionId")
+        var next_p = ss_gp(next_addr.share(), "parentSessionId")
+        var cur_c = ss_gp(cur_addr.share(), "childSessionId")
+        var next_c = ss_gp(next_addr.share(), "childSessionId")
+        var cur_m = ss_gp(cur_addr.share(), "mode")
+        var next_m = ss_gp(next_addr.share(), "mode")
+        var same = cur_p.tag() == next_p.tag() && ss_str(cur_p) == ss_str(next_p) && cur_c.tag() == next_c.tag() && ss_str(cur_c) == ss_str(next_c) && cur_m.tag() == next_m.tag() && ss_str(cur_m) == ss_str(next_m)
+        st.set_str("address", next_addr)
+        if !same && ss_str(ss_gp(st.share(), "openState")) != "cold" {
+            var _r = ss_dispatch("resync", st, JsVal.of_undefined(), List<JsVal>.new())
+        } else {
+            ss_mark_dirty(st)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "handleBlank" {
+        var blank = ss_bool(ss_arg(args, 0))
+        var proj = ss_gp(st.share(), "projections")
+        var pvals = ss_call_0(ss_gp(proj.share(), "values"), proj)
+        var meta = ss_gp(pvals, "sessionListMetadata")
+        var meta_blank = ss_gp(meta, "blank")
+        var meta_not_false = !(meta_blank.tag() == TAG_BOOL && !meta_blank.as_bool())
+        blank = blank && meta_not_false
+        if blank == ss_bool(ss_gp(st.share(), "blankBit")) {
+            return JsVal.of_undefined()
+        }
+        if blank && (ss_bool(ss_gp(st.share(), "promptAttempted")) || ss_bool(ss_gp(st.share(), "running"))) {
+            return JsVal.of_undefined()
+        }
+        st.set_str("blankBit", JsVal.of_bool(blank))
+        ss_mark_dirty(st)
+        return JsVal.of_undefined()
+    }
+    if op == "handleRemoved" {
+        st.set_str("removed", JsVal.of_bool(true))
+        ss_mark_dirty(st)
+        return JsVal.of_undefined()
+    }
+    if op == "handleAgentError" {
+        st.set_str("lastAgentError", ss_arg(args, 0))
+        ss_mark_dirty(st)
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        var stop_inbox = ss_gp(st.share(), "stopObservingInbox")
+        if stop_inbox.tag() == TAG_FUNC {
+            var _u = ss_call_0(stop_inbox, JsVal.of_undefined())
+        }
+        var settlements = ss_gp(st.share(), "submissionSettlements")
+        var keys = ss_map_keys_copy(settlements.share())
+        var ki = 0
+        while ki < keys.len() {
+            var req_id = keys.get(ki).clone()
+            var settlement = ss_map_get(settlements.share(), req_id.clone())
+            if settlement.tag() != TAG_UNDEF {
+                var admitted = ss_gp(settlement, "admitted")
+                if admitted.tag() != TAG_UNDEF {
+                    ss_schedule_observed_retirement(st.share(), req_id, admitted)
+                } else {
+                    ss_retire_failed_submission(st.share(), req_id)
+                }
+            }
+            ki = ki + 1
+        }
+        var cur_gen = ss_gp(st.share(), "openGeneration").as_int()
+        st.set_str("openGeneration", JsVal.of_int(cur_gen + 1))
+        ss_clear_older_history(st.share())
+        var events = ss_gp(st.share(), "events")
+        st.set_str("events", JsVal.of_undefined())
+        if events.tag() == TAG_UNDEF {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var d_threw = false
+        var d_err = JsVal.of_undefined()
+        var dp = JsVal.of_undefined()
+        try {
+            dp = ss_call_0(ss_gp(events.share(), "dispose"), events)
+        } catch m {
+            d_threw = true
+            d_err = take_thrown_val(m)
+        }
+        if d_threw {
+            return promise_reject(d_err)
+        }
+        return promise_resolve(dp)
+    }
+    return JsVal.of_undefined()
+}
+
+type SsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ss_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), SsCb { op: op, st: st })
+}
+
+/// Construct a `Session` instance (`new Session(sessionId, remote, options)`).
+pub fn create_session(session_id JsVal, remote JsVal, options JsVal) JsVal {
+    var opts = options.share()
+    if is_nullable(opts.share()) {
+        opts = JsVal.of_object()
+    }
+    var projections = ss_gp(opts.share(), "projections")
+    if is_nullable(projections.share()) {
+        projections = create_projection_value_store()
+    }
+    var address = ss_gp(opts.share(), "address")
+
+    var st = JsVal.of_object()
+    st.set_str("sessionId", session_id.share())
+    st.set_str("remote", remote)
+    st.set_str("options", opts)
+    st.set_str("projections", projections.share())
+    st.set_str("address", address)
+    st.set_str("eventSource", create_mutable_session_event_source())
+    st.set_str("assistantStream", create_client_assistant_stream())
+    st.set_str("baseSeq", session_log_offset(JsVal.of_int(0)))
+    st.set_str("hasMore", JsVal.of_bool(false))
+    st.set_str("historyWasPartial", JsVal.of_bool(false))
+    st.set_str("openState", JsVal.of_str("cold"))
+    st.set_str("openError", JsVal.of_null())
+    st.set_str("openPromise", JsVal.of_null())
+    st.set_str("openGeneration", JsVal.of_int(0))
+    st.set_str("historyLoadStatus", JsVal.of_str("idle"))
+    st.set_str("olderRequest", JsVal.of_null())
+    st.set_str("jumpTargetSeq", JsVal.of_null())
+    st.set_str("jumpPromise", JsVal.of_null())
+    st.set_str("pendingHistory", JsVal.of_null())
+    st.set_str("running", JsVal.of_bool(false))
+    st.set_str("promptAttempted", JsVal.of_bool(false))
+    st.set_str("firstPromptPendingTurn", JsVal.of_bool(false))
+    st.set_str("blankBit", JsVal.of_bool(true))
+    st.set_str("removed", JsVal.of_bool(false))
+    st.set_str("promptError", JsVal.of_null())
+    st.set_str("lastAgentError", JsVal.of_null())
+    st.set_str("pendingSubmissions", JsVal.of_array())
+    st.set_str("acceptedSubmissions", JsVal.of_array())
+    st.set_str("submissionSettlements", JsVal.of_array())
+    st.set_str("events", JsVal.of_undefined())
+    st.set_str("actx", JsVal.of_undefined())
+    st.set_str("snapshotCache", JsVal.of_undefined())
+    st.set_str("stopObservingInbox", JsVal.of_undefined())
+    st.set_str("self", JsVal.of_undefined())
+
+    var notifier = create_notifier(ss_mk_cb("rebuild_snapshot", st.share()))
+    st.set_str("notifier", notifier)
+    st.set_str("snapshotCache", ss_build_snapshot(st.share()))
+
+    var inbox_face = ss_call_1(ss_gp(projections.share(), "faceOf"), projections, JsVal.of_str("inbox"))
+    var stop_inbox = ss_call_1(ss_gp(inbox_face.share(), "subscribe"), inbox_face, ss_mk_cb("on_inbox", st.share()))
+    st.set_str("stopObservingInbox", stop_inbox)
+
+    var obj = JsVal.of_object()
+    obj.set_str("sessionId", session_id)
+    obj.set_str("projections", ss_gp(st.share(), "projections"))
+    obj.set_str("eventSource", ss_gp(st.share(), "eventSource"))
+    obj.set_str("bindScope", ss_mk_cb("bindScope", st.share()))
+    obj.set_str("unbindScope", ss_mk_cb("unbindScope", st.share()))
+    obj.set_str("beginSubmission", ss_mk_cb("beginSubmission", st.share()))
+    obj.set_str("prompt", ss_mk_cb("prompt", st.share()))
+    obj.set_str("readAttachment", ss_mk_cb("readAttachment", st.share()))
+    obj.set_str("updateQueue", ss_mk_cb("updateQueue", st.share()))
+    obj.set_str("cancel", ss_mk_cb("cancel", st.share()))
+    obj.set_str("rename", ss_mk_cb("rename", st.share()))
+    obj.set_str("command", ss_mk_cb("command", st.share()))
+    obj.set_str("open", ss_mk_cb("open", st.share()))
+    obj.set_str("loadOlder", ss_mk_cb("loadOlder", st.share()))
+    obj.set_str("consumeOlder", ss_mk_cb("consumeOlder", st.share()))
+    obj.set_str("loadThrough", ss_mk_cb("loadThrough", st.share()))
+    obj.set_str("resync", ss_mk_cb("resync", st.share()))
+    obj.set_str("subscribe", ss_mk_cb("subscribe", st.share()))
+    obj.set_str("getSnapshot", ss_mk_cb("getSnapshot", st.share()))
+    obj.set_str("handleRunning", ss_mk_cb("handleRunning", st.share()))
+    obj.set_str("configureSubagent", ss_mk_cb("configureSubagent", st.share()))
+    obj.set_str("handleBlank", ss_mk_cb("handleBlank", st.share()))
+    obj.set_str("handleRemoved", ss_mk_cb("handleRemoved", st.share()))
+    obj.set_str("handleAgentError", ss_mk_cb("handleAgentError", st.share()))
+    obj.set_str("dispose", ss_mk_cb("dispose", st.share()))
+    st.set_str("self", obj.share())
+    return obj
+}
