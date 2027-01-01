@@ -1,6 +1,6 @@
 # PLAN-267: `@deepseek-ai/dsh-command-goal`
 
-- **Status**: In Progress
+- **Status**: Completed (archived)
 - **Upstream Anchor**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-command-goal` (1/1 closure)
 - **Depends On**: `027`, `048`, `074`, `176`
