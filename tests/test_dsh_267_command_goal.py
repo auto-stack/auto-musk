@@ -101,7 +101,7 @@ class Plan267CommandGoalTest(unittest.TestCase):
                 "wrong_edit_prefix_slice",
                 "packages/goal/command-goal/src/index.at",
                 'out.set_str("objective", JsVal.of_str(cg_trim(input.slice(4, input.len()).to(Str))))',
-                'out.set_str("objective", JsVal.of_str(cg_trim(input.slice(5, input.len()).to(Str))))',
+                'out.set_str("objective", JsVal.of_str(cg_trim(input.slice(3, input.len()).to(Str))))',
             ),
             (
                 "wrong_clear_message",
