@@ -111,16 +111,16 @@ class Plan265OfficeKitTest(unittest.TestCase):
                 'return "sess-" + sha256_hex(owner).slice(0, 24).to(Str)',
             ),
             (
-                "skip_queue_max_input_guard",
+                "wrong_queue_max_input_code",
                 "packages/document/office-kit/src/queue.at",
-                "if (sb.tag() == TAG_INT || sb.tag() == TAG_FLOAT) && q_num(sb) > max_in {",
-                "if false {",
+                'return promise_reject(office_kit_error_create("input-too-large", "The Office source exceeds maxInputBytes.", JsVal.of_undefined()))',
+                'return promise_reject(office_kit_error_create("failed", "The Office source exceeds maxInputBytes.", JsVal.of_undefined()))',
             ),
             (
                 "skip_max_source_guard",
                 "packages/document/office-kit/src/index.at",
                 "if max_src < max_in {",
-                "if false {",
+                "if max_src > max_in + 999999 {",
             ),
         ]
 
