@@ -13069,6 +13069,86 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_3_disabled_and_feedback_filter", (1, 2)),
         ),
     ),
+    "261": PlanSpec(
+        plan_id="261",
+        lock_key="261",
+        map_rel="upstream/maps/packages/skill/skill-filesystem/src/index.toml",
+        target_module="index",
+        target_rel="packages/skill/skill-filesystem/src/index.at",
+        test_rel="packages/skill/skill-filesystem/tests/dsh_skill_filesystem.spec.at",
+        upstream_filter="@deepseek-ai/dsh-skill-filesystem...",
+        upstream_spec_rel="packages/skill/skill-filesystem/tests/skill-filesystem.spec.ts",
+        extra_upstream_specs=("packages/skill/skill-filesystem/tests/skill-filesystem-watcher.spec.ts",),
+        tsconfig_pkg_name="@deepseek-ai/dsh-skill-filesystem",
+        tsconfig_expected_path="./packages/skill/skill-filesystem/src",
+        vitest_exclude_names=(
+            (
+                "publishes regular-file paths for linked skills while retaining their resource roots (filesystem service: false)",
+                "publishes regular-file paths for linked skills while retaining their resource roots (filesystem service: true)",
+                "refreshes frontmatter through a followed skill symlink",
+            )
+            if sys.platform == "win32"
+            else ()
+        ),
+        expected_vitest_count=36 if sys.platform == "win32" else 39,
+        expected_vitest_pending=3 if sys.platform == "win32" else 0,
+        expected_vitest_total_count=39,
+        vitest_extra_args=("--testTimeout=60000", "--no-file-parallelism", "--maxWorkers=1"),
+        expected_auto_cases=3,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("util_values", "packages/util/values"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("dsh_brand", "packages/util/brand"),
+            ("home_paths", "packages/util/home-paths"),
+            ("dsh_scope", "packages/core/scope"),
+            ("dsh_skill", "packages/skill/skill"),
+            ("dsh_skill_filesystem", "packages/skill/skill-filesystem"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-skill-filesystem.ts",
+        type_probe_rel="tools/dsh/probes/dsh-skill-filesystem-types.ts",
+        ts_typeprobe_dts_refs=(
+            (
+                "vendor/schemastery",
+                "@deepseek-ai/schemastery",
+                "vendor/schemastery/lib/types/index.d.ts",
+            ),
+            (
+                "vendor/loader",
+                "@deepseek-ai/cordis-plugin-loader",
+                "vendor/loader/lib/types/index.d.ts",
+            ),
+            (
+                "vendor/include",
+                "@deepseek-ai/cordis-plugin-include",
+                "vendor/include/lib/types/index.d.ts",
+            ),
+        ),
+        pnpm_filters=(
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-home-paths...",
+            "@deepseek-ai/dsh-fs...",
+            "@deepseek-ai/dsh-skill...",
+            "@deepseek-ai/dsh-skill-filesystem...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_cordis_dts=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_constants_and_config", (1, 2)),
+            ("case_2_discovery_and_policy", (1, 2)),
+            ("case_3_errors_and_isolation", (1, 2)),
+        ),
+    ),
 }
 
 

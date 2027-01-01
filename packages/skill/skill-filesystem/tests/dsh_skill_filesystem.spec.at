@@ -1,0 +1,386 @@
+// Behavioral parity spec for PLAN-261 (`@deepseek-ai/dsh-skill-filesystem`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_skill_filesystem.index.PLUGIN_NAME
+use dsh_skill_filesystem.index.fs_skill_provider_create
+use dsh_skill_filesystem.index.inject_services
+use dsh_skill_filesystem.index.reset_skill_fs_host
+use dsh_skill_filesystem.index.set_skill_fs_host
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_OBJECT {
+        var m = gp(e, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    if e.tag() == TAG_STR { return e.as_str() }
+    return ""
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn norm_slashes(p Str) Str {
+    var out = ""
+    var i = 0
+    while i < p.len() {
+        var c = p.slice(i, i + 1).to(Str)
+        if c == "\\" { out = out + "/" } else { out = out + c }
+        i = i + 1
+    }
+    if out.len() >= 3 && out.slice(1, 3).to(Str) == ":/" {
+        out = out.slice(2, out.len()).to(Str)
+    }
+    return out
+}
+
+fn make_entry(name Str, etype Str, path Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str(name))
+    e.set_str("type", JsVal.of_str(etype))
+    e.set_str("path", JsVal.of_str(path))
+    return e
+}
+
+fn sp_dispatch(kind Str, data JsVal, args List<JsVal>) JsVal {
+    if kind == "noop" {
+        return JsVal.of_undefined()
+    }
+    if kind == "access" {
+        var p = norm_slashes(args.get(0).as_str())
+        if p == "/proj/.git" { return JsVal.of_bool(true) }
+        return JsVal.of_bool(false)
+    }
+    if kind == "readdir" {
+        var p = norm_slashes(args.get(0).as_str())
+        var arr = JsVal.of_array()
+        if p == "/proj/.dsh/skills" {
+            arr.arr_push(make_entry("alpha", "directory", "/proj/.dsh/skills/alpha"))
+        } else if p == "/dsh-home/skills" {
+            arr.arr_push(make_entry(".system", "directory", "/dsh-home/skills/.system"))
+            arr.arr_push(make_entry("beta", "directory", "/dsh-home/skills/beta"))
+        } else if p == "/custom" {
+            arr.arr_push(make_entry("flat.md", "file", "/custom/flat.md"))
+        } else if p == "/bad-skills" {
+            arr.arr_push(make_entry("legacy.md", "file", "/bad-skills/legacy.md"))
+            arr.arr_push(make_entry("badname.md", "file", "/bad-skills/badname.md"))
+        }
+        return arr
+    }
+    if kind == "readFile" {
+        var p = norm_slashes(args.get(0).as_str())
+        if p == "/proj/.dsh/skills/alpha/SKILL.md" {
+            return JsVal.of_str("---\nname: alpha-skill\ndescription: Alpha helper skill\nwhen-to-use: When alpha is needed\ndisable-model-invocation: true\nuser-invocable: yes\n---\nAlpha body content.\n")
+        }
+        if p == "/dsh-home/skills/.system/SKILL.md" {
+            return JsVal.of_str("---\nname: hidden-sys\ndescription: hidden\n---\nsecret\n")
+        }
+        if p == "/dsh-home/skills/beta/SKILL.md" {
+            return JsVal.of_str("---\nname: beta-skill\ndescription: Beta skill\n---\nBeta body.\n")
+        }
+        if p == "/custom/flat.md" {
+            return JsVal.of_str("---\nname: flat-skill\ndescription: Flat skill\nuser-invocable: false\n---\nFlat body.\n")
+        }
+        if p == "/bad-skills/legacy.md" {
+            return JsVal.of_str("---\nname: legacy-skill\ndescription: Bad\nuserInvocable: false\n---\nbody\n")
+        }
+        if p == "/bad-skills/badname.md" {
+            return JsVal.of_str("---\nname: Bad_Name\ndescription: Bad name\n---\nbody\n")
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub kind Str
+    pub data JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.kind.clone(), .data.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { kind: .kind.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn make_ctrl() JsVal {
+    var ctrl = JsVal.of_object()
+    ctrl.set_str("invalidate", register_js_function("invalidate", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "noop", data: JsVal.of_object() }))
+    return ctrl
+}
+
+fn str_lt(a Str, b Str) bool {
+    var an = a.len()
+    var bn = b.len()
+    var lim = an
+    if bn < lim { lim = bn }
+    var i = 0
+    while i < lim {
+        var ac = a.char_at(i).to_codepoint()
+        var bc = b.char_at(i).to_codepoint()
+        if ac != bc { return ac < bc }
+        i = i + 1
+    }
+    return an < bn
+}
+
+fn sort_strs(xs List<Str>) Str {
+    // Simple insertion sort matching ASCII lexicographical order
+    var sorted = List<Str>.new()
+    var i = 0
+    while i < xs.len() {
+        sorted.push(xs.get(i).clone())
+        i = i + 1
+    }
+    var n = sorted.len()
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            if str_lt(sorted.get(b).clone(), sorted.get(a).clone()) {
+                var tmp = sorted.get(a).clone()
+                sorted.set(a, sorted.get(b).clone())
+                sorted.set(b, tmp.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    var out = ""
+    var k = 0
+    while k < n {
+        if k > 0 { out = out + "," }
+        out = out + sorted.get(k).clone()
+        k = k + 1
+    }
+    return out
+}
+
+fn case_1_constants_and_config() void {
+    var inj = inject_services()
+    var bad_stab = false
+    try {
+        var c = Context.new()
+        var cfg = JsVal.of_object()
+        cfg.set_str("watch", JsVal.of_bool(false))
+        cfg.set_str("watchStabilityThresholdMs", JsVal.of_int(0))
+        cfg.set_str("includeDefaultRoots", JsVal.of_bool(false))
+        var _p = fs_skill_provider_create(c.js_val, make_ctrl(), cfg)
+    } catch m {
+        bad_stab = str_contains(err_msg(take_thrown_val(m)), "watchStabilityThresholdMs must be a positive integer")
+    }
+    var bad_maxp = false
+    try {
+        var c = Context.new()
+        var cfg = JsVal.of_object()
+        cfg.set_str("watch", JsVal.of_bool(false))
+        cfg.set_str("watchMaxProjects", JsVal.of_int(-1))
+        cfg.set_str("includeDefaultRoots", JsVal.of_bool(false))
+        var _p = fs_skill_provider_create(c.js_val, make_ctrl(), cfg)
+    } catch m {
+        bad_maxp = str_contains(err_msg(take_thrown_val(m)), "watchMaxProjects must be a positive integer")
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    f1.set_str("injectLen", JsVal.of_int(inj.len()))
+    f1.set_str("inject0", JsVal.of_str(inj.get(0).clone()))
+    emit("case_1_constants_and_config", 1, "constants", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badStability", JsVal.of_bool(bad_stab))
+    f2.set_str("badMaxProj", JsVal.of_bool(bad_maxp))
+    emit("case_1_constants_and_config", 2, "config_errors", f2)
+    print("CASE_PASS|case_1_constants_and_config")
+}
+
+fn case_2_discovery_and_policy() void {
+    var host = JsVal.of_object()
+    host.set_str("access", register_js_function("access", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "access", data: JsVal.of_object() }))
+    host.set_str("readdir", register_js_function("readdir", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "readdir", data: JsVal.of_object() }))
+    host.set_str("readFile", register_js_function("readFile", FN_REGULAR, false, JsVal.of_undefined(), SpecCb { kind: "readFile", data: JsVal.of_object() }))
+    set_skill_fs_host(host)
+
+    var ctx = Context.new()
+    var cfg = JsVal.of_object()
+    cfg.set_str("dshHome", JsVal.of_str("/dsh-home"))
+    cfg.set_str("agentsHome", JsVal.of_str("/agents-home"))
+    var custom = JsVal.of_array()
+    custom.arr_push(JsVal.of_str("/custom"))
+    cfg.set_str("customSkillDirs", custom)
+    cfg.set_str("watch", JsVal.of_bool(false))
+    var prov = fs_skill_provider_create(ctx.js_val, make_ctrl(), cfg)
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", JsVal.of_str("/proj"))
+    var p_list = call_1(gp(prov.share(), "list"), prov.share(), opts.share())
+    drain_microtasks()
+    var cands = promise_value(p_list)
+    var names_list = List<Str>.new()
+    var has_hidden_sys = false
+    var alpha = JsVal.of_undefined()
+    var flat = JsVal.of_undefined()
+    var i = 0
+    if cands.tag() == TAG_ARRAY {
+        while i < cands.arr_len() {
+            var c = cands.arr_get(i)
+            var nm_v = gp(c.share(), "name")
+            if nm_v.tag() == TAG_STR {
+                var nm = nm_v.as_str()
+                names_list.push(nm.clone())
+                if nm == "hidden-sys" { has_hidden_sys = true }
+                if nm == "alpha-skill" { alpha = c.share() }
+                if nm == "flat-skill" { flat = c.share() }
+            }
+            i = i + 1
+        }
+    }
+
+    var alpha_rank = -1
+    var alpha_mi = false
+    var alpha_ui = false
+    var loaded_has_body = false
+    if alpha.tag() == TAG_OBJECT {
+        var ar = gp(alpha.share(), "rank")
+        if ar.tag() == TAG_INT { alpha_rank = ar.as_int() }
+        var ainv = gp(alpha.share(), "invocation")
+        var ami = gp(ainv.share(), "modelInvocable")
+        var aui = gp(ainv, "userInvocable")
+        if ami.tag() == TAG_BOOL { alpha_mi = ami.as_bool() }
+        if aui.tag() == TAG_BOOL { alpha_ui = aui.as_bool() }
+        var p_get = call_2(gp(prov.share(), "get"), prov, alpha, opts)
+        drain_microtasks()
+        var loaded = promise_value(p_get)
+        var lc = gp(loaded, "content")
+        if lc.tag() == TAG_STR {
+            loaded_has_body = str_contains(lc.as_str(), "Alpha body content.")
+        }
+    }
+
+    var flat_rank = -1
+    var flat_ui = true
+    if flat.tag() == TAG_OBJECT {
+        var fr = gp(flat.share(), "rank")
+        if fr.tag() == TAG_INT { flat_rank = fr.as_int() }
+        var fui = gp(gp(flat, "invocation"), "userInvocable")
+        if fui.tag() == TAG_BOOL { flat_ui = fui.as_bool() }
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("count", JsVal.of_int(names_list.len()))
+    f1.set_str("names", JsVal.of_str(sort_strs(names_list)))
+    f1.set_str("hasHiddenSys", JsVal.of_bool(has_hidden_sys))
+    emit("case_2_discovery_and_policy", 1, "list_summary", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("alphaRank", JsVal.of_int(alpha_rank))
+    f2.set_str("alphaModelInvocable", JsVal.of_bool(alpha_mi))
+    f2.set_str("alphaUserInvocable", JsVal.of_bool(alpha_ui))
+    f2.set_str("flatRank", JsVal.of_int(flat_rank))
+    f2.set_str("flatUserInvocable", JsVal.of_bool(flat_ui))
+    f2.set_str("loadedHasBody", JsVal.of_bool(loaded_has_body))
+    emit("case_2_discovery_and_policy", 2, "invocation_and_body", f2)
+    print("CASE_PASS|case_2_discovery_and_policy")
+}
+
+fn case_3_errors_and_isolation() void {
+    var ctx3 = Context.new()
+    var cfg3 = JsVal.of_object()
+    cfg3.set_str("includeDefaultRoots", JsVal.of_bool(false))
+    var custom3 = JsVal.of_array()
+    custom3.arr_push(JsVal.of_str("/bad-skills"))
+    cfg3.set_str("customSkillDirs", custom3)
+    cfg3.set_str("watch", JsVal.of_bool(false))
+    var prov3 = fs_skill_provider_create(ctx3.js_val, make_ctrl(), cfg3)
+    var p_res = call_1(gp(prov3.share(), "list"), prov3.share(), JsVal.of_object())
+    drain_microtasks()
+    var res3 = promise_value(p_res)
+    var cnt = 0
+    var complete = true
+    if res3.tag() == TAG_ARRAY {
+        cnt = res3.arr_len()
+    } else if res3.tag() == TAG_OBJECT {
+        var cs = gp(res3.share(), "candidates")
+        if cs.tag() == TAG_ARRAY { cnt = cs.arr_len() }
+        var cv = gp(res3, "complete")
+        if cv.tag() == TAG_BOOL { complete = cv.as_bool() }
+    }
+    var pname_v = gp(prov3, "name")
+    var pname = ""
+    if pname_v.tag() == TAG_STR { pname = pname_v.as_str() }
+    reset_skill_fs_host()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("count", JsVal.of_int(cnt))
+    f1.set_str("complete", JsVal.of_bool(complete))
+    emit("case_3_errors_and_isolation", 1, "legacy_and_bad_name", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("providerName", JsVal.of_str(pname))
+    emit("case_3_errors_and_isolation", 2, "provider_name", f2)
+    print("CASE_PASS|case_3_errors_and_isolation")
+}
+
+fn main() {
+    case_1_constants_and_config()
+    case_2_discovery_and_policy()
+    case_3_errors_and_isolation()
+    print("ALL_SPEC_PASS|3")
+}

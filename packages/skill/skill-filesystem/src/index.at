@@ -1,0 +1,1005 @@
+// Pure Auto `@deepseek-ai/dsh-skill-filesystem` mirrored from
+// `packages/skill/skill-filesystem/src/index.ts`
+// (blob ea39cefb3d9f8e7b65150d64583360572fa6b346) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.enqueue_microtask
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use home_paths.index.hp_dirname
+use home_paths.index.hp_join
+use home_paths.index.hp_resolve
+use home_paths.index.resolve_agents_home
+use home_paths.index.resolve_dsh_home
+use dsh_skill.index.BUNDLED_SKILL_RANK
+use dsh_skill.index.is_skill_name
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+pub const PROJECT_DSH_RANK int = 100
+pub const PROJECT_AGENTS_RANK int = 200
+pub const CUSTOM_RANK int = 300
+pub const USER_DSH_RANK int = 400
+pub const USER_AGENTS_RANK int = 500
+pub const DEFAULT_WATCH_STABILITY_THRESHOLD_MS int = 200
+pub const DEFAULT_WATCH_POLL_INTERVAL_MS int = 100
+pub const DEFAULT_WATCH_MAX_PROJECTS int = 128
+
+/// Cordis plugin name.
+pub const PLUGIN_NAME Str = "skill-filesystem"
+
+/// Services required before registration.
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("skills")
+    return out
+}
+
+/// Type marker for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Type marker for `FileSystemSkillProvider`.
+pub type FileSystemSkillProvider {
+    pub js_val JsVal
+}
+
+/// Optional host seam abstracting `node:fs/promises` and `chokidar`.
+/// Shape: `{ access?(path) -> bool, readdir?(path) -> [{name,type,path}], realpath?(path) -> string, readFile?(path) -> string, env?: object, sep?: string }`
+var _sfs_host_box List<JsVal> = List<JsVal>.new()
+
+pub fn set_skill_fs_host(host JsVal) void {
+    _sfs_host_box.clear()
+    _sfs_host_box.push(host.share())
+}
+
+pub fn reset_skill_fs_host() void {
+    _sfs_host_box.clear()
+}
+
+fn sfs_get_host() JsVal {
+    if _sfs_host_box.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return _sfs_host_box.get(0).share()
+}
+
+/// Build Config schema metadata mirroring upstream Schemastery `Config`.
+pub fn config_schema() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("kind", JsVal.of_str("object"))
+    var fields = JsVal.of_object()
+    var pn = JsVal.of_object()
+    pn.set_str("kind", JsVal.of_str("string"))
+    pn.set_str("min", JsVal.of_int(1))
+    pn.set_str("default", JsVal.of_str("filesystem"))
+    fields.set_str("providerName", pn)
+    var idr = JsVal.of_object()
+    idr.set_str("kind", JsVal.of_str("boolean"))
+    idr.set_str("default", JsVal.of_bool(true))
+    fields.set_str("includeDefaultRoots", idr)
+    var wp = JsVal.of_object()
+    wp.set_str("kind", JsVal.of_str("boolean"))
+    wp.set_str("default", JsVal.of_bool(true))
+    fields.set_str("watch", wp)
+    var mp = JsVal.of_object()
+    mp.set_str("kind", JsVal.of_str("number"))
+    mp.set_str("default", JsVal.of_int(DEFAULT_WATCH_MAX_PROJECTS))
+    fields.set_str("watchMaxProjects", mp)
+    s.set_str("fields", fields)
+    return s
+}
+
+fn sfs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sfs_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sfs_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn sfs_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sfs_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sfs_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg, ""))
+}
+
+fn sfs_throw_type(msg Str) void {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("name", JsVal.of_str("TypeError"))
+    throw_js_val(err)
+}
+
+fn sfs_is_ws(cp int) bool {
+    return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 160 || cp == 0x3000 || cp == 0xFEFF
+}
+
+fn sfs_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && sfs_is_ws(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && sfs_is_ws(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn sfs_ascii_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sfs_ends_with(s Str, suffix Str) bool {
+    var sl = s.len()
+    var xl = suffix.len()
+    if xl > sl { return false }
+    return s.slice(sl - xl, sl).to(Str) == suffix
+}
+
+fn sfs_starts_with(s Str, prefix Str) bool {
+    var pl = prefix.len()
+    if pl > s.len() { return false }
+    return s.slice(0, pl).to(Str) == prefix
+}
+
+fn sfs_str_join2(a Str, b Str) Str {
+    var parts = List<Str>.new()
+    parts.push(a.clone())
+    parts.push(b.clone())
+    return hp_join(parts)
+}
+
+fn sfs_is_pos_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() >= 1
+    }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if (f - f) != 0.0d { return false }
+        var iv = f.to(i64)
+        return iv.to(f64) == f && iv >= 1
+    }
+    return false
+}
+
+fn sfs_assert_pos_int(field Str, val JsVal) int {
+    if !(sfs_is_pos_int(val.share())) {
+        sfs_throw_type("skill-filesystem: " + field + " must be a positive integer")
+        return 0
+    }
+    if val.tag() == TAG_INT { return val.as_int() }
+    return val.as_f64().to(i64).to(int)
+}
+
+fn sfs_resolve_watch_config(config JsVal) JsVal {
+    var stab_v = sfs_gp(config.share(), "watchStabilityThresholdMs")
+    var poll_v = sfs_gp(config.share(), "watchPollIntervalMs")
+    var maxp_v = sfs_gp(config.share(), "watchMaxProjects")
+    if stab_v.tag() == TAG_UNDEF { stab_v = JsVal.of_int(DEFAULT_WATCH_STABILITY_THRESHOLD_MS) }
+    if poll_v.tag() == TAG_UNDEF { poll_v = JsVal.of_int(DEFAULT_WATCH_POLL_INTERVAL_MS) }
+    if maxp_v.tag() == TAG_UNDEF { maxp_v = JsVal.of_int(DEFAULT_WATCH_MAX_PROJECTS) }
+    var stab = sfs_assert_pos_int("watchStabilityThresholdMs", stab_v)
+    var poll = sfs_assert_pos_int("watchPollIntervalMs", poll_v)
+    var maxp = sfs_assert_pos_int("watchMaxProjects", maxp_v)
+    var w_v = sfs_gp(config.share(), "watch")
+    var up_v = sfs_gp(config.share(), "watchUsePolling")
+    var fs_v = sfs_gp(config, "watchFollowSymlinks")
+    var out = JsVal.of_object()
+    var enabled = true
+    if w_v.tag() == TAG_BOOL { enabled = w_v.as_bool() }
+    var use_polling = false
+    if up_v.tag() == TAG_BOOL { use_polling = up_v.as_bool() }
+    var follow_sym = true
+    if fs_v.tag() == TAG_BOOL { follow_sym = fs_v.as_bool() }
+    out.set_str("enabled", JsVal.of_bool(enabled))
+    out.set_str("usePolling", JsVal.of_bool(use_polling))
+    out.set_str("stabilityThresholdMs", JsVal.of_int(stab))
+    out.set_str("pollIntervalMs", JsVal.of_int(poll))
+    out.set_str("maxProjects", JsVal.of_int(maxp))
+    out.set_str("followSymlinks", JsVal.of_bool(follow_sym))
+    return out
+}
+
+fn sfs_split_lines(raw Str) List<Str> {
+    var out = List<Str>.new()
+    var n = raw.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if raw.char_at(i).to_codepoint() == 10 {
+            var end = i
+            if end > start && raw.char_at(end - 1).to_codepoint() == 13 {
+                end = end - 1
+            }
+            out.push(raw.slice(start, end).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start <= n {
+        var end = n
+        if end > start && raw.char_at(end - 1).to_codepoint() == 13 {
+            end = end - 1
+        }
+        out.push(raw.slice(start, end).to(Str))
+    }
+    return out
+}
+
+fn sfs_index_of_char(s Str, cp int) int {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == cp { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sfs_parse_yaml_scalar(raw_val Str) JsVal {
+    var t = sfs_trim(raw_val)
+    var n = t.len()
+    if n == 0 || t == "null" || t == "~" {
+        return JsVal.of_null()
+    }
+    var first = t.char_at(0).to_codepoint()
+    if first == 34 {
+        if n < 2 || t.char_at(n - 1).to_codepoint() != 34 {
+            sfs_throw("YAMLParseError: missing closing double quote")
+        }
+        return JsVal.of_str(t.slice(1, n - 1).to(Str))
+    }
+    if first == 39 {
+        if n < 2 || t.char_at(n - 1).to_codepoint() != 39 {
+            sfs_throw("YAMLParseError: missing closing single quote")
+        }
+        return JsVal.of_str(t.slice(1, n - 1).to(Str))
+    }
+    var lower = sfs_ascii_lower(t.clone())
+    if lower == "true" { return JsVal.of_bool(true) }
+    if lower == "false" { return JsVal.of_bool(false) }
+    if t == "0" { return JsVal.of_int(0) }
+    if t == "1" { return JsVal.of_int(1) }
+    return JsVal.of_str(t)
+}
+
+/// Parse YAML frontmatter block delimited by `---` lines.
+pub fn parse_frontmatter(raw Str) JsVal {
+    var first_nl = sfs_index_of_char(raw.clone(), 10)
+    if first_nl < 0 { return JsVal.of_undefined() }
+    var first_line = raw.slice(0, first_nl).to(Str)
+    if first_line.len() > 0 && first_line.char_at(first_line.len() - 1).to_codepoint() == 13 {
+        first_line = first_line.slice(0, first_line.len() - 1).to(Str)
+    }
+    if first_line != "---" { return JsVal.of_undefined() }
+    var start = first_nl + 1
+    var line_start = start
+    var close_start = -1
+    var body_start = -1
+    while line_start <= raw.len() {
+        var next_nl = -1
+        var j = line_start
+        while j < raw.len() {
+            if raw.char_at(j).to_codepoint() == 10 {
+                next_nl = j
+                break
+            }
+            j = j + 1
+        }
+        var line_end = raw.len()
+        if next_nl >= 0 { line_end = next_nl }
+        var line = raw.slice(line_start, line_end).to(Str)
+        if line.len() > 0 && line.char_at(line.len() - 1).to_codepoint() == 13 {
+            line = line.slice(0, line.len() - 1).to(Str)
+        }
+        if line == "---" {
+            close_start = line_start
+            if next_nl < 0 { body_start = raw.len() } else { body_start = next_nl + 1 }
+            break
+        }
+        if next_nl < 0 { break }
+        line_start = next_nl + 1
+    }
+    if close_start < 0 { return JsVal.of_undefined() }
+    var yaml_text = raw.slice(start, close_start).to(Str)
+    var lines = sfs_split_lines(yaml_text)
+    var data = JsVal.of_object()
+    var in_metadata = false
+    var meta_obj = JsVal.of_object()
+    var li = 0
+    while li < lines.len() {
+        var line = lines.get(li).clone()
+        var trimmed = sfs_trim(line.clone())
+        if trimmed.len() == 0 || sfs_starts_with(trimmed.clone(), "#") {
+            li = li + 1
+            continue
+        }
+        var indented = sfs_starts_with(line.clone(), " ") || sfs_starts_with(line, "\t")
+        var colon = sfs_index_of_char(trimmed.clone(), 58)
+        if colon <= 0 {
+            sfs_throw("YAMLParseError: expected key: value")
+        }
+        var key = sfs_trim(trimmed.slice(0, colon).to(Str))
+        var val_str = sfs_trim(trimmed.slice(colon + 1, trimmed.len()).to(Str))
+        if indented && in_metadata {
+            meta_obj.set_str(key, sfs_parse_yaml_scalar(val_str))
+        } else {
+            in_metadata = false
+            if key == "metadata" && val_str.len() == 0 {
+                in_metadata = true
+                meta_obj = JsVal.of_object()
+                data.set_str("metadata", meta_obj.share())
+            } else {
+                data.set_str(key, sfs_parse_yaml_scalar(val_str))
+            }
+        }
+        li = li + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("data", data)
+    out.set_str("body", JsVal.of_str(raw.slice(body_start, raw.len()).to(Str)))
+    return out
+}
+
+fn sfs_reject_legacy_key(data JsVal, legacy Str, canonical Str) void {
+    if data.has_own(JsKey.str(legacy)) {
+        sfs_throw("frontmatter field \"" + legacy + "\" is unsupported; use \"" + canonical + "\"")
+    }
+}
+
+fn sfs_frontmatter_bool(data JsVal, key Str) JsVal {
+    var jk = JsKey.str(key)
+    if !(data.has_own(jk)) {
+        return JsVal.of_undefined()
+    }
+    var val = data.get_prop(jk)
+    if val.tag() == TAG_BOOL { return val }
+    if val.tag() == TAG_INT {
+        if val.as_int() == 1 { return JsVal.of_bool(true) }
+        if val.as_int() == 0 { return JsVal.of_bool(false) }
+    }
+    if val.tag() == TAG_STR {
+        var s = sfs_ascii_lower(val.as_str())
+        if s == "1" || s == "true" || s == "yes" || s == "on" { return JsVal.of_bool(true) }
+        if s == "0" || s == "false" || s == "no" || s == "off" { return JsVal.of_bool(false) }
+    }
+    sfs_throw_type("frontmatter field \"" + key + "\" must be a boolean")
+    return JsVal.of_undefined()
+}
+
+/// Parse invocation policy flags (`disable-model-invocation`, `user-invocable`), rejecting legacy keys.
+pub fn parse_invocation_policy(data JsVal) JsVal {
+    sfs_reject_legacy_key(data.share(), "disableModelInvocation", "disable-model-invocation")
+    sfs_reject_legacy_key(data.share(), "modelInvocable", "disable-model-invocation")
+    sfs_reject_legacy_key(data.share(), "userInvocable", "user-invocable")
+    var dm_val = sfs_frontmatter_bool(data.share(), "disable-model-invocation")
+    var ui_val = sfs_frontmatter_bool(data, "user-invocable")
+    var model_inv = !(dm_val.tag() == TAG_BOOL && dm_val.as_bool())
+    var user_inv = !(ui_val.tag() == TAG_BOOL && !(ui_val.as_bool()))
+    var out = JsVal.of_object()
+    out.set_str("modelInvocable", JsVal.of_bool(model_inv))
+    out.set_str("userInvocable", JsVal.of_bool(user_inv))
+    return out
+}
+
+fn sfs_str_field(data JsVal, key Str) Str {
+    var jk = JsKey.str(key)
+    if !(data.has_own(jk)) { return "" }
+    var v = data.get_prop(jk)
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn sfs_normalize_slashes(p Str) Str {
+    var out = ""
+    var i = 0
+    while i < p.len() {
+        var c = p.slice(i, i + 1).to(Str)
+        if c == "\\" {
+            out = out + "/"
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sfs_strip_trailing_slash(p Str) Str {
+    var end = p.len()
+    while end > 1 && p.slice(end - 1, end).to(Str) == "/" {
+        end = end - 1
+    }
+    return p.slice(0, end).to(Str)
+}
+
+/// Split `path` relative to `root` into path segments, or return undefined if outside `root`.
+pub fn contained_segments(root Str, target_path Str) JsVal {
+    var nr = sfs_strip_trailing_slash(sfs_normalize_slashes(root))
+    var nt = sfs_strip_trailing_slash(sfs_normalize_slashes(target_path))
+    if nt == nr {
+        return JsVal.of_array()
+    }
+    var prefix = nr + "/"
+    if nr == "/" { prefix = "/" }
+    if !(sfs_starts_with(nt.clone(), prefix.clone())) {
+        return JsVal.of_undefined()
+    }
+    var rel = nt.slice(prefix.len(), nt.len()).to(Str)
+    var out = JsVal.of_array()
+    var start = 0
+    var i = 0
+    while i < rel.len() {
+        if rel.slice(i, i + 1).to(Str) == "/" {
+            if i > start {
+                out.arr_push(JsVal.of_str(rel.slice(start, i).to(Str)))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < rel.len() {
+        out.arr_push(JsVal.of_str(rel.slice(start, rel.len()).to(Str)))
+    }
+    return out
+}
+
+/// Check whether a watch event under `root` is relevant to skill discovery.
+pub fn is_relevant_watch_event(root JsVal, ev_name Str, target_path Str) bool {
+    var rpath = sfs_gp(root.share(), "path").as_str()
+    var segs = contained_segments(rpath, target_path)
+    if segs.tag() != TAG_ARRAY { return false }
+    var slen = segs.arr_len()
+    if slen == 0 {
+        return ev_name == "addDir" || ev_name == "unlinkDir"
+    }
+    var skip_v = sfs_gp(root, "skipSystem")
+    var skip_sys = skip_v.tag() == TAG_BOOL && skip_v.as_bool()
+    var seg0 = segs.arr_get(0).as_str()
+    if skip_sys && seg0 == ".system" { return false }
+    if slen == 1 {
+        if ev_name == "addDir" || ev_name == "unlinkDir" { return true }
+        return sfs_ends_with(seg0, ".md")
+    }
+    if slen == 2 {
+        var seg1 = segs.arr_get(1).as_str()
+        return seg1 == "SKILL.md" && ev_name != "addDir" && ev_name != "unlinkDir"
+    }
+    return false
+}
+
+/// Check whether `target_path` could be a skill file under `root`.
+pub fn is_potential_skill_path(root JsVal, target_path Str) bool {
+    var rpath = sfs_gp(root.share(), "path").as_str()
+    var segs = contained_segments(rpath, target_path)
+    if segs.tag() != TAG_ARRAY { return false }
+    var slen = segs.arr_len()
+    if slen == 0 || slen > 2 { return false }
+    var skip_v = sfs_gp(root, "skipSystem")
+    var skip_sys = skip_v.tag() == TAG_BOOL && skip_v.as_bool()
+    var seg0 = segs.arr_get(0).as_str()
+    if skip_sys && seg0 == ".system" { return false }
+    if slen == 1 {
+        return sfs_ends_with(seg0, ".md")
+    }
+    return segs.arr_get(1).as_str() == "SKILL.md"
+}
+
+fn sfs_mutation_tool_name(actor JsVal) Str {
+    if actor.tag() != TAG_OBJECT { return "" }
+    var n = sfs_gp(actor, "name")
+    if n.tag() == TAG_STR {
+        var s = n.as_str()
+        if s == "edit" || s == "write" { return s }
+    }
+    return ""
+}
+
+fn sfs_host_access(p Str) bool {
+    var host = sfs_get_host()
+    if host.tag() != TAG_OBJECT { return false }
+    var fn_v = sfs_gp(host.share(), "access")
+    if fn_v.tag() != TAG_FUNC { return false }
+    var res = sfs_call_1(fn_v, host, JsVal.of_str(p))
+    return res.tag() == TAG_BOOL && res.as_bool()
+}
+
+fn sfs_host_readdir(p Str) JsVal {
+    var host = sfs_get_host()
+    if host.tag() != TAG_OBJECT { return JsVal.of_array() }
+    var fn_v = sfs_gp(host.share(), "readdir")
+    if fn_v.tag() != TAG_FUNC { return JsVal.of_array() }
+    return sfs_call_1(fn_v, host, JsVal.of_str(p))
+}
+
+fn sfs_host_read_file(p Str) JsVal {
+    var host = sfs_get_host()
+    if host.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var fn_v = sfs_gp(host.share(), "readFile")
+    if fn_v.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return sfs_call_1(fn_v, host, JsVal.of_str(p))
+}
+
+fn sfs_host_env() JsVal {
+    var host = sfs_get_host()
+    if host.tag() == TAG_OBJECT {
+        var ev = sfs_gp(host, "env")
+        if ev.tag() == TAG_OBJECT { return ev }
+    }
+    return JsVal.of_object()
+}
+
+fn sfs_find_project_root(cwd Str) Str {
+    var current = cwd.clone()
+    var steps = 0
+    while steps < 128 {
+        if sfs_host_access(sfs_str_join2(current.clone(), ".git")) {
+            return current
+        }
+        var parent = hp_dirname(current.clone())
+        if parent == current {
+            return cwd
+        }
+        current = parent
+        steps = steps + 1
+    }
+    return cwd
+}
+
+fn sfs_parse_skill_file(ctx_js JsVal, path Str) JsVal {
+    var raw_v = sfs_host_read_file(path.clone())
+    if raw_v.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = parse_frontmatter(raw_v.as_str())
+    } catch m {
+        var _e = take_thrown_val(m)
+        sfs_warn(ctx_js, "skill file " + path + " ignored: invalid YAML frontmatter")
+        return JsVal.of_undefined()
+    }
+    if parsed.tag() != TAG_OBJECT {
+        sfs_warn(ctx_js, "skill file " + path + " ignored: missing YAML frontmatter")
+        return JsVal.of_undefined()
+    }
+    var data = sfs_gp(parsed.share(), "data")
+    var sname = sfs_str_field(data.share(), "name")
+    var desc = sfs_str_field(data.share(), "description")
+    if sname.len() == 0 || desc.len() == 0 {
+        sfs_warn(ctx_js, "skill file " + path + " ignored: frontmatter requires name and description")
+        return JsVal.of_undefined()
+    }
+    if !(is_skill_name(sname.clone())) {
+        sfs_warn(ctx_js, "skill file " + path + " ignored: invalid skill name \"" + sname + "\"")
+        return JsVal.of_undefined()
+    }
+    var invocation = JsVal.of_undefined()
+    try {
+        invocation = parse_invocation_policy(data.share())
+    } catch m {
+        var _e = take_thrown_val(m)
+        sfs_warn(ctx_js, "skill file " + path + " ignored: invalid invocation frontmatter")
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("name", JsVal.of_str(sname))
+    out.set_str("description", JsVal.of_str(desc))
+    var wtu = sfs_str_field(data.share(), "whenToUse")
+    if wtu.len() > 0 {
+        out.set_str("whenToUse", JsVal.of_str(wtu))
+    }
+    out.set_str("invocation", invocation)
+    var meta = sfs_gp(data, "metadata")
+    if meta.tag() == TAG_OBJECT {
+        out.set_str("metadata", meta)
+    }
+    out.set_str("path", JsVal.of_str(path))
+    out.set_str("content", JsVal.of_str(sfs_trim(sfs_gp(parsed, "body").as_str())))
+    return out
+}
+
+fn sfs_warn(ctx_js JsVal, msg Str) void {
+    var logger = sfs_gp(ctx_js, "logger")
+    var wf = sfs_gp(logger.share(), "warn")
+    if wf.tag() == TAG_FUNC {
+        var _r = sfs_call_1(wf, logger, JsVal.of_str(msg))
+    }
+}
+
+fn sfs_build_roots(st JsVal, cwd_v JsVal) JsVal {
+    var roots = JsVal.of_array()
+    var inc = sfs_gp(st.share(), "includeDefaultRoots").as_bool()
+    if inc && cwd_v.tag() == TAG_STR && cwd_v.as_str().len() > 0 {
+        var proj_root = sfs_find_project_root(hp_resolve(cwd_v.as_str()))
+        var r1 = JsVal.of_object()
+        r1.set_str("path", JsVal.of_str(sfs_str_join2(proj_root.clone(), ".dsh/skills")))
+        r1.set_str("source", JsVal.of_str("project-dsh"))
+        r1.set_str("rank", JsVal.of_int(PROJECT_DSH_RANK))
+        r1.set_str("projectRoot", JsVal.of_str(proj_root.clone()))
+        roots.arr_push(r1)
+        var r2 = JsVal.of_object()
+        r2.set_str("path", JsVal.of_str(sfs_str_join2(proj_root.clone(), ".agents/skills")))
+        r2.set_str("source", JsVal.of_str("project-agents"))
+        r2.set_str("rank", JsVal.of_int(PROJECT_AGENTS_RANK))
+        r2.set_str("projectRoot", JsVal.of_str(proj_root))
+        roots.arr_push(r2)
+    }
+    var custom = sfs_gp(st.share(), "customSkillDirs")
+    var ci = 0
+    while ci < custom.arr_len() {
+        var rc = JsVal.of_object()
+        rc.set_str("path", custom.arr_get(ci))
+        rc.set_str("source", JsVal.of_str("custom"))
+        rc.set_str("rank", JsVal.of_int(CUSTOM_RANK))
+        roots.arr_push(rc)
+        ci = ci + 1
+    }
+    if inc {
+        var dsh_home = sfs_gp(st.share(), "dshHome").as_str()
+        var ru = JsVal.of_object()
+        ru.set_str("path", JsVal.of_str(sfs_str_join2(dsh_home, "skills")))
+        ru.set_str("source", JsVal.of_str("user-dsh"))
+        ru.set_str("rank", JsVal.of_int(USER_DSH_RANK))
+        ru.set_str("skipSystem", JsVal.of_bool(true))
+        roots.arr_push(ru)
+        var agents_home = sfs_gp(st.share(), "agentsHome").as_str()
+        var ra = JsVal.of_object()
+        ra.set_str("path", JsVal.of_str(sfs_str_join2(agents_home, "skills")))
+        ra.set_str("source", JsVal.of_str("user-agents"))
+        ra.set_str("rank", JsVal.of_int(USER_AGENTS_RANK))
+        roots.arr_push(ra)
+    }
+    var bundled_v = sfs_gp(st, "bundledSkillDir")
+    if bundled_v.tag() == TAG_STR && bundled_v.as_str().len() > 0 {
+        var rb = JsVal.of_object()
+        rb.set_str("path", bundled_v)
+        rb.set_str("source", JsVal.of_str("bundled"))
+        rb.set_str("rank", JsVal.of_int(BUNDLED_SKILL_RANK))
+        rb.set_str("trustedHost", JsVal.of_bool(true))
+        roots.arr_push(rb)
+    }
+    return roots
+}
+
+fn sfs_discover_root(root JsVal, ctx_js JsVal, provider_name Str) JsVal {
+    var out = JsVal.of_array()
+    var rpath = sfs_gp(root.share(), "path").as_str()
+    var rsource = sfs_gp(root.share(), "source").as_str()
+    var rrank = sfs_gp(root.share(), "rank").as_int()
+    var skip_v = sfs_gp(root, "skipSystem")
+    var skip_system = skip_v.tag() == TAG_BOOL && skip_v.as_bool()
+    var entries = sfs_host_readdir(rpath.clone())
+    if entries.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    while i < entries.arr_len() {
+        var entry = entries.arr_get(i)
+        var ename_v = sfs_gp(entry.share(), "name")
+        var etype_v = sfs_gp(entry.share(), "type")
+        var epath_v = sfs_gp(entry, "path")
+        if ename_v.tag() != TAG_STR || etype_v.tag() != TAG_STR {
+            i = i + 1
+            continue
+        }
+        var ename = ename_v.as_str()
+        var etype = etype_v.as_str()
+        var epath = sfs_str_join2(rpath.clone(), ename.clone())
+        if epath_v.tag() == TAG_STR && epath_v.as_str().len() > 0 {
+            epath = epath_v.as_str()
+        }
+        if skip_system && ename == ".system" {
+            i = i + 1
+            continue
+        }
+        var loc_path = ""
+        var loc_dir = ""
+        if etype == "directory" {
+            loc_path = sfs_str_join2(epath.clone(), "SKILL.md")
+            loc_dir = epath
+        } else if etype == "file" && sfs_ends_with(ename, ".md") {
+            loc_path = epath
+            loc_dir = rpath.clone()
+        } else {
+            i = i + 1
+            continue
+        }
+        var parsed = sfs_parse_skill_file(ctx_js.share(), loc_path.clone())
+        if parsed.tag() == TAG_OBJECT {
+            var cand = JsVal.of_object()
+            cand.set_str("name", sfs_gp(parsed.share(), "name"))
+            cand.set_str("description", sfs_gp(parsed.share(), "description"))
+            var wtu = sfs_gp(parsed.share(), "whenToUse")
+            if wtu.tag() == TAG_STR {
+                cand.set_str("whenToUse", wtu)
+            }
+            cand.set_str("invocation", sfs_gp(parsed.share(), "invocation"))
+            cand.set_str("provider", JsVal.of_str(provider_name.clone()))
+            cand.set_str("source", JsVal.of_str(rsource.clone()))
+            cand.set_str("rank", JsVal.of_int(rrank))
+            var loc = JsVal.of_object()
+            loc.set_str("path", JsVal.of_str(loc_path))
+            loc.set_str("directory", JsVal.of_str(loc_dir.clone()))
+            cand.set_str("locator", loc)
+            var rb = JsVal.of_object()
+            rb.set_str("kind", JsVal.of_str("directory"))
+            rb.set_str("path", JsVal.of_str(loc_dir))
+            cand.set_str("resourceBase", rb)
+            cand.set_str("path", sfs_gp(parsed.share(), "path"))
+            var meta = sfs_gp(parsed, "metadata")
+            if meta.tag() == TAG_OBJECT {
+                cand.set_str("metadata", meta)
+            }
+            out.arr_push(cand)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sfs_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "sfsList" {
+        var opts = sfs_arg(args, 0)
+        var cwd_v = sfs_gp(opts, "cwd")
+        var roots = sfs_build_roots(st.share(), cwd_v)
+        var ctx_js = sfs_gp(st.share(), "ctx")
+        var pname = sfs_gp(st, "name").as_str()
+        var cands = JsVal.of_array()
+        var complete = true
+        var i = 0
+        while i < roots.arr_len() {
+            try {
+                var discovered = sfs_discover_root(roots.arr_get(i), ctx_js.share(), pname.clone())
+                var j = 0
+                while j < discovered.arr_len() {
+                    cands.arr_push(discovered.arr_get(j))
+                    j = j + 1
+                }
+            } catch m {
+                var _e = take_thrown_val(m)
+                complete = false
+            }
+            i = i + 1
+        }
+        if complete {
+            return promise_resolve(cands)
+        }
+        var obs = JsVal.of_object()
+        obs.set_str("candidates", cands)
+        obs.set_str("complete", JsVal.of_bool(false))
+        return promise_resolve(obs)
+    }
+    if op == "sfsGet" {
+        var cand = sfs_arg(args, 0)
+        var ctx_js = sfs_gp(st.share(), "ctx")
+        var pname = sfs_gp(st, "name").as_str()
+        var loc = sfs_gp(cand.share(), "locator")
+        var lpath = sfs_gp(loc.share(), "path").as_str()
+        var ldir = sfs_gp(loc, "directory").as_str()
+        var parsed = sfs_parse_skill_file(ctx_js, lpath)
+        if parsed.tag() != TAG_OBJECT {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var def = JsVal.of_object()
+        def.set_str("name", sfs_gp(parsed.share(), "name"))
+        def.set_str("description", sfs_gp(parsed.share(), "description"))
+        var wtu = sfs_gp(parsed.share(), "whenToUse")
+        if wtu.tag() == TAG_STR { def.set_str("whenToUse", wtu) }
+        def.set_str("invocation", sfs_gp(parsed.share(), "invocation"))
+        def.set_str("source", sfs_gp(cand, "source"))
+        def.set_str("provider", JsVal.of_str(pname))
+        var rb = JsVal.of_object()
+        rb.set_str("kind", JsVal.of_str("directory"))
+        rb.set_str("path", JsVal.of_str(ldir))
+        def.set_str("resourceBase", rb)
+        def.set_str("path", sfs_gp(parsed.share(), "path"))
+        var meta = sfs_gp(parsed.share(), "metadata")
+        if meta.tag() == TAG_OBJECT { def.set_str("metadata", meta) }
+        def.set_str("content", sfs_gp(parsed, "content"))
+        return promise_resolve(def)
+    }
+    if op == "sfsDispose" {
+        st.set_str("closing", JsVal.of_bool(true))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "sfsObserveMutation" {
+        var closing = sfs_gp(st.share(), "closing").as_bool()
+        if closing { return JsVal.of_undefined() }
+        var inv = sfs_gp(st, "invalidate")
+        if inv.tag() == TAG_FUNC {
+            var _r = sfs_call_0(inv, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sfsRegProvider" {
+        var ctx_js = sfs_gp(st.share(), "ctx")
+        var config = sfs_gp(st.share(), "config")
+        var control = sfs_arg(args, 0)
+        var prov = fs_skill_provider_create(ctx_js, control, config)
+        st.set_str("provider", prov.share())
+        return prov
+    }
+    if op == "sfsEffectSetup" {
+        return sfs_mk_fn("sfsEffectCleanup", st)
+    }
+    if op == "sfsEffectCleanup" {
+        var prov = sfs_gp(st, "provider")
+        if prov.tag() == TAG_OBJECT {
+            var df = sfs_gp(prov.share(), "dispose")
+            if df.tag() == TAG_FUNC {
+                return sfs_call_0(df, prov)
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "sfsOnFsObserved" {
+        var target = sfs_arg(args, 0)
+        var actor = sfs_arg(args, 2)
+        if sfs_mutation_tool_name(actor).len() == 0 {
+            return JsVal.of_undefined()
+        }
+        var prov = sfs_gp(st, "provider")
+        if prov.tag() == TAG_OBJECT {
+            var obs_fn = sfs_gp(prov.share(), "observeHostMutation")
+            if obs_fn.tag() == TAG_FUNC {
+                var _r = sfs_call_1(obs_fn, prov, sfs_gp(target, "displayPath"))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SfsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sfs_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SfsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sfs_mk_fn(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SfsCb { op: op, st: st })
+}
+
+/// Construct a `FileSystemSkillProvider`.
+pub fn fs_skill_provider_create(ctx_js JsVal, control JsVal, config JsVal) JsVal {
+    var watch_cfg = sfs_resolve_watch_config(config.share())
+    var pn_v = sfs_gp(config.share(), "providerName")
+    var pname = "filesystem"
+    if pn_v.tag() == TAG_STR && pn_v.as_str().len() > 0 {
+        pname = pn_v.as_str()
+    }
+    var inc_v = sfs_gp(config.share(), "includeDefaultRoots")
+    var inc = true
+    if inc_v.tag() == TAG_BOOL { inc = inc_v.as_bool() }
+    var env = sfs_host_env()
+    var dsh_home = resolve_dsh_home(sfs_gp(config.share(), "dshHome"), env.share())
+    var agents_home = resolve_agents_home(sfs_gp(config.share(), "agentsHome"), env.share())
+    var custom_dirs = JsVal.of_array()
+    var cd_v = sfs_gp(config.share(), "customSkillDirs")
+    if cd_v.tag() == TAG_ARRAY {
+        var i = 0
+        while i < cd_v.arr_len() {
+            var dv = cd_v.arr_get(i)
+            if dv.tag() == TAG_STR {
+                custom_dirs.arr_push(JsVal.of_str(hp_resolve(dv.as_str())))
+            }
+            i = i + 1
+        }
+    }
+    var bundled_v = sfs_gp(config, "bundledSkillDir")
+    var bundled_resolved = JsVal.of_undefined()
+    if bundled_v.tag() == TAG_STR && bundled_v.as_str().len() > 0 {
+        bundled_resolved = JsVal.of_str(hp_resolve(bundled_v.as_str()))
+    } else if inc {
+        var env_b = sfs_gp(env, "DSH_BUNDLED_SKILL_DIR")
+        if env_b.tag() == TAG_STR && env_b.as_str().len() > 0 {
+            bundled_resolved = JsVal.of_str(hp_resolve(env_b.as_str()))
+        }
+    }
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("name", JsVal.of_str(pname.clone()))
+    st.set_str("includeDefaultRoots", JsVal.of_bool(inc))
+    st.set_str("dshHome", JsVal.of_str(dsh_home))
+    st.set_str("agentsHome", JsVal.of_str(agents_home))
+    st.set_str("customSkillDirs", custom_dirs)
+    st.set_str("bundledSkillDir", bundled_resolved)
+    st.set_str("watchConfig", watch_cfg)
+    st.set_str("closing", JsVal.of_bool(false))
+    st.set_str("invalidate", sfs_gp(control, "invalidate"))
+
+    var prov = JsVal.of_object()
+    prov.set_str("name", JsVal.of_str(pname))
+    prov.set_str("list", sfs_mk_fn("sfsList", st.share()))
+    prov.set_str("get", sfs_mk_fn("sfsGet", st.share()))
+    prov.set_str("observeHostMutation", sfs_mk_fn("sfsObserveMutation", st.share()))
+    prov.set_str("dispose", sfs_mk_fn("sfsDispose", st))
+    return prov
+}
+
+/// Register the local filesystem skill provider on `ctx.skills`.
+pub fn apply(ctx Context, config JsVal) void {
+    var ctx_js = ctx.js_val.share()
+    var box = JsVal.of_object()
+    box.set_str("ctx", ctx_js.share())
+    box.set_str("config", config)
+    box.set_str("provider", JsVal.of_undefined())
+    var skills = sfs_gp(ctx_js.share(), "skills")
+    var reg = sfs_gp(skills.share(), "registerProvider")
+    if reg.tag() == TAG_FUNC {
+        var _r = sfs_call_1(reg, skills, sfs_mk_fn("sfsRegProvider", box.share()))
+    }
+    var ef = sfs_gp(ctx_js.share(), "effect")
+    if ef.tag() == TAG_FUNC {
+        var _e = sfs_call_2(ef, ctx_js.share(), sfs_mk_fn("sfsEffectSetup", box.share()), JsVal.of_str("skill-filesystem watcher"))
+    }
+    var on_fn = sfs_gp(ctx_js.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _o = sfs_call_2(on_fn, ctx_js, JsVal.of_str("fs/observed"), sfs_mk_fn("sfsOnFsObserved", box))
+    }
+}
