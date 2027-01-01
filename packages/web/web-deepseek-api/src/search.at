@@ -1,0 +1,343 @@
+// Pure Auto `@deepseek-ai/dsh-web-deepseek-api/search` mirrored from
+// `packages/web/web-deepseek-api/src/search.ts`
+// (blob 5ba5d69ae710689a94505580c76ed60686919ef8) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use dsh_http_proxy.policy.hp_parse_url
+use transport.dispatch_deepseek_web
+use transport.has_deepseek_web_credential
+use transport.invalid_response
+use transport.is_record
+use transport.search_aborted
+use transport.wda_arg
+use transport.wda_call_0
+use transport.wda_call_1
+use transport.wda_call_2
+use transport.wda_call_3
+use transport.wda_get_host
+use transport.wda_gp
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+/// Stable id the Search API provider registers under in the search registry.
+pub const DEEPSEEK_SEARCH_API_PROVIDER_ID Str = "deepseek-search-api"
+/// Default Search and Fetch API base, including its `/v1/tools` prefix.
+pub const DEEPSEEK_WEB_API_BASE_URL Str = "https://api.deepseek.com/v1/tools"
+/// Default Search API result count.
+pub const DEEPSEEK_DEFAULT_COUNT int = 10
+/// Default Search requests started per second.
+pub const DEEPSEEK_SEARCH_REQUESTS_PER_SECOND int = 5
+
+const ORIGINAL_QUESTION_MAX_CHARS int = 128
+
+fn wds_description() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("en", JsVal.of_str("Incurs charges, paid by the account or API key chosen under Billing."))
+    d.set_str("zh", JsVal.of_str("会产生费用，由「计费方式」选定的账号或 API Key 支付。"))
+    d.set_str("ja", JsVal.of_str("料金が発生し、「課金方法」で選んだアカウントまたは API キーに請求されます。"))
+    d.set_str("es", JsVal.of_str("Genera cargos, que paga la cuenta o la clave de API elegida en Facturación."))
+    d.set_str("fr", JsVal.of_str("Entraîne des frais, payés par le compte ou la clé API choisi dans Facturation."))
+    d.set_str("de", JsVal.of_str("Verursacht Kosten, die das unter Abrechnung gewählte Konto oder der API-Schlüssel trägt."))
+    d.set_str("ru", JsVal.of_str("Услуга платная: оплата идёт с аккаунта или ключа API, выбранного в разделе «Оплата»."))
+    d.set_str("pt", JsVal.of_str("Gera cobranças, pagas pela conta ou chave de API escolhida em Cobrança."))
+    return d
+}
+
+fn wds_is_pos_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() > 0 }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f <= 0.0d { return false }
+        var i = f.to(i64).to(int)
+        return i.to(f64) == f && i > 0
+    }
+    return false
+}
+
+fn wds_num(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn wds_can_parse_url(raw Str) bool {
+    var p = hp_parse_url(raw)
+    return p.tag() != TAG_NULL && p.tag() != TAG_UNDEF
+}
+
+fn wds_signal_aborted(signal JsVal) bool {
+    if signal.tag() != TAG_OBJECT { return false }
+    var ab = wda_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn wds_now_ms() f64 {
+    var h = wda_get_host()
+    var nf = wda_gp(h, "now")
+    if nf.tag() == TAG_FUNC {
+        return wds_num(wda_call_0(nf, JsVal.of_undefined()))
+    }
+    return 0.0d
+}
+
+fn wds_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12
+}
+
+fn wds_bounded_question(q JsVal) JsVal {
+    if q.tag() != TAG_STR { return JsVal.of_undefined() }
+    var s = q.as_str()
+    var out = ""
+    var in_ws = false
+    var i = 0
+    var count = 0
+    var started = false
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if wds_is_ws(cp) {
+            if started { in_ws = true }
+        } else {
+            if in_ws {
+                if count < ORIGINAL_QUESTION_MAX_CHARS {
+                    out = out + " "
+                    count = count + 1
+                }
+                in_ws = false
+            }
+            started = true
+            if count < ORIGINAL_QUESTION_MAX_CHARS {
+                out = out + s.slice(i, i + 1).to(Str)
+                count = count + 1
+            } else {
+                break
+            }
+        }
+        i = i + 1
+    }
+    if out.len() == 0 { return JsVal.of_undefined() }
+    return JsVal.of_str(out)
+}
+
+/// Validate a Search API response and project its sources into the web service.
+pub fn map_search_response(response JsVal) JsVal {
+    if !(is_record(response.share())) {
+        throw_js_val(invalid_response())
+    }
+    var results = wda_gp(response, "results")
+    if results.tag() != TAG_ARRAY {
+        throw_js_val(invalid_response())
+    }
+    var sources = JsVal.of_array()
+    var i = 0
+    while i < results.arr_len() {
+        var item = results.arr_get(i)
+        if !(is_record(item.share())) { throw_js_val(invalid_response()) }
+        var uv = wda_gp(item.share(), "url")
+        var tv = wda_gp(item.share(), "title")
+        var sv = wda_gp(item.share(), "snippet")
+        var smv = wda_gp(item.share(), "summary")
+        var dv = wda_gp(item, "date")
+        if uv.tag() != TAG_STR || uv.as_str().len() == 0 || tv.tag() != TAG_STR || sv.tag() != TAG_STR {
+            throw_js_val(invalid_response())
+        }
+        if smv.tag() != TAG_UNDEF && smv.tag() != TAG_STR {
+            throw_js_val(invalid_response())
+        }
+        if dv.tag() != TAG_NULL && dv.tag() != TAG_STR {
+            throw_js_val(invalid_response())
+        }
+        var src = JsVal.of_object()
+        src.set_str("url", uv)
+        if tv.as_str().len() > 0 { src.set_str("title", tv) }
+        if sv.as_str().len() > 0 { src.set_str("snippet", sv) }
+        if smv.tag() == TAG_STR && smv.as_str().len() > 0 { src.set_str("summary", smv) }
+        if dv.tag() == TAG_STR && dv.as_str().len() > 0 { src.set_str("publishedAt", dv) }
+        sources.arr_push(src)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("sources", sources)
+    out.set_str("truncated", JsVal.of_bool(false))
+    return out
+}
+
+fn wds_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "available" {
+        var opts = wda_call_0(wda_gp(st, "resolveOptions"), JsVal.of_undefined())
+        var auth = wda_gp(opts.share(), "auth")
+        if !(has_deepseek_web_credential(auth.share())) { return JsVal.of_bool(false) }
+        var sources = wda_gp(auth, "sources")
+        if sources.tag() != TAG_ARRAY { return JsVal.of_bool(false) }
+        var i = 0
+        while i < sources.arr_len() {
+            var src = sources.arr_get(i)
+            var kv = wda_gp(src.share(), "kind")
+            if !(kv.tag() == TAG_STR && kv.as_str() == "misconfigured") {
+                var bv = wda_gp(src, "baseURL")
+                if bv.tag() != TAG_STR || !(wds_can_parse_url(bv.as_str())) {
+                    return JsVal.of_bool(false)
+                }
+            }
+            i = i + 1
+        }
+        return JsVal.of_bool(wds_is_pos_int(wda_gp(opts.share(), "count")) && wds_is_pos_int(wda_gp(opts, "requestsPerSecond")))
+    }
+    if op == "wait_to_send" {
+        var sig = wda_arg(args, 0)
+        var starts = wda_gp(st.share(), "starts")
+        var limit = wda_gp(st, "limit").as_int()
+        return wds_wait_step(starts, limit, sig)
+    }
+    if op == "delay_loop" {
+        return wds_wait_step(wda_gp(st.share(), "starts"), wda_gp(st.share(), "limit").as_int(), wda_gp(st, "signal"))
+    }
+    if op == "delay_abort" {
+        var ct = wda_gp(wda_get_host(), "clearTimeout")
+        if ct.tag() == TAG_FUNC {
+            var _c = wda_call_1(ct, JsVal.of_undefined(), wda_gp(st.share(), "timer"))
+        }
+        var _r = wda_call_0(wda_gp(st, "resolve"), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "delay_timer" {
+        var sig = wda_gp(st.share(), "signal")
+        var rm = wda_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = wda_call_2(rm, sig, JsVal.of_str("abort"), wda_gp(st.share(), "onAbort"))
+        }
+        var _rr = wda_call_0(wda_gp(st, "resolve"), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "decode" {
+        return map_search_response(wda_arg(args, 0))
+    }
+    if op == "search" {
+        var req = wda_arg(args, 0)
+        var sig = wda_arg(args, 1)
+        var opts = wda_call_0(wda_gp(st.share(), "resolveOptions"), JsVal.of_undefined())
+        var oq_fn = wda_gp(opts.share(), "originalQuestion")
+        var oq_raw = JsVal.of_undefined()
+        if oq_fn.tag() == TAG_FUNC { oq_raw = wda_call_0(oq_fn, JsVal.of_undefined()) }
+        var question = wds_bounded_question(oq_raw)
+
+        var cfg_count = wds_num(wda_gp(opts.share(), "count")).to(i64).to(int)
+        var req_max_v = wda_gp(req.share(), "maxResults")
+        var count = cfg_count
+        if req_max_v.tag() == TAG_INT || req_max_v.tag() == TAG_FLOAT {
+            var rm = wds_num(req_max_v).to(i64).to(int)
+            if rm < count { count = rm }
+        }
+        var body = JsVal.of_object()
+        body.set_str("query", wda_gp(req, "query"))
+        body.set_str("count", JsVal.of_int(count))
+        body.set_str("need_content", JsVal.of_bool(false))
+        if question.tag() == TAG_STR {
+            body.set_str("ori_question", question)
+        }
+        var rps = wds_num(wda_gp(opts.share(), "requestsPerSecond")).to(i64).to(int)
+        var w_st = JsVal.of_object()
+        w_st.set_str("starts", wda_gp(st, "starts"))
+        w_st.set_str("limit", JsVal.of_int(rps))
+
+        var dreq = JsVal.of_object()
+        dreq.set_str("path", JsVal.of_str("/search"))
+        dreq.set_str("body", body)
+        dreq.set_str("guidance", wda_gp(opts.share(), "guidance"))
+        dreq.set_str("decode", register_js_function("wds_dec", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "decode", st: JsVal.of_undefined() }))
+        dreq.set_str("waitToSend", register_js_function("wds_wts", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "wait_to_send", st: w_st }))
+        return dispatch_deepseek_web(wda_gp(opts, "auth"), dreq, sig)
+    }
+    return JsVal.of_undefined()
+}
+
+type WdsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return wds_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WdsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wds_wait_step(starts JsVal, limit int, sig JsVal) JsVal {
+    if wds_signal_aborted(sig.share()) {
+        return promise_reject(search_aborted(sig, JsVal.of_undefined()))
+    }
+    var now = wds_now_ms()
+    var cutoff = now - 1000.0d
+    while starts.arr_len() > 0 && wds_num(starts.arr_get(0)) < cutoff {
+        starts.arr_splice_remove_one(0)
+    }
+    var has_oldest = starts.arr_len() > 0
+    var oldest = 0.0d
+    if has_oldest {
+        oldest = wds_num(starts.arr_get(0))
+    }
+    if !has_oldest || starts.arr_len() < limit {
+        starts.arr_push(JsVal.of_float(now))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var st_fn = wda_gp(wda_get_host(), "setTimeout")
+    if st_fn.tag() != TAG_FUNC {
+        starts.arr_push(JsVal.of_float(now))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var delay_ms = oldest + 1001.0d - now
+    var pair = promise_with_resolvers()
+    var d_p = wda_gp(pair.share(), "promise")
+    var d_res = wda_gp(pair, "resolve")
+    var dst = JsVal.of_object()
+    dst.set_str("signal", sig.share())
+    dst.set_str("resolve", d_res)
+    var on_abort = register_js_function("wds_d_ab", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "delay_abort", st: dst.share() })
+    dst.set_str("onAbort", on_abort.share())
+    var on_timer = register_js_function("wds_d_tm", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "delay_timer", st: dst.share() })
+    var timer = wda_call_2(st_fn, JsVal.of_undefined(), on_timer, JsVal.of_float(delay_ms))
+    dst.set_str("timer", timer)
+    var add_ev = wda_gp(sig.share(), "addEventListener")
+    if add_ev.tag() == TAG_FUNC {
+        var ev_opts = JsVal.of_object()
+        ev_opts.set_str("once", JsVal.of_bool(true))
+        var _r = wda_call_3(add_ev, sig.share(), JsVal.of_str("abort"), on_abort, ev_opts)
+    }
+    var lst = JsVal.of_object()
+    lst.set_str("starts", starts)
+    lst.set_str("limit", JsVal.of_int(limit))
+    lst.set_str("signal", sig)
+    var loop_cb = register_js_function("wds_loop", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "delay_loop", st: lst })
+    return promise_then(d_p, loop_cb, JsVal.of_undefined())
+}
+
+/// Create a `DeepSeekSearchApiProvider` over a live `resolveOptions` thunk.
+pub fn deepseek_search_api_provider_create(resolve_options JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("resolveOptions", resolve_options)
+    st.set_str("starts", JsVal.of_array())
+    var p = JsVal.of_object()
+    p.set_str("id", JsVal.of_str(DEEPSEEK_SEARCH_API_PROVIDER_ID))
+    p.set_str("description", wds_description())
+    p.set_str("available", register_js_function("available", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "available", st: st.share() }))
+    p.set_str("search", register_js_function("search", FN_REGULAR, false, JsVal.of_undefined(), WdsCb { op: "search", st: st }))
+    return p
+}

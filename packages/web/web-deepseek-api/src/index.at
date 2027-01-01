@@ -1,0 +1,631 @@
+// Pure Auto `@deepseek-ai/dsh-web-deepseek-api` plugin entry mirrored from
+// `packages/web/web-deepseek-api/src/index.ts`
+// (blob 555bab178b2a3ad5fc721e7fe98de2cbfa308abf) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_credentials.index.credential_ref
+use dsh_http_proxy.policy.hp_parse_url
+use dsh_launch_environment.index.launch_environment_of
+use dsh_llm_deepseek.index.deepseek_api_key_configured
+use dsh_llm_deepseek.index.reject_deepseek_account_token
+use dsh_llm_deepseek.index.resolve_deepseek_account_token
+use dsh_llm_deepseek.index.resolve_deepseek_api_key
+use dsh_llm_deepseek_account.index.plain_account_options
+use dsh_llm_deepseek_account.index.resolve_account_options
+use dsh_llm_deepseek_api_key.index.plain_options
+use dsh_llm_deepseek_api_key.index.resolve_adapter_options
+use fetch.DEEPSEEK_FETCH_API_PROVIDER_ID
+use fetch.deepseek_fetch_api_provider_create
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_boolean
+use schemastery.index.schema_const
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use search.DEEPSEEK_DEFAULT_COUNT
+use search.DEEPSEEK_SEARCH_API_PROVIDER_ID
+use search.DEEPSEEK_SEARCH_REQUESTS_PER_SECOND
+use search.DEEPSEEK_WEB_API_BASE_URL
+use search.deepseek_search_api_provider_create
+use search.map_search_response
+use transport.is_deepseek_web_auth_ready
+use transport.reset_web_deepseek_api_host
+use transport.set_web_deepseek_api_host
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const FIBER_ACTIVE int = 2
+
+/// Cordis plugin name used by loader diagnostics.
+pub const PLUGIN_NAME Str = "web-deepseek-api"
+
+const TOOLS_PATH Str = "/v1/tools"
+const DEFAULT_KEY_REF Str = "DEEPSEEK_API_KEY"
+const ACCOUNT_PROVIDER Str = "deepseek-account"
+const OFFICIAL_PROVIDER Str = "deepseek-official"
+const ACCOUNT_PACKAGE Str = "@deepseek-ai/dsh-llm-deepseek-account"
+const OFFICIAL_PACKAGE Str = "@deepseek-ai/dsh-llm-deepseek-api-key"
+
+/// Forwarded constants/helpers from peer modules.
+pub fn fetch_provider_id() Str { return DEEPSEEK_FETCH_API_PROVIDER_ID }
+pub fn search_provider_id() Str { return DEEPSEEK_SEARCH_API_PROVIDER_ID }
+pub fn web_api_base_url() Str { return DEEPSEEK_WEB_API_BASE_URL }
+pub fn default_count() int { return DEEPSEEK_DEFAULT_COUNT }
+pub fn default_requests_per_second() int { return DEEPSEEK_SEARCH_REQUESTS_PER_SECOND }
+pub fn forward_map_search_response(resp JsVal) JsVal { return map_search_response(resp) }
+pub fn forward_set_host(host JsVal) void { set_web_deepseek_api_host(host) }
+pub fn forward_reset_host() void { reset_web_deepseek_api_host() }
+
+/// Injected services (`['web']`).
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("web")
+    return out
+}
+
+fn wda_billing_schema() Schema {
+    var items = List<JsVal>.new()
+    items.push(schema_const(JsVal.of_str("auto")).raw)
+    items.push(schema_const(JsVal.of_str("account")).raw)
+    items.push(schema_const(JsVal.of_str("api-key")).raw)
+    return schema_union(items).default_val(JsVal.of_str("auto")).volatile()
+}
+
+/// Plugin config schema mirroring upstream Schemastery `Config`.
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("count", schema_number().step_int(1).min_int(1).max_int(50).default_val(JsVal.of_int(DEEPSEEK_DEFAULT_COUNT)).volatile().raw)
+    dict.set_str("searchRequestsPerSecond", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEEPSEEK_SEARCH_REQUESTS_PER_SECOND)).volatile().raw)
+    dict.set_str("sendOriginalQuestion", schema_boolean().default_val(JsVal.of_bool(true)).volatile().raw)
+    dict.set_str("searchBilling", wda_billing_schema().raw)
+    dict.set_str("fetchBilling", wda_billing_schema().raw)
+    dict.set_str("searchBaseURL", schema_string().volatile().raw)
+    dict.set_str("searchApiKeyEnv", schema_string().role_only("credential-ref").volatile().raw)
+    dict.set_str("fetchBaseURL", schema_string().volatile().raw)
+    dict.set_str("fetchApiKeyEnv", schema_string().role_only("credential-ref").volatile().raw)
+    return schema_object(dict)
+}
+
+fn wdi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wdi_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn wdi_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn wdi_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wdi_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wdi_ctx_get(ctx_js JsVal, svc Str) JsVal {
+    var g = wdi_gp(ctx_js.share(), "get")
+    if g.tag() == TAG_FUNC {
+        return wdi_call_1(g, ctx_js, JsVal.of_str(svc))
+    }
+    return wdi_gp(ctx_js, svc)
+}
+
+fn wdi_ctx_struct(ctx_js JsVal) Context {
+    var rid = 0
+    var refl = wdi_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl.share()) {
+        var rv = wdi_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT { rid = rv.as_int() }
+    }
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn wdi_vol_get(v JsVal) JsVal {
+    if v.tag() == TAG_OBJECT {
+        var g = wdi_gp(v.share(), "get")
+        if g.tag() == TAG_FUNC { return wdi_call_0(g, v) }
+    }
+    return v
+}
+
+fn wdi_non_empty(v JsVal) Str {
+    if v.tag() == TAG_STR && v.as_str().len() > 0 { return v.as_str() }
+    return ""
+}
+
+fn wdi_tools_base(messages_base_url Str) Str {
+    var p = hp_parse_url(messages_base_url)
+    if p.tag() == TAG_OBJECT {
+        var orig = wdi_gp(p, "origin")
+        if orig.tag() == TAG_STR {
+            return orig.as_str() + TOOLS_PATH
+        }
+    }
+    return messages_base_url + TOOLS_PATH
+}
+
+fn wdi_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = wdi_gp(err, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return "error"
+}
+
+fn wdi_current_session(ctx_js JsVal) JsVal {
+    var agents = wdi_ctx_get(ctx_js, "agents")
+    if is_nullable(agents.share()) || agents.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var cf = wdi_gp(agents.share(), "currentInitiator")
+    if cf.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var init = wdi_call_0(cf, agents)
+    if is_nullable(init.share()) || init.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return wdi_gp(init, "session")
+}
+
+fn wdi_latest_user_question(sess JsVal) JsVal {
+    if is_nullable(sess.share()) || sess.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var df = wdi_gp(sess.share(), "deriveMessages")
+    if df.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var msgs = wdi_call_0(df, sess)
+    if msgs.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var i = msgs.arr_len() - 1
+    while i >= 0 {
+        var m = msgs.arr_get(i)
+        var role = wdi_gp(m.share(), "role")
+        var src = wdi_gp(m.share(), "source")
+        var skind = wdi_gp(src, "kind")
+        if role.tag() == TAG_STR && role.as_str() == "user" && skind.tag() == TAG_STR && skind.as_str() == "user" {
+            var content = wdi_gp(m, "content")
+            if content.tag() != TAG_ARRAY { return JsVal.of_str("") }
+            var out = ""
+            var first = true
+            var j = 0
+            while j < content.arr_len() {
+                var blk = content.arr_get(j)
+                var bt = wdi_gp(blk.share(), "type")
+                if bt.tag() == TAG_STR && bt.as_str() == "text" {
+                    var tx = wdi_gp(blk, "text")
+                    if tx.tag() == TAG_STR {
+                        if !first { out = out + "\n" }
+                        out = out + tx.as_str()
+                        first = false
+                    }
+                }
+                j = j + 1
+            }
+            return JsVal.of_str(out)
+        }
+        i = i - 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn wdi_route_config(ctx_js JsVal, provider Str) JsVal {
+    var llm = wdi_ctx_get(ctx_js.share(), "llm")
+    var loader = wdi_ctx_get(ctx_js, "loader")
+    if is_nullable(llm.share()) || is_nullable(loader.share()) { return JsVal.of_undefined() }
+    var lp_fn = wdi_gp(llm.share(), "listProviders")
+    if lp_fn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var rows = wdi_call_0(lp_fn, llm.share())
+    if rows.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var found = false
+    var i = 0
+    while i < rows.arr_len() {
+        var idv = wdi_gp(rows.arr_get(i), "id")
+        if idv.tag() == TAG_STR && idv.as_str() == provider { found = true }
+        i = i + 1
+    }
+    if !found { return JsVal.of_undefined() }
+    var lcp_fn = wdi_gp(llm.share(), "listConfigurableProviders")
+    if lcp_fn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var dirs = wdi_call_0(lcp_fn, llm)
+    if dirs.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var dir = JsVal.of_undefined()
+    var di = 0
+    while di < dirs.arr_len() {
+        var row = dirs.arr_get(di)
+        var pv = wdi_gp(row.share(), "provider")
+        if pv.tag() == TAG_STR && pv.as_str() == provider {
+            dir = row
+            break
+        }
+        di = di + 1
+    }
+    if dir.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var sp = wdi_gp(dir.share(), "settingsPath")
+    if sp.tag() == TAG_ARRAY && sp.arr_len() != 0 { return JsVal.of_undefined() }
+    var ns = wdi_gp(dir, "settingsNs")
+    var ns_s = ""
+    if ns.tag() == TAG_STR { ns_s = ns.as_str() }
+    var pkg_name = OFFICIAL_PACKAGE
+    if provider == ACCOUNT_PROVIDER { pkg_name = ACCOUNT_PACKAGE }
+
+    var ent_fn = wdi_gp(loader.share(), "entries")
+    if ent_fn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var raw_entries = wdi_call_0(ent_fn, loader)
+    var entries = JsVal.of_array()
+    if raw_entries.tag() == TAG_ARRAY {
+        entries = raw_entries
+    } else if raw_entries.tag() == TAG_OBJECT {
+        var next_fn = wdi_gp(raw_entries.share(), "next")
+        if next_fn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+        var guard = 0
+        while guard < 10000 {
+            var step = wdi_call_0(next_fn.share(), raw_entries.share())
+            var done_v = wdi_gp(step.share(), "done")
+            if done_v.tag() == TAG_BOOL && done_v.as_bool() { break }
+            entries.arr_push(wdi_gp(step, "value"))
+            guard = guard + 1
+        }
+    } else {
+        return JsVal.of_undefined()
+    }
+    var ei = 0
+    while ei < entries.arr_len() {
+        var entry = entries.arr_get(ei)
+        var opts = wdi_gp(entry.share(), "options")
+        var oid = wdi_gp(opts.share(), "id")
+        var onm = wdi_gp(opts, "name")
+        if oid.tag() == TAG_STR && oid.as_str() == ns_s && onm.tag() == TAG_STR && onm.as_str() == pkg_name {
+            var fiber = wdi_gp(entry, "fiber")
+            var st_v = wdi_gp(fiber.share(), "state")
+            if st_v.tag() == TAG_INT && st_v.as_int() == FIBER_ACTIVE {
+                return wdi_gp(fiber, "effectiveConfig")
+            }
+            return JsVal.of_undefined()
+        }
+        ei = ei + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn wdi_misconfigured(cap Str, route Str, err JsVal) JsVal {
+    var subject = "Search"
+    var prefix = "search"
+    if cap == "fetch" { subject = "Fetch"; prefix = "fetch" }
+    var provider = "DeepSeek API-key model provider"
+    var cred = "that provider's API key"
+    if route == ACCOUNT_PROVIDER {
+        provider = "DeepSeek account model provider"
+        cred = "the DeepSeek account sign-in"
+    }
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("misconfigured"))
+    src.set_str("message", JsVal.of_str("DeepSeek " + subject + " API sends " + cred + " to the origin of the " + provider + ", and that provider's settings do not resolve: " + wdi_err_msg(err) + ". " + subject + " did not send the request. Guide the user to correct that provider's settings on the Models page or in the deployment configuration, or to set " + PLUGIN_NAME + "." + prefix + "BaseURL and " + PLUGIN_NAME + "." + prefix + "ApiKeyEnv so " + subject + " uses its own endpoint."))
+    return src
+}
+
+fn wdi_missing_message(cap Str, rule Str, key_ref Str) Str {
+    var subject = "Search"
+    var prefix = "search"
+    if cap == "fetch" { subject = "Fetch"; prefix = "fetch" }
+    var rjson = js_json_stringify(JsVal.of_str(key_ref))
+    var add_key = "add the DeepSeek API key on the Models page or export " + rjson + " in the launching environment"
+    var billing = PLUGIN_NAME + "." + prefix + "Billing"
+    var settings = "on the Web search and fetch settings page"
+    if rule == "account-conversation" {
+        return "DeepSeek " + subject + " API uses the DeepSeek account sign-in of this conversation, then the DeepSeek API key, and neither is available: no signed-in DeepSeek account is available, and no key is configured for " + rjson + ". Guide the user to sign in to DeepSeek, or to " + add_key + "."
+    }
+    if rule == "official-conversation" {
+        return "DeepSeek " + subject + " API uses the DeepSeek API key, as this conversation's model provider does, and no key is configured for " + rjson + ". Guide the user to " + add_key + ", or to sign in to DeepSeek and set " + billing + " to \"account\" " + settings + "."
+    }
+    if rule == "other-conversation" {
+        return "DeepSeek " + subject + " API uses the DeepSeek API key, then the DeepSeek account sign-in, and neither is available: no key is configured for " + rjson + ", and no signed-in DeepSeek account is available. Guide the user to " + add_key + ", or to sign in to DeepSeek."
+    }
+    if rule == "account" {
+        return "DeepSeek " + subject + " API bills only the signed-in DeepSeek account, and no signed-in DeepSeek account is available. " + subject + " did not send the request. Guide the user to sign in to DeepSeek, or to set " + billing + " to \"api-key\" or \"auto\" " + settings + "."
+    }
+    return "DeepSeek " + subject + " API bills only the DeepSeek API key, and no key is configured for " + rjson + ". Guide the user to " + add_key + ", or to set " + billing + " to \"account\" or \"auto\" " + settings + "."
+}
+
+fn wdi_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "key_cfg" {
+        return deepseek_api_key_configured(wdi_gp(st.share(), "ctx"), wdi_gp(st, "ref").as_str())
+    }
+    if op == "key_res" {
+        return resolve_deepseek_api_key(wdi_gp(st.share(), "ctx"), wdi_gp(st, "ref").as_str())
+    }
+    if op == "acc_res" {
+        var ep = wdi_arg(args, 0)
+        var ep_s = ""
+        if ep.tag() == TAG_STR { ep_s = ep.as_str() }
+        return resolve_deepseek_account_token(wdi_gp(st, "ctx"), ep_s)
+    }
+    if op == "acc_rej" {
+        var tok = wdi_arg(args, 0)
+        var tok_s = ""
+        if tok.tag() == TAG_STR { tok_s = tok.as_str() }
+        return reject_deepseek_account_token(wdi_gp(st, "ctx"), tok_s)
+    }
+    if op == "search_opts" {
+        var ctx_js = wdi_gp(st.share(), "ctx")
+        var cfg = wdi_gp(st, "config")
+        var sess = wdi_current_session(ctx_js.share())
+        var llm_prov = JsVal.of_undefined()
+        if !is_nullable(sess.share()) && sess.tag() == TAG_OBJECT {
+            var rcf = wdi_gp(sess.share(), "requestContext")
+            if rcf.tag() == TAG_FUNC {
+                llm_prov = wdi_gp(wdi_call_0(rcf, sess), "provider")
+            }
+        }
+        var res = wdi_resolve_target(ctx_js.share(), "search", cfg.share(), llm_prov)
+        res.set_str("count", wdi_vol_get(wdi_gp(cfg.share(), "count")))
+        res.set_str("requestsPerSecond", wdi_vol_get(wdi_gp(cfg.share(), "searchRequestsPerSecond")))
+        var soq = wdi_vol_get(wdi_gp(cfg, "sendOriginalQuestion"))
+        if soq.tag() == TAG_BOOL && soq.as_bool() {
+            var qst = JsVal.of_object()
+            qst.set_str("ctx", ctx_js)
+            res.set_str("originalQuestion", register_js_function("origQ", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "orig_q", st: qst }))
+        }
+        return res
+    }
+    if op == "fetch_opts" {
+        var ctx_js = wdi_gp(st.share(), "ctx")
+        var cfg = wdi_gp(st, "config")
+        var sess = wdi_current_session(ctx_js.share())
+        var llm_prov = JsVal.of_undefined()
+        if !is_nullable(sess.share()) && sess.tag() == TAG_OBJECT {
+            var rcf = wdi_gp(sess.share(), "requestContext")
+            if rcf.tag() == TAG_FUNC {
+                llm_prov = wdi_gp(wdi_call_0(rcf, sess), "provider")
+            }
+        }
+        return wdi_resolve_target(ctx_js, "fetch", cfg, llm_prov)
+    }
+    if op == "orig_q" {
+        return wdi_latest_user_question(wdi_current_session(wdi_gp(st, "ctx")))
+    }
+    if op == "ready" {
+        var llm_prov = wdi_arg(args, 0)
+        var cap = wdi_gp(st.share(), "cap").as_str()
+        var target = wdi_resolve_target(wdi_gp(st.share(), "ctx"), cap.clone(), wdi_gp(st, "config"), llm_prov)
+        var p = "/search"
+        if cap == "fetch" { p = "/fetch" }
+        return is_deepseek_web_auth_ready(wdi_gp(target, "auth"), p)
+    }
+    if op == "avail" {
+        var prov = wdi_gp(st, "provider")
+        return wdi_call_0(wdi_gp(prov, "available"), JsVal.of_undefined())
+    }
+    if op == "call_search" {
+        var prov = wdi_gp(st, "provider")
+        return wdi_call_2(wdi_gp(prov, "search"), JsVal.of_undefined(), wdi_arg(args, 0), wdi_arg(args, 1))
+    }
+    if op == "call_fetch" {
+        var prov = wdi_gp(st, "provider")
+        return wdi_call_2(wdi_gp(prov, "fetch"), JsVal.of_undefined(), wdi_arg(args, 0), wdi_arg(args, 1))
+    }
+    return JsVal.of_undefined()
+}
+
+type WdiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return wdi_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WdiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wdi_api_key_source(ctx_js JsVal, base_url Str, ref_name Str) JsVal {
+    var kst = JsVal.of_object()
+    kst.set_str("ctx", ctx_js)
+    kst.set_str("ref", JsVal.of_str(ref_name.clone()))
+    var key = JsVal.of_object()
+    key.set_str("ref", JsVal.of_str(ref_name))
+    key.set_str("configured", register_js_function("configured", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "key_cfg", st: kst.share() }))
+    key.set_str("resolve", register_js_function("resolve", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "key_res", st: kst }))
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("api-key"))
+    src.set_str("baseURL", JsVal.of_str(base_url))
+    src.set_str("key", key)
+    return src
+}
+
+fn wdi_official_source(ctx_js JsVal, cap Str) JsVal {
+    var cfg = wdi_route_config(ctx_js.share(), OFFICIAL_PROVIDER)
+    if is_nullable(cfg.share()) {
+        return wdi_api_key_source(ctx_js, DEEPSEEK_WEB_API_BASE_URL, credential_ref(DEFAULT_KEY_REF))
+    }
+    var env = launch_environment_of(wdi_ctx_struct(ctx_js.share()))
+    var caught = ""
+    var resolved = JsVal.of_undefined()
+    try {
+        resolved = resolve_adapter_options(plain_options(cfg), env)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return wdi_misconfigured(cap, OFFICIAL_PROVIDER, take_thrown_val(caught))
+    }
+    var bu = wdi_gp(resolved.share(), "baseURL").as_str()
+    var kr = wdi_gp(resolved, "apiKeyEnv").as_str()
+    return wdi_api_key_source(ctx_js, wdi_tools_base(bu), kr)
+}
+
+fn wdi_account_source(ctx_js JsVal, cap Str, cfg JsVal) JsVal {
+    var env = launch_environment_of(wdi_ctx_struct(ctx_js.share()))
+    var plain = JsVal.of_object()
+    if !is_nullable(cfg.share()) { plain = plain_account_options(cfg) }
+    var caught = ""
+    var resolved = JsVal.of_undefined()
+    try {
+        resolved = resolve_account_options(plain, env)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return wdi_misconfigured(cap, ACCOUNT_PROVIDER, take_thrown_val(caught))
+    }
+    var proto = wdi_gp(resolved, "protocol")
+    var bu = wdi_gp(proto, "baseURL").as_str()
+    var ast = JsVal.of_object()
+    ast.set_str("ctx", ctx_js)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("account"))
+    src.set_str("baseURL", JsVal.of_str(wdi_tools_base(bu)))
+    src.set_str("resolveToken", register_js_function("resolveToken", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "acc_res", st: ast.share() }))
+    src.set_str("rejectToken", register_js_function("rejectToken", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "acc_rej", st: ast }))
+    return src
+}
+
+fn wdi_resolve_target(ctx_js JsVal, cap Str, config JsVal, llm_prov JsVal) JsVal {
+    var subject = "Search"
+    var prefix = "search"
+    if cap == "fetch" { subject = "Fetch"; prefix = "fetch" }
+    var own_base_raw = wdi_vol_get(wdi_gp(config.share(), prefix + "BaseURL"))
+    var own_ref_raw = wdi_vol_get(wdi_gp(config.share(), prefix + "ApiKeyEnv"))
+    var billing_raw = wdi_vol_get(wdi_gp(config, prefix + "Billing"))
+    var billing = "auto"
+    if billing_raw.tag() == TAG_STR && billing_raw.as_str().len() > 0 { billing = billing_raw.as_str() }
+    var own_base = wdi_non_empty(own_base_raw)
+    var own_ref = wdi_non_empty(own_ref_raw)
+
+    var guidance = JsVal.of_object()
+    guidance.set_str("subject", JsVal.of_str(subject.clone()))
+    guidance.set_str("plugin", JsVal.of_str(PLUGIN_NAME))
+    guidance.set_str("baseURLField", JsVal.of_str(prefix.clone() + "BaseURL"))
+    guidance.set_str("apiKeyEnvField", JsVal.of_str(prefix.clone() + "ApiKeyEnv"))
+
+    if own_base.len() > 0 || own_ref.len() > 0 {
+        guidance.set_str("custom", JsVal.of_bool(true))
+        var ref_name = credential_ref(DEFAULT_KEY_REF)
+        if own_ref.len() > 0 { ref_name = credential_ref(own_ref) }
+        var bu = DEEPSEEK_WEB_API_BASE_URL
+        if own_base.len() > 0 { bu = own_base }
+        var sources = JsVal.of_array()
+        sources.arr_push(wdi_api_key_source(ctx_js, bu, ref_name.clone()))
+        var rjson = js_json_stringify(JsVal.of_str(ref_name))
+        var auth = JsVal.of_object()
+        auth.set_str("sources", sources)
+        auth.set_str("missingCredentialMessage", JsVal.of_str("DeepSeek " + subject + " API sends the API key under " + rjson + " to its own endpoint, and no key is configured for " + rjson + ". Guide the user to export " + rjson + " in the launching environment, or to correct " + PLUGIN_NAME + "." + prefix + "ApiKeyEnv."))
+        var out = JsVal.of_object()
+        out.set_str("auth", auth)
+        out.set_str("guidance", guidance)
+        return out
+    }
+
+    guidance.set_str("custom", JsVal.of_bool(false))
+    var rule = billing
+    if billing == "auto" {
+        if llm_prov.tag() == TAG_STR && llm_prov.as_str() == ACCOUNT_PROVIDER {
+            rule = "account-conversation"
+        } else if llm_prov.tag() == TAG_STR && llm_prov.as_str() == OFFICIAL_PROVIDER {
+            rule = "official-conversation"
+        } else {
+            rule = "other-conversation"
+        }
+    }
+    var acc_cfg = wdi_route_config(ctx_js.share(), ACCOUNT_PROVIDER)
+    var sources = JsVal.of_array()
+    if rule == "account-conversation" {
+        if is_nullable(acc_cfg.share()) {
+            sources.arr_push(wdi_official_source(ctx_js, cap.clone()))
+        } else {
+            sources.arr_push(wdi_account_source(ctx_js.share(), cap.clone(), acc_cfg))
+            sources.arr_push(wdi_official_source(ctx_js, cap.clone()))
+        }
+    } else if rule == "official-conversation" || rule == "api-key" {
+        sources.arr_push(wdi_official_source(ctx_js, cap.clone()))
+    } else if rule == "other-conversation" {
+        sources.arr_push(wdi_official_source(ctx_js.share(), cap.clone()))
+        sources.arr_push(wdi_account_source(ctx_js, cap.clone(), acc_cfg))
+    } else {
+        sources.arr_push(wdi_account_source(ctx_js, cap.clone(), acc_cfg))
+    }
+    var key_ref = credential_ref(DEFAULT_KEY_REF)
+    var si = 0
+    while si < sources.arr_len() {
+        var row = sources.arr_get(si)
+        var kv = wdi_gp(row.share(), "kind")
+        if kv.tag() == TAG_STR && kv.as_str() == "api-key" {
+            var rv = wdi_gp(wdi_gp(row, "key"), "ref")
+            if rv.tag() == TAG_STR && rv.as_str().len() > 0 {
+                key_ref = rv.as_str()
+                break
+            }
+        }
+        si = si + 1
+    }
+    var auth = JsVal.of_object()
+    auth.set_str("sources", sources)
+    auth.set_str("missingCredentialMessage", JsVal.of_str(wdi_missing_message(cap, rule, key_ref)))
+    var out = JsVal.of_object()
+    out.set_str("auth", auth)
+    out.set_str("guidance", guidance)
+    return out
+}
+
+/// Register the Search API and Fetch API providers in `ctx.web`.
+pub fn apply(ctx_js JsVal, config JsVal) void {
+    var sst = JsVal.of_object()
+    sst.set_str("ctx", ctx_js.share())
+    sst.set_str("config", config.share())
+    var search_api = deepseek_search_api_provider_create(register_js_function("s_opts", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "search_opts", st: sst.share() }))
+    var fetch_api = deepseek_fetch_api_provider_create(register_js_function("f_opts", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "fetch_opts", st: sst.share() }))
+
+    var s_reg_st = JsVal.of_object()
+    s_reg_st.set_str("ctx", ctx_js.share())
+    s_reg_st.set_str("config", config.share())
+    s_reg_st.set_str("cap", JsVal.of_str("search"))
+    s_reg_st.set_str("provider", search_api.share())
+    var s_entry = JsVal.of_object()
+    s_entry.set_str("id", wdi_gp(search_api.share(), "id"))
+    s_entry.set_str("description", wdi_gp(search_api, "description"))
+    s_entry.set_str("available", register_js_function("available", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "avail", st: s_reg_st.share() }))
+    s_entry.set_str("ready", register_js_function("ready", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "ready", st: s_reg_st.share() }))
+    s_entry.set_str("search", register_js_function("search", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "call_search", st: s_reg_st }))
+
+    var f_reg_st = JsVal.of_object()
+    f_reg_st.set_str("ctx", ctx_js.share())
+    f_reg_st.set_str("config", config)
+    f_reg_st.set_str("cap", JsVal.of_str("fetch"))
+    f_reg_st.set_str("provider", fetch_api.share())
+    var f_entry = JsVal.of_object()
+    f_entry.set_str("id", wdi_gp(fetch_api.share(), "id"))
+    f_entry.set_str("description", wdi_gp(fetch_api, "description"))
+    f_entry.set_str("available", register_js_function("available", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "avail", st: f_reg_st.share() }))
+    f_entry.set_str("ready", register_js_function("ready", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "ready", st: f_reg_st.share() }))
+    f_entry.set_str("fetch", register_js_function("fetch", FN_REGULAR, false, JsVal.of_undefined(), WdiCb { op: "call_fetch", st: f_reg_st }))
+
+    var web = wdi_ctx_get(ctx_js, "web")
+    var _r1 = wdi_call_1(wdi_gp(web.share(), "registerSearchProvider"), web.share(), s_entry)
+    var _r2 = wdi_call_1(wdi_gp(web.share(), "registerFetchProvider"), web, f_entry)
+}
