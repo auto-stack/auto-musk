@@ -110,10 +110,10 @@ class Plan268ToolGoalTest(unittest.TestCase):
                 '"GOAL_TOOL_FAILED"',
             ),
             (
-                "wrong_auth_kind_label",
+                "wrong_auth_goal_id_key",
                 "packages/goal/tool-goal/src/authority.at",
-                'out.set_str("kind", JsVal.of_str("goal-round"))',
-                'out.set_str("kind", JsVal.of_str("goal-turn"))',
+                'js_strict_equal(tg_gp(src.share(), "goalId"), gid.share())',
+                'js_strict_equal(tg_gp(src.share(), "goal_id"), gid.share())',
             ),
             (
                 "wrong_guidance_threshold",
