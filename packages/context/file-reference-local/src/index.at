@@ -1,0 +1,223 @@
+// Pure Auto `@deepseek-ai/dsh-file-reference-local` mirrored from
+// `packages/context/file-reference-local/src/index.ts`
+// (blob a179cebafbad2e3b05741571d84c5475de3d1cdf) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Reuses pure Auto `dsh_file_reference` and `search.at`.
+
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.register_js_function
+use cosmokit.index.JsVal
+use cosmokit.misc.js_strict_equal
+use dsh_file_reference.index.FILE_REFERENCE_PROMPT
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use search.DEFAULT_FILE_SEARCH_MAX_ENTRIES
+use search.DEFAULT_FILE_SEARCH_MAX_RESULTS
+use search.default_excluded_directories
+use search.fs_arg
+use search.fs_call_0
+use search.fs_call_1
+use search.fs_call_2
+use search.fs_gp
+use search.validate_file_search_config
+use search.workspace_file_search_create
+
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("agents")
+    out.push("workingDirectory")
+    return out
+}
+
+pub fn file_reference_prompt_text() Str {
+    return FILE_REFERENCE_PROMPT
+}
+
+/// Schemastery `Config` matching `LocalFileReferenceService.Config`.
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("maxResults", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_RESULTS)).raw)
+    dict.set_str("maxEntries", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_ENTRIES)).raw)
+    var excl = default_excluded_directories()
+    var excl_js = JsVal.of_array()
+    var i = 0
+    while i < excl.len() {
+        excl_js.arr_push(JsVal.of_str(excl.get(i).clone()))
+        i = i + 1
+    }
+    dict.set_str("excludedDirectories", schema_array(schema_string().raw).default_val(excl_js).raw)
+    return schema_object(dict)
+}
+
+fn lfr_find_search(searches JsVal, agent JsVal) int {
+    var i = 0
+    while i < searches.arr_len() {
+        if js_strict_equal(fs_gp(searches.arr_get(i), "agent"), agent.share()) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn lfr_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "list" {
+        var agent = fs_arg(args, 0)
+        var query = fs_arg(args, 1)
+        var signal = fs_arg(args, 2)
+        var ctx_js = fs_gp(st.share(), "ctx")
+        var wd = fs_gp(ctx_js, "workingDirectory")
+        var cwd_p = promise_resolve(fs_call_2(fs_gp(wd.share(), "ensure"), wd, agent.share(), signal.share()))
+        var lst = JsVal.of_object()
+        lst.set_str("st", st)
+        lst.set_str("agent", agent)
+        lst.set_str("query", query)
+        lst.set_str("signal", signal)
+        return promise_then(
+            cwd_p,
+            register_js_function("lfr_la", FN_REGULAR, false, JsVal.of_undefined(), LfrCb { op: "list_after_cwd", st: lst }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "list_after_cwd" {
+        var cwd = fs_arg(args, 0)
+        var s = fs_gp(st.share(), "st")
+        var agent = fs_gp(st.share(), "agent")
+        var query = fs_gp(st.share(), "query")
+        var signal = fs_gp(st, "signal")
+        var searches = fs_gp(s.share(), "searches")
+        var idx = lfr_find_search(searches.share(), agent.share())
+        var search = JsVal.of_undefined()
+        if idx >= 0 {
+            var entry = searches.arr_get(idx)
+            if js_strict_equal(fs_gp(entry.share(), "cwd"), cwd.share()) {
+                search = fs_gp(entry, "search")
+            } else {
+                var old_s = fs_gp(entry, "search")
+                var _d = fs_call_0(fs_gp(old_s.share(), "dispose"), old_s)
+                searches.arr_splice_remove_one(idx)
+            }
+        }
+        if search.tag() != TAG_OBJECT {
+            search = workspace_file_search_create(cwd.as_str(), fs_gp(s, "config"))
+            var ne = JsVal.of_object()
+            ne.set_str("agent", agent)
+            ne.set_str("cwd", cwd)
+            ne.set_str("search", search.share())
+            searches.arr_push(ne)
+        }
+        return fs_call_2(fs_gp(search.share(), "list"), search, query, signal)
+    }
+    if op == "on_agent_disposed" {
+        var payload = fs_arg(args, 0)
+        var agent = fs_gp(payload, "agent")
+        var searches = fs_gp(st, "searches")
+        var idx = lfr_find_search(searches.share(), agent)
+        if idx >= 0 {
+            var old_s = fs_gp(searches.arr_get(idx), "search")
+            var _d = fs_call_0(fs_gp(old_s.share(), "dispose"), old_s)
+            searches.arr_splice_remove_one(idx)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_event" {
+        var session = fs_arg(args, 0)
+        var event = fs_arg(args, 1)
+        if fs_gp(event, "type").as_str() != "tool/result" { return JsVal.of_undefined() }
+        var ctx_js = fs_gp(st.share(), "ctx")
+        var agents = fs_gp(ctx_js, "agents")
+        var agent = fs_call_1(fs_gp(agents.share(), "get"), agents, fs_gp(session, "id"))
+        if agent.tag() == TAG_OBJECT {
+            var searches = fs_gp(st, "searches")
+            var idx = lfr_find_search(searches.share(), agent)
+            if idx >= 0 {
+                var s = fs_gp(searches.arr_get(idx), "search")
+                var _iv = fs_call_0(fs_gp(s.share(), "invalidate"), s)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        var searches = fs_gp(st.share(), "searches")
+        while searches.arr_len() > 0 {
+            var s = fs_gp(searches.arr_get(0), "search")
+            var _d = fs_call_0(fs_gp(s.share(), "dispose"), s)
+            searches.arr_splice_remove_one(0)
+        }
+        var disposers = fs_gp(st.share(), "disposers")
+        st.set_str("disposers", JsVal.of_array())
+        var di = 0
+        while di < disposers.arr_len() {
+            var dfn = disposers.arr_get(di)
+            if dfn.tag() == TAG_FUNC {
+                var _dr = fs_call_0(dfn, JsVal.of_undefined())
+            }
+            di = di + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type LfrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return lfr_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LfrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Construct a `LocalFileReferenceService` over `ctx` and `config`.
+pub fn local_file_reference_service_create(ctx_js JsVal, config JsVal) JsVal {
+    var cfg = JsVal.of_object()
+    var mr = fs_gp(config.share(), "maxResults")
+    if mr.tag() == 0 { mr = JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_RESULTS) }
+    var me = fs_gp(config.share(), "maxEntries")
+    if me.tag() == 0 { me = JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_ENTRIES) }
+    var ex = fs_gp(config, "excludedDirectories")
+    if ex.tag() != TAG_ARRAY {
+        var def_ex = default_excluded_directories()
+        ex = JsVal.of_array()
+        var i = 0
+        while i < def_ex.len() {
+            ex.arr_push(JsVal.of_str(def_ex.get(i).clone()))
+            i = i + 1
+        }
+    }
+    cfg.set_str("maxResults", mr)
+    cfg.set_str("maxEntries", me)
+    cfg.set_str("excludedDirectories", ex)
+    validate_file_search_config(cfg.share(), "file-reference-local: ")
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("config", cfg)
+    st.set_str("searches", JsVal.of_array())
+    var disposers = JsVal.of_array()
+    st.set_str("disposers", disposers.share())
+
+    var on_fn = fs_gp(ctx_js, "on")
+    if on_fn.tag() == TAG_FUNC {
+        disposers.arr_push(fs_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/disposed"), register_js_function("lfr_ad", FN_REGULAR, false, JsVal.of_undefined(), LfrCb { op: "on_agent_disposed", st: st.share() })))
+        disposers.arr_push(fs_call_2(on_fn, ctx_js, JsVal.of_str("session/event"), register_js_function("lfr_se", FN_REGULAR, false, JsVal.of_undefined(), LfrCb { op: "on_session_event", st: st.share() })))
+    }
+
+    var svc = JsVal.of_object()
+    svc.set_str("list", register_js_function("list", FN_REGULAR, false, JsVal.of_undefined(), LfrCb { op: "list", st: st.share() }))
+    svc.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), LfrCb { op: "dispose", st: st }))
+    return svc
+}

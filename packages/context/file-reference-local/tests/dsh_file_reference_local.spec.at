@@ -1,0 +1,193 @@
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_file_reference_local.index.config_schema
+use dsh_file_reference_local.index.file_reference_prompt_text
+use dsh_file_reference_local.search.DEFAULT_FILE_SEARCH_MAX_ENTRIES
+use dsh_file_reference_local.search.DEFAULT_FILE_SEARCH_MAX_RESULTS
+use dsh_file_reference_local.search.default_excluded_directories
+use dsh_file_reference_local.search.reset_file_search_host
+use dsh_file_reference_local.search.score_candidate
+use dsh_file_reference_local.search.set_file_search_host
+use dsh_file_reference_local.search.workspace_file_search_create
+use schemastery.index.js_json_stringify
+
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mk_ent(name Str, is_dir bool) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str(name))
+    e.set_str("isDirectory", JsVal.of_bool(is_dir))
+    e.set_str("isFile", JsVal.of_bool(!is_dir))
+    return e
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "readdir_sync" {
+        var dir = args.get(0).as_str()
+        var out = JsVal.of_array()
+        if dir == "/ws" {
+            out.arr_push(mk_ent(".git", true))
+            out.arr_push(mk_ent(".env", false))
+            out.arr_push(mk_ent("README.md", false))
+            out.arr_push(mk_ent("lib", true))
+            out.arr_push(mk_ent("node_modules", true))
+            out.arr_push(mk_ent("src", true))
+            return out
+        }
+        if dir == "/ws/lib" {
+            out.arr_push(mk_ent("util.ts", false))
+            return out
+        }
+        if dir == "/ws/src" {
+            out.arr_push(mk_ent("index.ts", false))
+            out.arr_push(mk_ent("search.ts", false))
+            return out
+        }
+        return out
+    }
+    if op == "cap" {
+        gp(st, "out").set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn run_list(search JsVal, query Str) JsVal {
+    var cap = JsVal.of_object()
+    cap.set_str("out", JsVal.of_object())
+    var ac = JsVal.of_object()
+    ac.set_str("aborted", JsVal.of_bool(false))
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(query))
+    a.push(ac.move)
+    var p = proxy_apply(gp(search, "list"), JsVal.of_undefined(), a)
+    var _q = promise_then(p, register_js_function("cap", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "cap", st: cap.share() }), JsVal.of_undefined())
+    drain_microtasks()
+    return gp(gp(cap, "out"), "val")
+}
+
+fn make_cfg() JsVal {
+    var ex = default_excluded_directories()
+    var ex_js = JsVal.of_array()
+    var i = 0
+    while i < ex.len() { ex_js.arr_push(JsVal.of_str(ex.get(i).clone())); i = i + 1 }
+    var cfg = JsVal.of_object()
+    cfg.set_str("maxResults", JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_RESULTS))
+    cfg.set_str("maxEntries", JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_ENTRIES))
+    cfg.set_str("excludedDirectories", ex_js)
+    return cfg
+}
+
+fn case_1_defaults_and_prompt() void {
+    var ex = default_excluded_directories()
+    var has_lib = false
+    var has_git = false
+    var i = 0
+    while i < ex.len() {
+        var n = ex.get(i).clone()
+        if n == "lib" { has_lib = true }
+        if n == ".git" { has_git = true }
+        i = i + 1
+    }
+    var _cs = config_schema()
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_defaults_and_prompt"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("defaults_and_prompt"))
+    tr.set_str("maxResults", JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_RESULTS))
+    tr.set_str("maxEntries", JsVal.of_int(DEFAULT_FILE_SEARCH_MAX_ENTRIES))
+    tr.set_str("excludedCount", JsVal.of_int(ex.len()))
+    tr.set_str("hasLib", JsVal.of_bool(has_lib))
+    tr.set_str("hasGit", JsVal.of_bool(has_git))
+    tr.set_str("promptLen", JsVal.of_int(file_reference_prompt_text().len()))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_1_defaults_and_prompt")
+}
+
+fn case_2_global_search_and_ranking() void {
+    var host = JsVal.of_object()
+    host.set_str("readdirSync", register_js_function("rd", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "readdir_sync", st: JsVal.of_undefined() }))
+    set_file_search_host(host)
+    var s = workspace_file_search_create("/ws", make_cfg())
+    var r_src = run_list(s.share(), "src")
+    var r_util = run_list(s.share(), "util")
+    var r_dot = run_list(s.share(), ".env")
+    var _d = proxy_apply(gp(s, "dispose"), JsVal.of_undefined(), List<JsVal>.new())
+    reset_file_search_host()
+
+    var c_dir = JsVal.of_object()
+    c_dir.set_str("path", JsVal.of_str("src"))
+    c_dir.set_str("kind", JsVal.of_str("directory"))
+    var c_file = JsVal.of_object()
+    c_file.set_str("path", JsVal.of_str("src/index.ts"))
+    c_file.set_str("kind", JsVal.of_str("file"))
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_global_search_and_ranking"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("global_search_and_ranking"))
+    tr.set_str("srcTop", gp(r_src.arr_get(0), "path"))
+    tr.set_str("utilCount", JsVal.of_int(r_util.arr_len()))
+    tr.set_str("dotTop", gp(r_dot.arr_get(0), "path"))
+    tr.set_str("dirExactScore", JsVal.of_int(score_candidate(c_dir, "src")))
+    tr.set_str("pathMatchScore", JsVal.of_int(score_candidate(c_file, "src")))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_2_global_search_and_ranking")
+}
+
+fn case_3_directory_query_and_dispose() void {
+    var host = JsVal.of_object()
+    host.set_str("readdirSync", register_js_function("rd", FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: "readdir_sync", st: JsVal.of_undefined() }))
+    set_file_search_host(host)
+    var s = workspace_file_search_create("/ws", make_cfg())
+    var r_root = run_list(s.share(), "")
+    var r_sub = run_list(s.share(), "src/")
+    var _d = proxy_apply(gp(s.share(), "dispose"), JsVal.of_undefined(), List<JsVal>.new())
+    var r_after = run_list(s, "src/")
+    reset_file_search_host()
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_directory_query_and_dispose"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("directory_query_and_dispose"))
+    tr.set_str("rootCount", JsVal.of_int(r_root.arr_len()))
+    tr.set_str("rootFirst", gp(r_root.arr_get(0), "path"))
+    tr.set_str("subCount", JsVal.of_int(r_sub.arr_len()))
+    tr.set_str("afterDisposeCount", JsVal.of_int(r_after.arr_len()))
+    print("TRACE|" + js_json_stringify(tr))
+    print("CASE_PASS|case_3_directory_query_and_dispose")
+}
+
+fn main() void {
+    case_1_defaults_and_prompt()
+    case_2_global_search_and_ranking()
+    case_3_directory_query_and_dispose()
+    print("ALL_SPEC_PASS|3")
+}

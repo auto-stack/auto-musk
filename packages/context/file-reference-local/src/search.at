@@ -1,0 +1,510 @@
+// Pure Auto `@deepseek-ai/dsh-file-reference-local/search` mirrored from
+// `packages/context/file-reference-local/src/search.ts`
+// (blob ad4571cc97b8547c55b12ddd65e79022b9e4e52c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Native `node:fs/promises` (`readdir`, `lstat`) is abstracted via `set_file_search_host` / `reset_file_search_host`.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+pub const DEFAULT_FILE_SEARCH_MAX_RESULTS int = 20
+pub const DEFAULT_FILE_SEARCH_MAX_ENTRIES int = 50000
+
+/// Default directory basenames omitted from traversal (15 entries; `lib` deliberately absent).
+pub fn default_excluded_directories() List<Str> {
+    var out = List<Str>.new()
+    out.push(".git")
+    out.push("node_modules")
+    out.push("dist")
+    out.push("build")
+    out.push("out")
+    out.push("coverage")
+    out.push("target")
+    out.push(".next")
+    out.push(".nuxt")
+    out.push(".turbo")
+    out.push(".venv")
+    out.push("__pycache__")
+    out.push(".pytest_cache")
+    out.push(".mypy_cache")
+    out.push(".gradle")
+    return out
+}
+
+var _fs_host_box List<JsVal> = List<JsVal>.new()
+
+/// Install pure-Auto host seam (`readdir`, `lstat`, `join`, `resolve`, `relative`).
+pub fn set_file_search_host(host JsVal) void {
+    _fs_host_box = List<JsVal>.new()
+    _fs_host_box.push(host.move)
+}
+
+/// Reset pure-Auto host seam.
+pub fn reset_file_search_host() void {
+    _fs_host_box = List<JsVal>.new()
+}
+
+pub fn fs_host() JsVal {
+    if _fs_host_box.len() > 0 { return _fs_host_box.get(0).share() }
+    return JsVal.of_undefined()
+}
+
+pub fn fs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+pub fn fs_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+pub fn fs_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+pub fn fs_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+pub fn fs_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fs_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn fs_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+pub fn fs_is_safe_pos_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() > 0 }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        var i = f.to(i64)
+        return f >= 1.0d && f <= 9007199254740991.0d && i.to(f64) == f
+    }
+    return false
+}
+
+pub fn fs_as_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn fs_str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i + nn <= hn {
+        if hay.slice(i, i + nn).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn fs_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn fs_ascii_lower(s Str) Str {
+    var lower = "abcdefghijklmnopqrstuvwxyz"
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            var idx = cp - 65
+            out = out + lower.slice(idx, idx + 1).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn fs_last_slash(s Str) int {
+    var i = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i).to_codepoint() == 47 { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn fs_replace_backslashes(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 92 {
+            out = out + "/"
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn fs_index_of_char_from(s Str, ch Str, start int) int {
+    var i = start
+    while i < s.len() {
+        if s.slice(i, i + 1).to(Str) == ch { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn fs_compare_text(a Str, b Str) int {
+    var an = a.len()
+    var bn = b.len()
+    var min_n = an
+    if bn < min_n { min_n = bn }
+    var i = 0
+    while i < min_n {
+        var ac = a.char_at(i).to_codepoint()
+        var bc = b.char_at(i).to_codepoint()
+        if ac < bc { return -1 }
+        if ac > bc { return 1 }
+        i = i + 1
+    }
+    if an < bn { return -1 }
+    if an > bn { return 1 }
+    return 0
+}
+
+fn fs_subsequence_score(target Str, query Str) int {
+    var t_idx = 0
+    var gap = 0
+    var qi = 0
+    while qi < query.len() {
+        var ch = query.slice(qi, qi + 1).to(Str)
+        var found = fs_index_of_char_from(target.clone(), ch, t_idx)
+        if found < 0 { return -1 }
+        gap = gap + (found - t_idx)
+        t_idx = found + 1
+        qi = qi + 1
+    }
+    var score = 100 - gap
+    if score < 0 { return 0 }
+    return score
+}
+
+/// Score a candidate (`path`, `kind`) against `query`. Returns `-1` when unmatched.
+pub fn score_candidate(cand JsVal, query Str) int {
+    if query.len() == 0 { return 0 }
+    var path = fs_ascii_lower(fs_str(fs_gp(cand.share(), "path")))
+    var sl = fs_last_slash(path.clone())
+    var name = path.slice(sl + 1, path.len()).to(Str)
+    var needle = fs_ascii_lower(query)
+    var dir_bonus = 0
+    if fs_str(fs_gp(cand, "kind")) == "directory" { dir_bonus = 25 }
+    if name == needle { return 1000 + dir_bonus }
+    if fs_starts_with(name.clone(), needle.clone()) { return 900 + dir_bonus }
+    if fs_str_contains(name, needle.clone()) { return 700 + dir_bonus }
+    if fs_str_contains(path.clone(), needle.clone()) { return 500 + dir_bonus }
+    var sub = fs_subsequence_score(path, needle)
+    if sub < 0 { return -1 }
+    return 300 + sub + dir_bonus
+}
+
+fn fs_visible_for_global_query(p Str, query Str) bool {
+    if fs_starts_with(query.clone(), ".") || fs_str_contains(query, "/.") { return true }
+    var start = 0
+    var i = 0
+    while i <= p.len() {
+        if i == p.len() || p.char_at(i).to_codepoint() == 47 {
+            if i > start && p.char_at(start).to_codepoint() == 46 { return false }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn fs_kind_rank(kind Str) int {
+    if kind == "directory" { return 0 }
+    return 1
+}
+
+fn fs_is_excluded(excluded JsVal, name Str) bool {
+    if excluded.tag() != TAG_ARRAY { return false }
+    var i = 0
+    while i < excluded.arr_len() {
+        if fs_str(excluded.arr_get(i)) == name { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn fs_rank_candidates(candidates JsVal, query Str, limit int) JsVal {
+    var scored = JsVal.of_array()
+    var i = 0
+    while i < candidates.arr_len() {
+        var c = candidates.arr_get(i)
+        var s = score_candidate(c.share(), query.clone())
+        if s >= 0 {
+            var item = JsVal.of_object()
+            item.set_str("candidate", c)
+            item.set_str("score", JsVal.of_int(s))
+            scored.arr_push(item)
+        }
+        i = i + 1
+    }
+    // Insertion sort preserving deterministic upstream comparator order.
+    var n = scored.arr_len()
+    var a = 1
+    while a < n {
+        var cur = scored.arr_get(a)
+        var cur_s = fs_as_int(fs_gp(cur.share(), "score"))
+        var cur_c = fs_gp(cur.share(), "candidate")
+        var cur_k = fs_kind_rank(fs_str(fs_gp(cur_c.share(), "kind")))
+        var cur_p = fs_str(fs_gp(cur_c, "path"))
+        var j = a - 1
+        while j >= 0 {
+            var prev = scored.arr_get(j)
+            var prev_s = fs_as_int(fs_gp(prev.share(), "score"))
+            var prev_c = fs_gp(prev.share(), "candidate")
+            var prev_k = fs_kind_rank(fs_str(fs_gp(prev_c.share(), "kind")))
+            var prev_p = fs_str(fs_gp(prev_c, "path"))
+            var cmp = prev_s - cur_s
+            if cmp == 0 { cmp = cur_k - prev_k }
+            if cmp == 0 && query.len() > 0 { cmp = cur_p.len() - prev_p.len() }
+            if cmp == 0 { cmp = fs_compare_text(cur_p.clone(), prev_p) }
+            if cmp < 0 {
+                scored.arr_set(j + 1, prev)
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        scored.arr_set(j + 1, cur)
+        a = a + 1
+    }
+    var out = JsVal.of_array()
+    var take = n
+    if limit < take { take = limit }
+    var oi = 0
+    while oi < take {
+        out.arr_push(fs_gp(scored.arr_get(oi), "candidate"))
+        oi = oi + 1
+    }
+    return out
+}
+
+pub fn validate_file_search_config(config JsVal, prefix Str) void {
+    if !(fs_is_safe_pos_int(fs_gp(config.share(), "maxResults"))) {
+        throw_plain_error("Error", prefix + "maxResults must be a positive safe integer")
+    }
+    if !(fs_is_safe_pos_int(fs_gp(config.share(), "maxEntries"))) {
+        throw_plain_error("Error", prefix + "maxEntries must be a positive safe integer")
+    }
+    var excl = fs_gp(config, "excludedDirectories")
+    if excl.tag() == TAG_ARRAY {
+        var i = 0
+        while i < excl.arr_len() {
+            var e = fs_str(excl.arr_get(i))
+            if e.len() == 0 || fs_str_contains(e.clone(), "/") || fs_str_contains(e, "\\") {
+                throw_plain_error("Error", prefix + "excludedDirectories entries must be non-empty directory basenames")
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn fs_throw_if_aborted(signal JsVal) void {
+    if signal.tag() != TAG_OBJECT { return }
+    var tf = fs_gp(signal.share(), "throwIfAborted")
+    if tf.tag() == TAG_FUNC {
+        var _r = fs_call_0(tf, signal)
+    } else if fs_bool(fs_gp(signal.share(), "aborted")) {
+        throw_js_val(fs_gp(signal, "reason"))
+    }
+}
+
+fn fs_join_path(a Str, b Str) Str {
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    var last = a.char_at(a.len() - 1).to_codepoint()
+    if last == 47 || last == 92 { return a + b }
+    return a + "/" + b
+}
+
+fn fs_scan_sync(root Str, excluded JsVal, max_entries int) JsVal {
+    var readdir_fn = fs_gp(fs_host(), "readdirSync")
+    var indexed = JsVal.of_array()
+    if readdir_fn.tag() != TAG_FUNC { return indexed }
+    var dir_abs = List<Str>.new()
+    var dir_rel = List<Str>.new()
+    dir_abs.push(root.clone())
+    dir_rel.push("")
+    var cursor = 0
+    while cursor < dir_abs.len() && indexed.arr_len() < max_entries {
+        var cur_abs = dir_abs.get(cursor).clone()
+        var cur_rel = dir_rel.get(cursor).clone()
+        var entries = fs_call_1(readdir_fn.share(), JsVal.of_undefined(), JsVal.of_str(cur_abs.clone()))
+        if entries.tag() == TAG_ARRAY {
+            var ei = 0
+            while ei < entries.arr_len() {
+                var ent = entries.arr_get(ei)
+                var ename = fs_str(fs_gp(ent.share(), "name"))
+                var epath = ename.clone()
+                if cur_rel.len() > 0 { epath = cur_rel.clone() + "/" + ename.clone() }
+                var is_dir = fs_bool(fs_gp(ent.share(), "isDirectory"))
+                var is_file = fs_bool(fs_gp(ent, "isFile"))
+                if is_dir {
+                    if !(fs_is_excluded(excluded.share(), ename.clone())) {
+                        var c = JsVal.of_object()
+                        c.set_str("path", JsVal.of_str(epath.clone()))
+                        c.set_str("kind", JsVal.of_str("directory"))
+                        indexed.arr_push(c)
+                        dir_abs.push(fs_join_path(cur_abs.clone(), ename))
+                        dir_rel.push(epath.clone())
+                    }
+                } else if is_file {
+                    var c = JsVal.of_object()
+                    c.set_str("path", JsVal.of_str(epath))
+                    c.set_str("kind", JsVal.of_str("file"))
+                    indexed.arr_push(c)
+                }
+                if indexed.arr_len() >= max_entries { break }
+                ei = ei + 1
+            }
+        }
+        cursor = cursor + 1
+    }
+    return indexed
+}
+
+fn fs_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "list" {
+        var raw_q = fs_str(fs_arg(args, 0))
+        var signal = fs_arg(args, 1)
+        var caught = ""
+        try { fs_throw_if_aborted(signal) } catch m { caught = m }
+        if caught != "" { return promise_reject(take_thrown_val(caught)) }
+        if fs_bool(fs_gp(st.share(), "disposed")) { return promise_resolve(JsVal.of_array()) }
+
+        var query = fs_replace_backslashes(raw_q)
+        var cfg = fs_gp(st.share(), "config")
+        var max_results = fs_as_int(fs_gp(cfg.share(), "maxResults"))
+        var max_entries = fs_as_int(fs_gp(cfg.share(), "maxEntries"))
+        var excluded = fs_gp(cfg, "excludedDirectories")
+        var settled = fs_gp(st.share(), "settled")
+        var inv = fs_as_int(fs_gp(st.share(), "invalidations"))
+        var entries = settled
+        if entries.tag() != TAG_ARRAY || fs_as_int(fs_gp(st.share(), "settledAt")) < inv {
+            entries = fs_scan_sync(fs_str(fs_gp(st.share(), "root")), excluded.share(), max_entries)
+            st.set_str("settled", entries.share())
+            st.set_str("settledAt", JsVal.of_int(inv))
+        }
+        var slash = fs_last_slash(query.clone())
+        var filtered = JsVal.of_array()
+        if query.len() == 0 || slash >= 0 {
+            var dir_prefix = ""
+            var frag = ""
+            if slash >= 0 {
+                dir_prefix = query.slice(0, slash + 1).to(Str)
+                frag = query.slice(slash + 1, query.len()).to(Str)
+            }
+            var i = 0
+            while i < entries.arr_len() {
+                var cand = entries.arr_get(i)
+                var cp = fs_str(fs_gp(cand.share(), "path"))
+                if fs_starts_with(cp.clone(), dir_prefix.clone()) {
+                    var rest = cp.slice(dir_prefix.len(), cp.len()).to(Str)
+                    if !(fs_str_contains(rest.clone(), "/")) {
+                        if !(fs_starts_with(rest, ".")) || fs_starts_with(frag.clone(), ".") {
+                            filtered.arr_push(cand)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+            return promise_resolve(fs_rank_candidates(filtered, frag, max_results))
+        }
+        var i = 0
+        while i < entries.arr_len() {
+            var cand = entries.arr_get(i)
+            var cp = fs_str(fs_gp(cand.share(), "path"))
+            if fs_visible_for_global_query(cp, query.clone()) {
+                filtered.arr_push(cand)
+            }
+            i = i + 1
+        }
+        return promise_resolve(fs_rank_candidates(filtered, query, max_results))
+    }
+    if op == "invalidate" {
+        st.set_str("invalidations", JsVal.of_int(fs_as_int(fs_gp(st.share(), "invalidations")) + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        st.set_str("settled", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type FsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return fs_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Construct a `WorkspaceFileSearch` over `root` and `config`.
+pub fn workspace_file_search_create(root Str, config JsVal) JsVal {
+    validate_file_search_config(config.share(), "file search ")
+    var st = JsVal.of_object()
+    st.set_str("root", JsVal.of_str(root))
+    st.set_str("config", config)
+    st.set_str("settled", JsVal.of_undefined())
+    st.set_str("settledAt", JsVal.of_int(0))
+    st.set_str("invalidations", JsVal.of_int(0))
+    st.set_str("disposed", JsVal.of_bool(false))
+    var obj = JsVal.of_object()
+    obj.set_str("list", register_js_function("list", FN_REGULAR, false, JsVal.of_undefined(), FsCb { op: "list", st: st.share() }))
+    obj.set_str("invalidate", register_js_function("invalidate", FN_REGULAR, false, JsVal.of_undefined(), FsCb { op: "invalidate", st: st.share() }))
+    obj.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), FsCb { op: "dispose", st: st }))
+    return obj
+}
