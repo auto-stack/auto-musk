@@ -1,0 +1,892 @@
+// Pure Auto `@deepseek-ai/dsh-web-search-deepseek/provider` mirrored from
+// `packages/web/web-search-deepseek/src/provider.ts`
+// (blob 184de68199f7b8f1539486ef896302dd1cecf990) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Native `fetch` is abstracted via pure-Auto seam `set_web_search_deepseek_host`
+// / `reset_web_search_deepseek_host` (disclosed in `provider.toml` `[gaps]`).
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use dsh_http_proxy.policy.hp_parse_url
+use dsh_web.index.is_web_error
+use dsh_web.index.web_error_create
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+/// Stable id this provider registers under.
+pub const DEEPSEEK_PROVIDER_ID Str = "deepseek-official"
+/// Default auxiliary-search endpoint, including `/v1`; `/messages` is appended.
+pub const DEEPSEEK_DEFAULT_BASE_URL Str = "https://api.deepseek.com/anthropic/v1"
+/// Default Anthropic-format model name.
+pub const DEEPSEEK_DEFAULT_MODEL Str = "deepseek-v4-flash"
+/// Default `anthropic-version` header value.
+pub const DEEPSEEK_DEFAULT_API_VERSION Str = "2023-06-01"
+/// Default upper bound on generated tokens for the Messages request.
+pub const DEEPSEEK_DEFAULT_MAX_TOKENS int = 4096
+/// Default maximum `web_search` server-tool uses per request.
+pub const DEEPSEEK_DEFAULT_MAX_USES int = 5
+
+const USER_AGENT Str = "deepseek-harness/0.0.1"
+
+var _wsd_fetch_box List<JsVal> = List<JsVal>.new()
+
+/// Install pure-Auto `fetch(endpoint, init) -> Promise<Response>` host seam.
+pub fn set_web_search_deepseek_host(fetch_fn JsVal) void {
+    _wsd_fetch_box = List<JsVal>.new()
+    _wsd_fetch_box.push(fetch_fn)
+}
+
+/// Reset pure-Auto `fetch` host seam.
+pub fn reset_web_search_deepseek_host() void {
+    _wsd_fetch_box = List<JsVal>.new()
+}
+
+fn wsd_get_fetch() JsVal {
+    if _wsd_fetch_box.len() > 0 {
+        return _wsd_fetch_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wsd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wsd_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wsd_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn wsd_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wsd_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wsd_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wsd_err_to_str(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    if err.tag() == TAG_OBJECT {
+        var name_v = wsd_gp(err.share(), "name")
+        var msg_v = wsd_gp(err, "message")
+        var n_str = ""
+        if name_v.tag() == TAG_STR { n_str = name_v.as_str() }
+        var m_str = ""
+        if msg_v.tag() == TAG_STR { m_str = msg_v.as_str() }
+        if n_str.len() > 0 && m_str.len() > 0 {
+            return n_str + ": " + m_str
+        }
+        if m_str.len() > 0 { return m_str }
+        if n_str.len() > 0 { return n_str }
+    }
+    return "error"
+}
+
+fn wsd_strip_error_prefix(s Str) Str {
+    if s.len() >= 7 && s.slice(0, 7).to(Str) == "Error: " {
+        return s.slice(7, s.len()).to(Str)
+    }
+    return s
+}
+
+fn wsd_is_abort_error(err JsVal) bool {
+    if err.tag() != TAG_OBJECT { return false }
+    var name_v = wsd_gp(err, "name")
+    return name_v.tag() == TAG_STR && name_v.as_str() == "AbortError"
+}
+
+fn wsd_signal_aborted(signal JsVal) bool {
+    if is_nullable(signal.share()) || signal.tag() != TAG_OBJECT {
+        return false
+    }
+    var ab = wsd_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn wsd_cause_opts(cause JsVal) JsVal {
+    if cause.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause)
+    return opts
+}
+
+fn wsd_search_aborted(signal JsVal, fallback JsVal) JsVal {
+    var cause = fallback
+    if wsd_signal_aborted(signal.share()) {
+        cause = wsd_gp(signal, "reason")
+    }
+    return web_error_create("DeepSeek search aborted", "WEB_ABORTED", wsd_cause_opts(cause))
+}
+
+fn wsd_account_rejected_error(message Str) JsVal {
+    var full = message + "\n\nDeepSeek rejected the account sign-in used for this web search. Guide the user to sign in to DeepSeek again; the search endpoint does not need changing."
+    return web_error_create(full, "WEB_PROVIDER_ERROR", JsVal.of_undefined())
+}
+
+fn wsd_search_endpoint_error(endpoint Str, message Str, cause JsVal) JsVal {
+    var ep_json = js_json_stringify(JsVal.of_str(endpoint))
+    var full = message + "\n\nThe web request used endpoint " + ep_json + ". Search endpoint configuration is separate from chat. If that endpoint is not intended, guide the user to Plugins > Built-in plugin settings > Web search and fetch, select DeepSeek server-side search under Search, and change and save its Base URL. If that settings page is unavailable, the user can set web-search-deepseek.baseURL to a trusted DeepSeek endpoint. Only the user should choose or change the endpoint."
+    return web_error_create(full, "WEB_PROVIDER_ERROR", wsd_cause_opts(cause))
+}
+
+fn wsd_is_pos_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() > 0
+    }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f <= 0.0d { return false }
+        var i = f.to(i64).to(int)
+        return i.to(f64) == f && i > 0
+    }
+    return false
+}
+
+fn wsd_can_parse_url(raw Str) bool {
+    var parsed = hp_parse_url(raw)
+    return parsed.tag() != TAG_NULL && parsed.tag() != TAG_UNDEF
+}
+
+fn wsd_str_non_empty(v JsVal) bool {
+    return v.tag() == TAG_STR && v.as_str().len() > 0
+}
+
+fn wsd_make_plain_err(msg Str, cause JsVal) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    if cause.tag() != TAG_UNDEF {
+        e.set_str("cause", cause)
+    }
+    return e
+}
+
+fn wsd_provider_description() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("en", JsVal.of_str("No per-search charge, but every search uses extra model tokens. Requires a DeepSeek account or API key."))
+    d.set_str("zh", JsVal.of_str("搜索不按次收费，每次搜索都会额外消耗模型 token。需要 DeepSeek 账号或 API Key。"))
+    d.set_str("ja", JsVal.of_str("検索ごとの料金はかかりませんが、検索のたびに追加のモデルトークンを消費します。DeepSeek アカウントまたは API キーが必要です。"))
+    d.set_str("es", JsVal.of_str("Sin cargo por búsqueda, pero cada búsqueda consume tokens adicionales del modelo. Requiere una cuenta de DeepSeek o una clave de API."))
+    d.set_str("fr", JsVal.of_str("Sans frais par recherche, mais chaque recherche consomme des jetons de modèle supplémentaires. Nécessite un compte DeepSeek ou une clé API."))
+    d.set_str("de", JsVal.of_str("Keine Kosten pro Suche, aber jede Suche verbraucht zusätzliche Modell-Tokens. Erfordert ein DeepSeek-Konto oder einen API-Schlüssel."))
+    d.set_str("ru", JsVal.of_str("Плата за каждый поиск не взимается, но каждый поиск расходует дополнительные токены модели. Требуется учётная запись DeepSeek или ключ API."))
+    d.set_str("pt", JsVal.of_str("Sem cobrança por pesquisa, mas cada pesquisa consome tokens extras do modelo. Requer uma conta DeepSeek ou uma chave de API."))
+    return d
+}
+
+/// Build a `url -> cited_text` map (plain object) from every `text` block's `citations[]`.
+/// First occurrence wins.
+pub fn citation_snippets(blocks JsVal) JsVal {
+    var out = JsVal.of_object()
+    if blocks.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    while i < blocks.arr_len() {
+        var block = blocks.arr_get(i)
+        var btype = wsd_gp(block.share(), "type")
+        if btype.tag() == TAG_STR && btype.as_str() == "text" {
+            var cites = wsd_gp(block, "citations")
+            if cites.tag() == TAG_ARRAY {
+                var j = 0
+                while j < cites.arr_len() {
+                    var cite = cites.arr_get(j)
+                    var curl = wsd_gp(cite.share(), "url")
+                    var ctxt = wsd_gp(cite, "cited_text")
+                    if wsd_str_non_empty(curl.share()) && wsd_str_non_empty(ctxt.share()) {
+                        var ukey = curl.as_str()
+                        if !(out.has_own(JsKey.str(ukey.clone()))) {
+                            out.set_str(ukey, ctxt)
+                        }
+                    }
+                    j = j + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Map a DeepSeek Anthropic Messages response to a normalized `WebSearchResult`.
+/// Throws `WebError` (`WEB_PROVIDER_ERROR`) when no `web_search_tool_result` block is present.
+pub fn map_anthropic_response(response JsVal) JsVal {
+    var blocks = wsd_gp(response, "content")
+    if blocks.tag() != TAG_ARRAY {
+        blocks = JsVal.of_array()
+    }
+    var result_blocks = JsVal.of_array()
+    var i = 0
+    while i < blocks.arr_len() {
+        var b = blocks.arr_get(i)
+        var bt = wsd_gp(b.share(), "type")
+        if bt.tag() == TAG_STR && bt.as_str() == "web_search_tool_result" {
+            result_blocks.arr_push(b)
+        }
+        i = i + 1
+    }
+    if result_blocks.arr_len() == 0 {
+        throw_js_val(web_error_create(
+            "DeepSeek returned no web_search_tool_result blocks; the request may not have triggered native web search",
+            "WEB_PROVIDER_ERROR",
+            JsVal.of_undefined(),
+        ))
+    }
+    var snippets = citation_snippets(blocks)
+    var seen = JsVal.of_object()
+    var sources = JsVal.of_array()
+    var bi = 0
+    while bi < result_blocks.arr_len() {
+        var rb = result_blocks.arr_get(bi)
+        var items = wsd_gp(rb, "content")
+        if items.tag() == TAG_ARRAY {
+            var ii = 0
+            while ii < items.arr_len() {
+                var item = items.arr_get(ii)
+                var itype = wsd_gp(item.share(), "type")
+                var iurl = wsd_gp(item.share(), "url")
+                if itype.tag() == TAG_STR && itype.as_str() == "web_search_result" && wsd_str_non_empty(iurl.share()) {
+                    var u = iurl.as_str()
+                    if !(seen.has_own(JsKey.str(u.clone()))) {
+                        seen.set_str(u.clone(), JsVal.of_bool(true))
+                        var snip_v = wsd_gp(item.share(), "snippet")
+                        var snippet = JsVal.of_undefined()
+                        if wsd_str_non_empty(snip_v.share()) {
+                            snippet = snip_v
+                        } else if snippets.has_own(JsKey.str(u.clone())) {
+                            snippet = snippets.get_prop(JsKey.str(u.clone()))
+                        }
+                        var src = JsVal.of_object()
+                        src.set_str("url", JsVal.of_str(u))
+                        var title_v = wsd_gp(item.share(), "title")
+                        if wsd_str_non_empty(title_v.share()) {
+                            src.set_str("title", title_v)
+                        }
+                        if wsd_str_non_empty(snippet.share()) {
+                            src.set_str("snippet", snippet)
+                        }
+                        var age_v = wsd_gp(item, "page_age")
+                        if wsd_str_non_empty(age_v.share()) {
+                            src.set_str("publishedAt", age_v)
+                        }
+                        sources.arr_push(src)
+                    }
+                }
+                ii = ii + 1
+            }
+        }
+        bi = bi + 1
+    }
+    var res = JsVal.of_object()
+    res.set_str("sources", sources)
+    res.set_str("truncated", JsVal.of_bool(false))
+    return res
+}
+
+fn wsd_resolve_cred_error(signal JsVal, err JsVal) JsVal {
+    if wsd_signal_aborted(signal.share()) || wsd_is_abort_error(err.share()) {
+        return promise_reject(wsd_search_aborted(signal, err))
+    }
+    var msg = "DeepSeek search credential resolution failed: " + wsd_err_to_str(err.share())
+    return promise_reject(web_error_create(msg, "WEB_PROVIDER_ERROR", wsd_cause_opts(err)))
+}
+
+fn wsd_make_body(options JsVal, query Str) JsVal {
+    var content_item = JsVal.of_object()
+    content_item.set_str("type", JsVal.of_str("text"))
+    content_item.set_str("text", JsVal.of_str("Perform a web search for the query: " + query))
+    var content = JsVal.of_array()
+    content.arr_push(content_item)
+    var msg = JsVal.of_object()
+    msg.set_str("role", JsVal.of_str("user"))
+    msg.set_str("content", content)
+    var messages = JsVal.of_array()
+    messages.arr_push(msg)
+
+    var tool = JsVal.of_object()
+    tool.set_str("type", JsVal.of_str("web_search_20250305"))
+    tool.set_str("name", JsVal.of_str("web_search"))
+    tool.set_str("max_uses", wsd_gp(options.share(), "maxUses"))
+    var tools = JsVal.of_array()
+    tools.arr_push(tool)
+
+    var thinking = JsVal.of_object()
+    thinking.set_str("type", JsVal.of_str("disabled"))
+
+    var body = JsVal.of_object()
+    body.set_str("model", wsd_gp(options.share(), "model"))
+    body.set_str("max_tokens", wsd_gp(options, "maxTokens"))
+    body.set_str("messages", messages)
+    body.set_str("tools", tools)
+    body.set_str("thinking", thinking)
+    return body
+}
+
+fn wsd_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "available" {
+        var resolve_opts = wsd_gp(st, "resolveOptions")
+        var opts = wsd_call_0(resolve_opts, JsVal.of_undefined())
+        var api_key = wsd_gp(opts.share(), "apiKey")
+        var resolve_key = wsd_gp(opts.share(), "resolveApiKey")
+        var resolve_acc = wsd_gp(opts.share(), "resolveAccountToken")
+        var has_cred = wsd_str_non_empty(api_key) || resolve_key.tag() != TAG_UNDEF || resolve_acc.tag() != TAG_UNDEF
+        var base_v = wsd_gp(opts.share(), "baseURL")
+        var valid_url = base_v.tag() == TAG_STR && wsd_can_parse_url(base_v.as_str())
+        var max_t = wsd_gp(opts.share(), "maxTokens")
+        var max_u = wsd_gp(opts, "maxUses")
+        return JsVal.of_bool(has_cred && valid_url && wsd_is_pos_int(max_t) && wsd_is_pos_int(max_u))
+    }
+
+    if op == "search" {
+        var req = wsd_arg(args, 0)
+        var signal = wsd_arg(args, 1)
+        var resolve_opts = wsd_gp(st, "resolveOptions")
+        var opts = wsd_call_0(resolve_opts, JsVal.of_undefined())
+        var base_v = wsd_gp(opts.share(), "baseURL")
+        var base_url = ""
+        if base_v.tag() == TAG_STR { base_url = base_v.as_str() }
+        var endpoint = base_url + "/messages"
+        var qv = wsd_gp(req, "query")
+        var query = ""
+        if qv.tag() == TAG_STR { query = qv.as_str() }
+
+        var s_st = JsVal.of_object()
+        s_st.set_str("options", opts.share())
+        s_st.set_str("endpoint", JsVal.of_str(endpoint))
+        s_st.set_str("query", JsVal.of_str(query))
+        s_st.set_str("signal", signal.share())
+
+        if wsd_signal_aborted(signal.share()) {
+            return promise_reject(wsd_search_aborted(signal, JsVal.of_undefined()))
+        }
+
+        // Step 1: resolve account token if provided
+        var res_acc = wsd_gp(opts, "resolveAccountToken")
+        if res_acc.tag() == TAG_FUNC {
+            var caught = ""
+            var acc_p = JsVal.of_undefined()
+            try {
+                acc_p = wsd_call_1(res_acc, JsVal.of_undefined(), JsVal.of_str(s_st.get_prop(JsKey.str("endpoint")).as_str()))
+            } catch m {
+                caught = m
+            }
+            if caught != "" {
+                return wsd_resolve_cred_error(signal, take_thrown_val(caught))
+            }
+            var wrapped_acc = wsd_wrap_abort(acc_p, signal)
+            var ok_cb = register_js_function("wsd_on_acc_ok", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_acc_ok", st: s_st.share() })
+            var err_cb = register_js_function("wsd_on_cred_err", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_cred_err", st: s_st })
+            return promise_then(wrapped_acc, ok_cb, err_cb)
+        }
+        return wsd_after_account(s_st, JsVal.of_undefined())
+    }
+
+    if op == "on_acc_ok" {
+        var tok = wsd_arg(args, 0)
+        return wsd_after_account(st, tok)
+    }
+
+    if op == "on_cred_err" {
+        var err = wsd_arg(args, 0)
+        var sig = wsd_gp(st, "signal")
+        return wsd_resolve_cred_error(sig, err)
+    }
+
+    if op == "on_key_ok" {
+        var resolved = wsd_arg(args, 0)
+        var sig = wsd_gp(st.share(), "signal")
+        if wsd_signal_aborted(sig.share()) {
+            return promise_reject(wsd_search_aborted(sig, JsVal.of_undefined()))
+        }
+        if wsd_str_non_empty(resolved.share()) {
+            var hdrs = JsVal.of_object()
+            var k = resolved.as_str()
+            hdrs.set_str("x-api-key", JsVal.of_str(k.clone()))
+            hdrs.set_str("authorization", JsVal.of_str("Bearer " + k))
+            var auth = JsVal.of_object()
+            auth.set_str("kind", JsVal.of_str("api-key"))
+            auth.set_str("headers", hdrs)
+            return wsd_after_auth(st, auth)
+        }
+        return wsd_missing_key(st)
+    }
+
+    if op == "on_fetch_ok" {
+        var response = wsd_arg(args, 0)
+        var ep = wsd_gp(st.share(), "endpoint").as_str()
+        var sig = wsd_gp(st.share(), "signal")
+        var ok_v = wsd_gp(response.share(), "ok")
+        var is_ok = ok_v.tag() == TAG_BOOL && ok_v.as_bool()
+        if !is_ok {
+            var status_v = wsd_gp(response.share(), "status")
+            var status = 0
+            if status_v.tag() == TAG_INT { status = status_v.as_int() }
+            if status_v.tag() == TAG_FLOAT { status = status_v.as_f64().to(i64).to(int) }
+            var err_st = JsVal.of_object()
+            err_st.set_str("endpoint", JsVal.of_str(ep))
+            err_st.set_str("status", JsVal.of_int(status))
+            err_st.set_str("auth", wsd_gp(st.share(), "auth"))
+            err_st.set_str("signal", sig.share())
+            var json_fn = wsd_gp(response.share(), "json")
+            if json_fn.tag() == TAG_FUNC {
+                var caught = ""
+                var jp = JsVal.of_undefined()
+                try {
+                    jp = wsd_call_0(json_fn, response)
+                } catch m {
+                    caught = m
+                }
+                if caught != "" {
+                    return wsd_finish_http_err(err_st, JsVal.of_undefined(), take_thrown_val(caught), true)
+                }
+                var ok2 = register_js_function("wsd_on_err_json_ok", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_err_json_ok", st: err_st.share() })
+                var err2 = register_js_function("wsd_on_err_json_err", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_err_json_err", st: err_st })
+                return promise_then(jp, ok2, err2)
+            }
+            return wsd_finish_http_err(err_st, JsVal.of_undefined(), JsVal.of_undefined(), false)
+        }
+        var json_fn = wsd_gp(response.share(), "json")
+        var caught = ""
+        var jp = JsVal.of_undefined()
+        try {
+            jp = wsd_call_0(json_fn, response)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return wsd_finish_ok_err(ep, sig, take_thrown_val(caught))
+        }
+        var ok_cb = register_js_function("wsd_on_ok_json_ok", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_ok_json_ok", st: st.share() })
+        var err_cb = register_js_function("wsd_on_ok_json_err", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_ok_json_err", st: st })
+        return promise_then(jp, ok_cb, err_cb)
+    }
+
+    if op == "on_fetch_err" {
+        var err = wsd_arg(args, 0)
+        var ep = wsd_gp(st.share(), "endpoint").as_str()
+        var sig = wsd_gp(st, "signal")
+        if wsd_signal_aborted(sig.share()) || wsd_is_abort_error(err.share()) {
+            return promise_reject(wsd_search_aborted(sig, err))
+        }
+        var msg = "DeepSeek search request failed: " + wsd_err_to_str(err.share())
+        return promise_reject(wsd_search_endpoint_error(ep, msg, err))
+    }
+
+    if op == "on_err_json_ok" {
+        return wsd_finish_http_err(st, wsd_arg(args, 0), JsVal.of_undefined(), false)
+    }
+
+    if op == "on_err_json_err" {
+        return wsd_finish_http_err(st, JsVal.of_undefined(), wsd_arg(args, 0), true)
+    }
+
+    if op == "on_reject_settled" {
+        var err_obj = wsd_gp(st, "errObj")
+        return promise_reject(err_obj)
+    }
+
+    if op == "on_ok_json_ok" {
+        var payload = wsd_arg(args, 0)
+        var ep = wsd_gp(st.share(), "endpoint").as_str()
+        var sig = wsd_gp(st, "signal")
+        var caught = ""
+        var mapped = JsVal.of_undefined()
+        try {
+            mapped = map_anthropic_response(payload)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return wsd_finish_ok_err(ep, sig, take_thrown_val(caught))
+        }
+        return promise_resolve(mapped)
+    }
+
+    if op == "on_ok_json_err" {
+        var ep = wsd_gp(st.share(), "endpoint").as_str()
+        var sig = wsd_gp(st, "signal")
+        return wsd_finish_ok_err(ep, sig, wsd_arg(args, 0))
+    }
+
+    if op == "abort_fire" {
+        var settled_v = wsd_gp(st.share(), "settled")
+        if settled_v.tag() == TAG_BOOL && settled_v.as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("settled", JsVal.of_bool(true))
+        var rej = wsd_gp(st.share(), "reject")
+        var sig = wsd_gp(st, "signal")
+        var _r = wsd_call_1(rej, JsVal.of_undefined(), wsd_search_aborted(sig, JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+
+    if op == "abort_op_ok" {
+        var val = wsd_arg(args, 0)
+        var sig = wsd_gp(st.share(), "signal")
+        var rm = wsd_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = wsd_call_2(rm, sig, JsVal.of_str("abort"), wsd_gp(st.share(), "onAbort"))
+        }
+        var settled_v = wsd_gp(st.share(), "settled")
+        if !(settled_v.tag() == TAG_BOOL && settled_v.as_bool()) {
+            st.set_str("settled", JsVal.of_bool(true))
+            var _rr = wsd_call_1(wsd_gp(st, "resolve"), JsVal.of_undefined(), val)
+        }
+        return JsVal.of_undefined()
+    }
+
+    if op == "abort_op_err" {
+        var err = wsd_arg(args, 0)
+        var sig = wsd_gp(st.share(), "signal")
+        var rm = wsd_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = wsd_call_2(rm, sig, JsVal.of_str("abort"), wsd_gp(st.share(), "onAbort"))
+        }
+        var settled_v = wsd_gp(st.share(), "settled")
+        if !(settled_v.tag() == TAG_BOOL && settled_v.as_bool()) {
+            st.set_str("settled", JsVal.of_bool(true))
+            var cleaned = wsd_strip_error_prefix(wsd_err_to_str(err.share()))
+            var _rr = wsd_call_1(wsd_gp(st, "reject"), JsVal.of_undefined(), wsd_make_plain_err(cleaned, err))
+        }
+        return JsVal.of_undefined()
+    }
+
+    if op == "auth_reject_call" {
+        var fn_v = wsd_gp(st.share(), "rejectAccountToken")
+        var tok_v = wsd_gp(st, "token")
+        return wsd_call_1(fn_v, JsVal.of_undefined(), tok_v)
+    }
+
+    return JsVal.of_undefined()
+}
+
+type WsdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return wsd_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WsdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wsd_wrap_abort(operation JsVal, signal JsVal) JsVal {
+    if is_nullable(signal.share()) || signal.tag() != TAG_OBJECT {
+        return promise_resolve(operation)
+    }
+    if wsd_signal_aborted(signal.share()) {
+        return promise_reject(wsd_search_aborted(signal, JsVal.of_undefined()))
+    }
+    var pair = promise_with_resolvers()
+    var out_p = wsd_gp(pair.share(), "promise")
+    var res_fn = wsd_gp(pair.share(), "resolve")
+    var rej_fn = wsd_gp(pair, "reject")
+
+    var st = JsVal.of_object()
+    st.set_str("signal", signal.share())
+    st.set_str("settled", JsVal.of_bool(false))
+    st.set_str("resolve", res_fn)
+    st.set_str("reject", rej_fn)
+    var on_abort = register_js_function("wsd_on_abort", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "abort_fire", st: st.share() })
+    st.set_str("onAbort", on_abort.share())
+
+    var add_ev = wsd_gp(signal.share(), "addEventListener")
+    if add_ev.tag() == TAG_FUNC {
+        var ev_opts = JsVal.of_object()
+        ev_opts.set_str("once", JsVal.of_bool(true))
+        var _r = wsd_call_3(add_ev, signal, JsVal.of_str("abort"), on_abort, ev_opts)
+    }
+    var op_ok = register_js_function("wsd_abort_op_ok", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "abort_op_ok", st: st.share() })
+    var op_err = register_js_function("wsd_abort_op_err", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "abort_op_err", st: st })
+    var _ignored = promise_then(promise_resolve(operation), op_ok, op_err)
+    return out_p
+}
+
+fn wsd_missing_key(st JsVal) JsVal {
+    var opts = wsd_gp(st, "options")
+    var ref_v = wsd_gp(opts, "apiKeyEnv")
+    var ref_name = "DEEPSEEK_API_KEY"
+    if wsd_str_non_empty(ref_v.share()) {
+        ref_name = ref_v.as_str()
+    }
+    var msg = "DeepSeek search has no API key for \"" + ref_name + "\"; store it through the credentials service (the web Models page writes it), export it in the launching environment, or set a literal \"apiKey\" in the web-search-deepseek config; a conversation using a DeepSeek Account model searches with the account sign-in instead"
+    return promise_reject(web_error_create(msg, "WEB_PROVIDER_CREDENTIAL_MISSING", JsVal.of_undefined()))
+}
+
+fn wsd_after_account(st JsVal, tok JsVal) JsVal {
+    var sig = wsd_gp(st.share(), "signal")
+    if wsd_signal_aborted(sig.share()) {
+        return promise_reject(wsd_search_aborted(sig, JsVal.of_undefined()))
+    }
+    if wsd_str_non_empty(tok.share()) {
+        var hdrs = JsVal.of_object()
+        hdrs.set_str("x-dsh-auth-token", tok.share())
+        var auth = JsVal.of_object()
+        auth.set_str("kind", JsVal.of_str("account"))
+        auth.set_str("headers", hdrs)
+        var rej_fn = wsd_gp(wsd_gp(st.share(), "options"), "rejectAccountToken")
+        if rej_fn.tag() == TAG_FUNC {
+            var rst = JsVal.of_object()
+            rst.set_str("rejectAccountToken", rej_fn)
+            rst.set_str("token", tok)
+            auth.set_str("reject", register_js_function("wsd_auth_reject", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "auth_reject_call", st: rst }))
+        }
+        return wsd_after_auth(st, auth)
+    }
+    var opts = wsd_gp(st.share(), "options")
+    var lit = wsd_gp(opts.share(), "apiKey")
+    if wsd_str_non_empty(lit.share()) {
+        var hdrs = JsVal.of_object()
+        var k = lit.as_str()
+        hdrs.set_str("x-api-key", JsVal.of_str(k.clone()))
+        hdrs.set_str("authorization", JsVal.of_str("Bearer " + k))
+        var auth = JsVal.of_object()
+        auth.set_str("kind", JsVal.of_str("api-key"))
+        auth.set_str("headers", hdrs)
+        return wsd_after_auth(st, auth)
+    }
+    var res_key = wsd_gp(opts, "resolveApiKey")
+    if res_key.tag() == TAG_FUNC {
+        var caught = ""
+        var kp = JsVal.of_undefined()
+        try {
+            kp = wsd_call_0(res_key, JsVal.of_undefined())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return wsd_resolve_cred_error(sig, take_thrown_val(caught))
+        }
+        var wrapped = wsd_wrap_abort(kp, sig)
+        var ok_cb = register_js_function("wsd_on_key_ok", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_key_ok", st: st.share() })
+        var err_cb = register_js_function("wsd_on_cred_err", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_cred_err", st: st })
+        return promise_then(wrapped, ok_cb, err_cb)
+    }
+    return wsd_missing_key(st)
+}
+
+fn wsd_after_auth(st JsVal, auth JsVal) JsVal {
+    var sig = wsd_gp(st.share(), "signal")
+    if wsd_signal_aborted(sig.share()) {
+        return promise_reject(wsd_search_aborted(sig, JsVal.of_undefined()))
+    }
+    var opts = wsd_gp(st.share(), "options")
+    var ep = wsd_gp(st.share(), "endpoint").as_str()
+    var query = wsd_gp(st.share(), "query").as_str()
+    var body = wsd_make_body(opts.share(), query)
+    var api_ver = wsd_gp(opts.share(), "apiVersion")
+
+    var rec_fn = wsd_gp(opts, "recordRequest")
+    if rec_fn.tag() == TAG_FUNC {
+        var rec = JsVal.of_object()
+        rec.set_str("endpoint", JsVal.of_str(ep.clone()))
+        rec.set_str("apiVersion", api_ver.share())
+        rec.set_str("body", body.share())
+        var caught = ""
+        try {
+            var _r = wsd_call_1(rec_fn, JsVal.of_undefined(), rec)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+    }
+
+    if wsd_signal_aborted(sig.share()) {
+        return promise_reject(wsd_search_aborted(sig, JsVal.of_undefined()))
+    }
+
+    var headers = JsVal.of_object()
+    var auth_hdrs = wsd_gp(auth.share(), "headers")
+    if auth_hdrs.tag() == TAG_OBJECT {
+        var keys = auth_hdrs.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var hk = keys.get(ki).clone()
+            headers.set_str(hk.clone(), auth_hdrs.get_prop(JsKey.str(hk)))
+            ki = ki + 1
+        }
+    }
+    headers.set_str("anthropic-version", api_ver)
+    headers.set_str("content-type", JsVal.of_str("application/json"))
+    headers.set_str("accept", JsVal.of_str("application/json"))
+    headers.set_str("user-agent", JsVal.of_str(USER_AGENT))
+
+    var init = JsVal.of_object()
+    init.set_str("method", JsVal.of_str("POST"))
+    init.set_str("redirect", JsVal.of_str("error"))
+    init.set_str("headers", headers)
+    init.set_str("body", JsVal.of_str(js_json_stringify(body)))
+    if sig.tag() != TAG_UNDEF {
+        init.set_str("signal", sig.share())
+    }
+
+    var fetch_fn = wsd_get_fetch()
+    if fetch_fn.tag() != TAG_FUNC {
+        return promise_reject(wsd_search_endpoint_error(ep, "DeepSeek search request failed: fetch host not installed", JsVal.of_undefined()))
+    }
+
+    var f_st = JsVal.of_object()
+    f_st.set_str("endpoint", JsVal.of_str(ep.clone()))
+    f_st.set_str("auth", auth)
+    f_st.set_str("signal", sig.share())
+
+    var caught = ""
+    var fp = JsVal.of_undefined()
+    try {
+        fp = wsd_call_2(fetch_fn, JsVal.of_undefined(), JsVal.of_str(ep.clone()), init)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err = take_thrown_val(caught)
+        if wsd_signal_aborted(sig.share()) || wsd_is_abort_error(err.share()) {
+            return promise_reject(wsd_search_aborted(sig, err))
+        }
+        return promise_reject(wsd_search_endpoint_error(ep, "DeepSeek search request failed: " + wsd_err_to_str(err.share()), err))
+    }
+
+    var ok_cb = register_js_function("wsd_on_fetch_ok", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_fetch_ok", st: f_st.share() })
+    var err_cb = register_js_function("wsd_on_fetch_err", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_fetch_err", st: f_st })
+    return promise_then(promise_resolve(fp), ok_cb, err_cb)
+}
+
+fn wsd_finish_http_err(err_st JsVal, parsed JsVal, parse_err JsVal, failed_parse bool) JsVal {
+    var ep = wsd_gp(err_st.share(), "endpoint").as_str()
+    var status = wsd_gp(err_st.share(), "status").as_int()
+    var auth = wsd_gp(err_st.share(), "auth")
+    var sig = wsd_gp(err_st, "signal")
+    var msg = "DeepSeek API error (HTTP " + js_number_to_string(status.to(f64)) + ")"
+    var aborted = JsVal.of_undefined()
+    if failed_parse {
+        if wsd_signal_aborted(sig.share()) || wsd_is_abort_error(parse_err.share()) {
+            aborted = wsd_search_aborted(sig, parse_err)
+        }
+    } else if parsed.tag() == TAG_OBJECT {
+        var err_field = wsd_gp(parsed.share(), "error")
+        var detail = JsVal.of_undefined()
+        if err_field.tag() == TAG_STR {
+            detail = err_field
+        } else if err_field.tag() == TAG_OBJECT {
+            detail = wsd_gp(err_field, "message")
+        }
+        if detail.tag() == TAG_UNDEF || detail.tag() == TAG_NULL {
+            detail = wsd_gp(parsed, "message")
+        }
+        if wsd_str_non_empty(detail.share()) {
+            msg = msg + ": " + detail.as_str()
+        }
+    }
+
+    var kind_v = wsd_gp(auth.share(), "kind")
+    var is_acc = kind_v.tag() == TAG_STR && kind_v.as_str() == "account"
+    if status == 401 && is_acc {
+        var final_err = aborted
+        if final_err.tag() == TAG_UNDEF {
+            final_err = wsd_account_rejected_error(msg)
+        }
+        var rej_fn = wsd_gp(auth, "reject")
+        if rej_fn.tag() == TAG_FUNC {
+            var caught = ""
+            var rp = JsVal.of_undefined()
+            try {
+                rp = wsd_call_0(rej_fn, JsVal.of_undefined())
+            } catch m {
+                caught = m
+            }
+            if caught != "" {
+                return promise_reject(final_err)
+            }
+            var rst = JsVal.of_object()
+            rst.set_str("errObj", final_err)
+            var done_cb = register_js_function("wsd_on_rej_done", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "on_reject_settled", st: rst })
+            return promise_then(promise_resolve(rp), done_cb, done_cb)
+        }
+        return promise_reject(final_err)
+    }
+
+    if aborted.tag() != TAG_UNDEF {
+        return promise_reject(aborted)
+    }
+    return promise_reject(wsd_search_endpoint_error(ep, msg, JsVal.of_undefined()))
+}
+
+fn wsd_finish_ok_err(ep Str, sig JsVal, err JsVal) JsVal {
+    if wsd_signal_aborted(sig.share()) || wsd_is_abort_error(err.share()) {
+        return promise_reject(wsd_search_aborted(sig, err))
+    }
+    var msg = ""
+    if is_web_error(err.share()) {
+        var mv = wsd_gp(err.share(), "message")
+        if mv.tag() == TAG_STR { msg = mv.as_str() }
+    } else {
+        msg = "DeepSeek returned an unprocessable response body: " + wsd_err_to_str(err.share())
+    }
+    return promise_reject(wsd_search_endpoint_error(ep, msg, err))
+}
+
+/// Create a `DeepSeekSearchProvider` object over a live `resolveOptions` thunk.
+pub fn deepseek_search_provider_create(resolve_options JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("resolveOptions", resolve_options)
+    var p = JsVal.of_object()
+    p.set_str("id", JsVal.of_str(DEEPSEEK_PROVIDER_ID))
+    p.set_str("description", wsd_provider_description())
+    p.set_str("available", register_js_function("available", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "available", st: st.share() }))
+    p.set_str("search", register_js_function("search", FN_REGULAR, false, JsVal.of_undefined(), WsdCb { op: "search", st: st }))
+    return p
+}

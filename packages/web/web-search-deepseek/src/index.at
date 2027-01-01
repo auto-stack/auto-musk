@@ -1,0 +1,371 @@
+// Pure Auto `@deepseek-ai/dsh-web-search-deepseek` plugin entry mirrored from
+// `packages/web/web-search-deepseek/src/index.ts`
+// (blob af7fad61a57483a82659d8c67003bf56b9a9656a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_credentials.index.credential_ref
+use dsh_launch_environment.index.launch_environment_of
+use dsh_llm_deepseek.index.deepseek_api_key_configured
+use dsh_llm_deepseek.index.reject_deepseek_account_token
+use dsh_llm_deepseek.index.resolve_deepseek_account_token
+use dsh_llm_deepseek.index.resolve_deepseek_api_key
+use provider.DEEPSEEK_DEFAULT_API_VERSION
+use provider.DEEPSEEK_DEFAULT_BASE_URL
+use provider.DEEPSEEK_DEFAULT_MAX_TOKENS
+use provider.DEEPSEEK_DEFAULT_MAX_USES
+use provider.DEEPSEEK_DEFAULT_MODEL
+use provider.DEEPSEEK_PROVIDER_ID
+use provider.citation_snippets
+use provider.deepseek_search_provider_create
+use provider.map_anthropic_response
+use provider.reset_web_search_deepseek_host
+use provider.set_web_search_deepseek_host
+use schemastery.index.Schema
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Cordis plugin name used by loader diagnostics.
+pub const PLUGIN_NAME Str = "web-search-deepseek"
+/// Settings namespace carrying this provider's endpoint, model, and key reference.
+pub const WEB_SEARCH_DEEPSEEK_SETTINGS_NAMESPACE Str = "web-search-deepseek"
+
+const DEFAULT_API_KEY_ENV Str = "DEEPSEEK_API_KEY"
+const SEARCH_BASE_URL_ENV Str = "DEEPSEEK_SEARCH_BASE_URL"
+const ACCOUNT_PROVIDER Str = "deepseek-account"
+
+/// Forwarded constants/helpers from `provider.at`.
+pub fn provider_id() Str { return DEEPSEEK_PROVIDER_ID }
+pub fn default_base_url() Str { return DEEPSEEK_DEFAULT_BASE_URL }
+pub fn default_model() Str { return DEEPSEEK_DEFAULT_MODEL }
+pub fn default_api_version() Str { return DEEPSEEK_DEFAULT_API_VERSION }
+pub fn default_max_tokens() int { return DEEPSEEK_DEFAULT_MAX_TOKENS }
+pub fn default_max_uses() int { return DEEPSEEK_DEFAULT_MAX_USES }
+pub fn forward_citation_snippets(blocks JsVal) JsVal { return citation_snippets(blocks) }
+pub fn forward_map_anthropic_response(response JsVal) JsVal { return map_anthropic_response(response) }
+pub fn forward_set_host(fetch_fn JsVal) void { set_web_search_deepseek_host(fetch_fn) }
+pub fn forward_reset_host() void { reset_web_search_deepseek_host() }
+
+/// Injected services (`['web']`).
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("web")
+    return out
+}
+
+/// Plugin config schema mirroring upstream Schemastery `Config`.
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("apiKey", schema_string().role_only("secret").volatile().raw)
+    dict.set_str("apiKeyEnv", schema_string().role_only("credential-ref").default_val(JsVal.of_str(DEFAULT_API_KEY_ENV)).volatile().raw)
+    dict.set_str("baseURL", schema_string().volatile().raw)
+    dict.set_str("model", schema_string().default_val(JsVal.of_str(DEEPSEEK_DEFAULT_MODEL)).volatile().raw)
+    dict.set_str("apiVersion", schema_string().default_val(JsVal.of_str(DEEPSEEK_DEFAULT_API_VERSION)).volatile().raw)
+    dict.set_str("maxTokens", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEEPSEEK_DEFAULT_MAX_TOKENS)).volatile().raw)
+    dict.set_str("maxUses", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEEPSEEK_DEFAULT_MAX_USES)).volatile().raw)
+    return schema_object(dict)
+}
+
+fn wsi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wsi_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wsi_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn wsi_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wsi_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wsi_ctx_get(ctx_js JsVal, svc Str) JsVal {
+    var g = wsi_gp(ctx_js.share(), "get")
+    if g.tag() == TAG_FUNC {
+        return wsi_call_1(g, ctx_js, JsVal.of_str(svc))
+    }
+    return wsi_gp(ctx_js, svc)
+}
+
+fn wsi_ctx_struct(ctx_js JsVal) Context {
+    var rid = 0
+    var refl = wsi_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl.share()) {
+        var rv = wsi_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT { rid = rv.as_int() }
+    }
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn wsi_volatile_get(v JsVal) JsVal {
+    if v.tag() == TAG_OBJECT {
+        var g = wsi_gp(v.share(), "get")
+        if g.tag() == TAG_FUNC {
+            return wsi_call_0(g, v)
+        }
+    }
+    return v
+}
+
+fn wsi_current_session(ctx_js JsVal) JsVal {
+    var agents = wsi_ctx_get(ctx_js, "agents")
+    if is_nullable(agents.share()) || agents.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var cur_fn = wsi_gp(agents.share(), "currentInitiator")
+    if cur_fn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    var init = wsi_call_0(cur_fn, agents)
+    if is_nullable(init.share()) || init.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return wsi_gp(init, "session")
+}
+
+fn wsi_check_key_configured(ctx_js JsVal, opts JsVal) JsVal {
+    var lit = wsi_gp(opts.share(), "apiKey")
+    if lit.tag() != TAG_UNDEF {
+        return promise_resolve(JsVal.of_bool(true))
+    }
+    var ref_v = wsi_gp(opts, "apiKeyEnv")
+    var ref_name = DEFAULT_API_KEY_ENV
+    if ref_v.tag() == TAG_STR && ref_v.as_str().len() > 0 {
+        ref_name = ref_v.as_str()
+    }
+    var caught = ""
+    var kp = JsVal.of_undefined()
+    try {
+        kp = deepseek_api_key_configured(ctx_js, ref_name)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var f_cb = register_js_function("wsi_ret_false", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "ret_false", st: JsVal.of_undefined() })
+    var ok_cb = register_js_function("wsi_to_bool", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "to_bool", st: JsVal.of_undefined() })
+    return promise_then(promise_resolve(kp), ok_cb, f_cb)
+}
+
+fn wsi_resolve_options(ctx_js JsVal, config JsVal) JsVal {
+    var env_ref_v = wsi_volatile_get(wsi_gp(config.share(), "apiKeyEnv"))
+    var env_ref_raw = DEFAULT_API_KEY_ENV
+    if env_ref_v.tag() == TAG_STR && env_ref_v.as_str().len() > 0 {
+        env_ref_raw = env_ref_v.as_str()
+    }
+    var ref_name = credential_ref(env_ref_raw)
+    var api_key_v = wsi_volatile_get(wsi_gp(config.share(), "apiKey"))
+    var base_v = wsi_volatile_get(wsi_gp(config.share(), "baseURL"))
+    var base_url = ""
+    if base_v.tag() == TAG_STR {
+        base_url = base_v.as_str()
+    } else if is_nullable(base_v) {
+        var launch_env = launch_environment_of(wsi_ctx_struct(ctx_js.share()))
+        var get_fn = wsi_gp(launch_env.share(), "get")
+        if get_fn.tag() == TAG_FUNC {
+            var entry = wsi_call_1(get_fn, launch_env, JsVal.of_str(SEARCH_BASE_URL_ENV))
+            var ev = wsi_gp(entry, "value")
+            if ev.tag() == TAG_STR {
+                base_url = ev.as_str()
+            } else {
+                base_url = DEEPSEEK_DEFAULT_BASE_URL
+            }
+        } else {
+            base_url = DEEPSEEK_DEFAULT_BASE_URL
+        }
+    } else {
+        base_url = DEEPSEEK_DEFAULT_BASE_URL
+    }
+
+    var opts = JsVal.of_object()
+    if api_key_v.tag() == TAG_STR && api_key_v.as_str().len() > 0 {
+        opts.set_str("apiKey", api_key_v)
+    }
+    var ctx_st = JsVal.of_object()
+    ctx_st.set_str("ctx", ctx_js)
+    ctx_st.set_str("apiKeyEnv", JsVal.of_str(ref_name.clone()))
+    opts.set_str("resolveAccountToken", register_js_function("resolveAccountToken", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "resolve_acc", st: ctx_st.share() }))
+    opts.set_str("rejectAccountToken", register_js_function("rejectAccountToken", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "reject_acc", st: ctx_st.share() }))
+    opts.set_str("resolveApiKey", register_js_function("resolveApiKey", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "resolve_key", st: ctx_st.share() }))
+    opts.set_str("apiKeyEnv", JsVal.of_str(ref_name))
+    opts.set_str("baseURL", JsVal.of_str(base_url))
+    opts.set_str("model", wsi_volatile_get(wsi_gp(config.share(), "model")))
+    opts.set_str("apiVersion", wsi_volatile_get(wsi_gp(config.share(), "apiVersion")))
+    opts.set_str("maxTokens", wsi_volatile_get(wsi_gp(config.share(), "maxTokens")))
+    opts.set_str("maxUses", wsi_volatile_get(wsi_gp(config, "maxUses")))
+    opts.set_str("recordRequest", register_js_function("recordRequest", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "record_req", st: ctx_st }))
+    return opts
+}
+
+fn wsi_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "options_thunk" {
+        return wsi_resolve_options(wsi_gp(st.share(), "ctx"), wsi_gp(st, "config"))
+    }
+    if op == "resolve_acc" {
+        var endpoint = wsi_arg(args, 0)
+        var ctx_js = wsi_gp(st, "ctx")
+        var sess = wsi_current_session(ctx_js.share())
+        if is_nullable(sess.share()) || sess.tag() != TAG_OBJECT {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var rc_fn = wsi_gp(sess.share(), "requestContext")
+        if rc_fn.tag() != TAG_FUNC {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var rc = wsi_call_0(rc_fn, sess)
+        var pv = wsi_gp(rc, "provider")
+        if !(pv.tag() == TAG_STR && pv.as_str() == ACCOUNT_PROVIDER) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var ep_s = ""
+        if endpoint.tag() == TAG_STR { ep_s = endpoint.as_str() }
+        return resolve_deepseek_account_token(ctx_js, ep_s)
+    }
+    if op == "reject_acc" {
+        var tok = wsi_arg(args, 0)
+        var tok_s = ""
+        if tok.tag() == TAG_STR { tok_s = tok.as_str() }
+        return reject_deepseek_account_token(wsi_gp(st, "ctx"), tok_s)
+    }
+    if op == "resolve_key" {
+        var ref_name = wsi_gp(st.share(), "apiKeyEnv").as_str()
+        return resolve_deepseek_api_key(wsi_gp(st, "ctx"), ref_name)
+    }
+    if op == "record_req" {
+        var req = wsi_arg(args, 0)
+        var sess = wsi_current_session(wsi_gp(st, "ctx"))
+        if !is_nullable(sess.share()) && sess.tag() == TAG_OBJECT {
+            var app_fn = wsi_gp(sess.share(), "append")
+            if app_fn.tag() == TAG_FUNC {
+                var _r = wsi_call_2(app_fn, sess, JsVal.of_str("web/deepseek-search-llm-request"), req)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "available" {
+        var avail_fn = wsi_gp(wsi_gp(st, "provider"), "available")
+        return wsi_call_0(avail_fn, JsVal.of_undefined())
+    }
+    if op == "ready" {
+        var route = wsi_arg(args, 0)
+        var ctx_js = wsi_gp(st.share(), "ctx")
+        var opts_fn = wsi_gp(st, "options")
+        var opts = wsi_call_0(opts_fn, JsVal.of_undefined())
+        var account = wsi_ctx_get(ctx_js.share(), "deepseekAccount")
+        if route.tag() == TAG_STR && route.as_str() == ACCOUNT_PROVIDER && !is_nullable(account.share()) && account.tag() == TAG_OBJECT {
+            var rt_fn = wsi_gp(account.share(), "resolveToken")
+            if rt_fn.tag() == TAG_FUNC {
+                var base_url = wsi_gp(opts.share(), "baseURL").as_str()
+                var caught = ""
+                var tp = JsVal.of_undefined()
+                try {
+                    tp = wsi_call_1(rt_fn, account, JsVal.of_str(base_url + "/messages"))
+                } catch m {
+                    caught = m
+                }
+                if caught != "" {
+                    return promise_resolve(JsVal.of_bool(false))
+                }
+                var ast = JsVal.of_object()
+                ast.set_str("ctx", ctx_js)
+                ast.set_str("opts", opts)
+                var ok_cb = register_js_function("wsi_acc_ready_ok", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "acc_ready_ok", st: ast })
+                var err_cb = register_js_function("wsi_ret_false", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "ret_false", st: JsVal.of_undefined() })
+                return promise_then(promise_resolve(tp), ok_cb, err_cb)
+            }
+        }
+        return wsi_check_key_configured(ctx_js, opts)
+    }
+    if op == "acc_ready_ok" {
+        var tok = wsi_arg(args, 0)
+        if tok.tag() == TAG_STR && tok.as_str().len() > 0 {
+            return promise_resolve(JsVal.of_bool(true))
+        }
+        return wsi_check_key_configured(wsi_gp(st.share(), "ctx"), wsi_gp(st, "opts"))
+    }
+    if op == "ret_false" {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    if op == "to_bool" {
+        var v = wsi_arg(args, 0)
+        return JsVal.of_bool(v.tag() == TAG_BOOL && v.as_bool())
+    }
+    if op == "search" {
+        var s_fn = wsi_gp(wsi_gp(st, "provider"), "search")
+        return wsi_call_2(s_fn, JsVal.of_undefined(), wsi_arg(args, 0), wsi_arg(args, 1))
+    }
+    return JsVal.of_undefined()
+}
+
+type WsiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return wsi_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WsiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Register the DeepSeek search provider with `ctx.web`.
+pub fn apply(ctx_js JsVal, config JsVal) void {
+    var opt_st = JsVal.of_object()
+    opt_st.set_str("ctx", ctx_js.share())
+    opt_st.set_str("config", config)
+    var options_fn = register_js_function("options", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "options_thunk", st: opt_st })
+    var provider = deepseek_search_provider_create(options_fn.share())
+
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx_js.share())
+    p_st.set_str("options", options_fn)
+    p_st.set_str("provider", provider.share())
+
+    var entry = JsVal.of_object()
+    entry.set_str("id", wsi_gp(provider.share(), "id"))
+    entry.set_str("description", wsi_gp(provider, "description"))
+    entry.set_str("available", register_js_function("available", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "available", st: p_st.share() }))
+    entry.set_str("ready", register_js_function("ready", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "ready", st: p_st.share() }))
+    entry.set_str("search", register_js_function("search", FN_REGULAR, false, JsVal.of_undefined(), WsiCb { op: "search", st: p_st }))
+
+    var web = wsi_ctx_get(ctx_js, "web")
+    var reg_fn = wsi_gp(web.share(), "registerSearchProvider")
+    var _r = wsi_call_1(reg_fn, web, entry)
+}
