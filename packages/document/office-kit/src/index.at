@@ -1,0 +1,334 @@
+// Pure Auto `@deepseek-ai/dsh-office-kit` mirrored from
+// `packages/document/office-kit/src/index.ts`
+// (blob e86a49f6ed87b4e7601f56358596fc85392fd7fc) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Native `node:fs`/`node:fs/promises`, `node:module`, `node:os`, `randomUUID`, timers,
+// and dynamic `@deepseek-ai/libreoffice-kit` are abstracted via `set_office_kit_host`.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use cosmokit.index.JsVal
+use errors.is_office_kit_error
+use errors.office_kit_error_create
+use home_paths.index.dsh_home_path
+use identity.office_kit_generation
+use identity.office_kit_key
+use identity.office_source_key
+use locate.ok_arg
+use locate.ok_call_0
+use locate.ok_call_1
+use locate.ok_call_2
+use locate.ok_call_3
+use locate.ok_gp
+use locate.ok_host
+use locate.reset_office_kit_host
+use locate.set_office_kit_host
+use outputs.output_store_create
+use queue.conversion_queue_create
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use types.is_office_extension
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+/// Default output directory under `$DSH_HOME/office-kit/outputs`.
+pub fn default_output_directory() Str {
+    var segs = List<Str>.new()
+    segs.push("office-kit")
+    segs.push("outputs")
+    return dsh_home_path(segs)
+}
+
+/// Forwarded helpers from peer modules (avoids `pub use` for single-module purity).
+pub fn forward_error_create(code Str, message Str, options JsVal) JsVal { return office_kit_error_create(code, message, options) }
+pub fn forward_is_error(val JsVal) bool { return is_office_kit_error(val) }
+pub fn forward_source_key(key Str) Str { return office_source_key(key) }
+pub fn forward_generation(value Str) Str { return office_kit_generation(value) }
+pub fn forward_key(value Str) Str { return office_kit_key(value) }
+pub fn forward_set_host(host JsVal) void { set_office_kit_host(host) }
+pub fn forward_reset_host() void { reset_office_kit_host() }
+
+/// Deployment defaults resolved before provider construction (`Config`).
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("maxConcurrentConversions", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(2)).raw)
+    dict.set_str("maxQueuedJobs", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(8)).raw)
+    dict.set_str("maxReaders", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(32)).raw)
+    dict.set_str("maxSourceBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(104857600)).raw)
+    dict.set_str("maxBackgroundConversions", schema_number().step_int(1).min_int(0).default_val(JsVal.of_int(1)).raw)
+    dict.set_str("maxCachedEntries", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(8)).raw)
+    dict.set_str("maxCachedBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(134217728)).raw)
+    dict.set_str("maxSourceEntries", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(64)).raw)
+    dict.set_str("outputDirectory", schema_string().min_int(1).default_val(JsVal.of_str(default_output_directory())).raw)
+    dict.set_str("outputRetentionMs", schema_number().step_int(1).min_int(1).max_int(2147483647).default_val(JsVal.of_int(86400000)).raw)
+    dict.set_str("maxOutputStoreBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(536870912)).raw)
+    dict.set_str("timeoutMs", schema_number().step_int(1).min_int(1).max_int(2147483647).default_val(JsVal.of_int(60000)).raw)
+    dict.set_str("maxInputBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(52428800)).raw)
+    dict.set_str("maxOutputBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(104857600)).raw)
+    dict.set_str("maxImageResolution", schema_number().step_int(1).min_int(1).max_int(2147483647).default_val(JsVal.of_int(192)).raw)
+    dict.set_str("maxArchiveEntries", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(10000)).raw)
+    dict.set_str("maxUncompressedBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(262144000)).raw)
+    dict.set_str("fontDirectories", schema_array(schema_string().min_int(1).raw).raw)
+    dict.set_str("fontFallbacks", schema_array(schema_array(schema_string().raw).min_int(2).raw).raw)
+    dict.set_str("maxFontFiles", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(20000)).raw)
+    dict.set_str("maxFontFileBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(268435456)).raw)
+    dict.set_str("maxLoadedFontBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(536870912)).raw)
+    return schema_object(dict)
+}
+
+fn ok_is_abs(p Str) bool {
+    if p.len() == 0 { return false }
+    var c0 = p.char_at(0).to_codepoint()
+    if c0 == 47 || c0 == 92 { return true }
+    if p.len() >= 3 && p.char_at(1).to_codepoint() == 58 {
+        var c2 = p.char_at(2).to_codepoint()
+        return c2 == 47 || c2 == 92
+    }
+    return false
+}
+
+fn ok_num(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn ok_uuid() Str {
+    var uf = ok_gp(ok_host(), "randomUUID")
+    if uf.tag() == TAG_FUNC {
+        var r = ok_call_0(uf, JsVal.of_undefined())
+        if r.tag() == TAG_STR { return r.as_str() }
+    }
+    return "00000000-0000-4000-8000-000000000000"
+}
+
+fn ok_extname_lower(p Str) Str {
+    var i = p.len() - 1
+    while i >= 0 {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 || cp == 92 { return "" }
+        if cp == 46 {
+            var out = ""
+            var j = i + 1
+            while j < p.len() {
+                var c = p.char_at(j).to_codepoint()
+                if c >= 65 && c <= 90 {
+                    out = out + char.from_codepoint(c + 32).to(Str)
+                } else {
+                    out = out + p.slice(j, j + 1).to(Str)
+                }
+                j = j + 1
+            }
+            return out
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+fn ok_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "get_generation" {
+        return ok_gp(st, "generation")
+    }
+    if op == "convert" {
+        var req = ok_arg(args, 0)
+        var sig = ok_arg(args, 1)
+        var qreq = JsVal.of_object()
+        qreq.set_str("extension", ok_gp(req.share(), "extension"))
+        qreq.set_str("priority", ok_gp(req.share(), "priority"))
+        qreq.set_str("source", ok_gp(req, "source"))
+        var op_o = JsVal.of_object()
+        op_o.set_str("kind", JsVal.of_str("pdf"))
+        qreq.set_str("operation", op_o)
+        return ok_call_2(ok_gp(ok_gp(st, "queue"), "read"), JsVal.of_undefined(), qreq, sig)
+    }
+    if op == "render_images" {
+        var req = ok_arg(args, 0)
+        var sig = ok_arg(args, 1)
+        var op_o = JsVal.of_object()
+        op_o.set_str("kind", JsVal.of_str("images"))
+        var pv = ok_gp(req.share(), "pages")
+        if pv.tag() != TAG_UNDEF { op_o.set_str("pages", pv) }
+        var sv = ok_gp(req.share(), "sheet")
+        if sv.tag() != TAG_UNDEF { op_o.set_str("sheet", sv) }
+        var rv = ok_gp(req.share(), "range")
+        if rv.tag() != TAG_UNDEF { op_o.set_str("range", rv) }
+        var dv = ok_gp(req.share(), "dpi")
+        if dv.tag() != TAG_UNDEF { op_o.set_str("dpi", dv) }
+        op_o.set_str("maxImages", ok_gp(req.share(), "maxImages"))
+        op_o.set_str("maxPixels", ok_gp(req.share(), "maxPixels"))
+        op_o.set_str("maxDimension", ok_gp(req.share(), "maxDimension"))
+        op_o.set_str("maxBytes", ok_gp(req.share(), "maxBytes"))
+        var qreq = JsVal.of_object()
+        qreq.set_str("extension", ok_gp(req.share(), "extension"))
+        qreq.set_str("priority", JsVal.of_str("foreground"))
+        qreq.set_str("source", ok_gp(req, "source"))
+        qreq.set_str("operation", op_o)
+        return ok_call_2(ok_gp(ok_gp(st, "queue"), "read"), JsVal.of_undefined(), qreq, sig)
+    }
+    if op == "convert_to" {
+        var req = ok_arg(args, 0)
+        var sig = ok_arg(args, 1)
+        var op_o = JsVal.of_object()
+        op_o.set_str("kind", JsVal.of_str("convert"))
+        op_o.set_str("format", ok_gp(req.share(), "format"))
+        var sv = ok_gp(req.share(), "sheet")
+        if sv.tag() != TAG_UNDEF { op_o.set_str("sheet", sv) }
+        var qreq = JsVal.of_object()
+        qreq.set_str("extension", ok_gp(req.share(), "extension"))
+        qreq.set_str("priority", JsVal.of_str("foreground"))
+        qreq.set_str("source", ok_gp(req.share(), "source"))
+        qreq.set_str("operation", op_o)
+        var fst = JsVal.of_object()
+        fst.set_str("outputs", ok_gp(st.share(), "outputs"))
+        fst.set_str("output", ok_gp(req, "output"))
+        return promise_then(
+            ok_call_2(ok_gp(ok_gp(st, "queue"), "read"), JsVal.of_undefined(), qreq, sig),
+            register_js_function("ok_save", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "save_file", st: fst }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "recalculate" {
+        var req = ok_arg(args, 0)
+        var sig = ok_arg(args, 1)
+        var op_o = JsVal.of_object()
+        op_o.set_str("kind", JsVal.of_str("recalculate"))
+        op_o.set_str("format", ok_gp(req.share(), "format"))
+        var qreq = JsVal.of_object()
+        qreq.set_str("extension", ok_gp(req.share(), "extension"))
+        qreq.set_str("priority", JsVal.of_str("foreground"))
+        qreq.set_str("source", ok_gp(req.share(), "source"))
+        qreq.set_str("operation", op_o)
+        var fst = JsVal.of_object()
+        fst.set_str("outputs", ok_gp(st.share(), "outputs"))
+        fst.set_str("output", ok_gp(req, "output"))
+        return promise_then(
+            ok_call_2(ok_gp(ok_gp(st, "queue"), "read"), JsVal.of_undefined(), qreq, sig),
+            register_js_function("ok_save", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "save_file", st: fst }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "save_file" {
+        var res = ok_arg(args, 0)
+        var output = ok_gp(st.share(), "output")
+        var outputs = ok_gp(st, "outputs")
+        var data = ok_gp(res.share(), "data")
+        var dlen = 0
+        if data.tag() == TAG_ARRAY { dlen = data.arr_len() }
+        var dst = JsVal.of_object()
+        dst.set_str("bytes", JsVal.of_int(dlen))
+        dst.set_str("pageCount", ok_gp(res.share(), "pageCount"))
+        dst.set_str("missingFonts", ok_gp(res, "missingFonts"))
+        var sp = ok_call_3(ok_gp(outputs.share(), "save"), JsVal.of_undefined(), ok_gp(output.share(), "owner"), ok_gp(output, "name"), data)
+        return promise_then(
+            promise_resolve(sp),
+            register_js_function("ok_save_done", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "save_file_done", st: dst }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "save_file_done" {
+        st.set_str("path", ok_arg(args, 0))
+        return promise_resolve(st)
+    }
+    if op == "run_op" {
+        var run_fn = ok_gp(ok_host(), "runOperation")
+        if run_fn.tag() == TAG_FUNC {
+            return ok_call_2(run_fn, JsVal.of_undefined(), ok_arg(args, 0), ok_arg(args, 1))
+        }
+        return promise_reject(office_kit_error_create("unavailable", "LibreOffice Kit is not installed.", JsVal.of_undefined()))
+    }
+    if op == "validate_ext" {
+        var p = ok_arg(args, 0)
+        var ext_s = ""
+        if p.tag() == TAG_STR { ext_s = ok_extname_lower(p.as_str()) }
+        if !(is_office_extension(ext_s)) {
+            return promise_reject(office_kit_error_create("unsupported-format", "The path must end in doc, docx, xls, xlsx, ppt, or pptx.", JsVal.of_undefined()))
+        }
+        return promise_resolve(JsVal.of_str(ext_s))
+    }
+    if op == "dispose" {
+        var q = ok_gp(st.share(), "queue")
+        var o = ok_gp(st, "outputs")
+        var _qd = ok_call_0(ok_gp(q, "dispose"), JsVal.of_undefined())
+        return ok_call_0(ok_gp(o, "dispose"), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type OkCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ok_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OkCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Construct an `OfficeKit` provider over `ctx` and validated `config`.
+pub fn office_kit_create(ctx_js JsVal, config JsVal) JsVal {
+    var font_dirs = ok_gp(config.share(), "fontDirectories")
+    if font_dirs.tag() == TAG_ARRAY {
+        var fi = 0
+        while fi < font_dirs.arr_len() {
+            var fv = font_dirs.arr_get(fi)
+            if fv.tag() != TAG_STR || !(ok_is_abs(fv.as_str())) {
+                throw_plain_error("Error", "fontDirectories must contain absolute paths.")
+            }
+            fi = fi + 1
+        }
+    }
+    var max_src = ok_num(ok_gp(config.share(), "maxSourceBytes"))
+    var max_in = ok_num(ok_gp(config.share(), "maxInputBytes"))
+    if max_src < max_in {
+        throw_plain_error("Error", "maxSourceBytes must be at least maxInputBytes.")
+    }
+    var out_dir_v = ok_gp(config.share(), "outputDirectory")
+    if out_dir_v.tag() != TAG_STR || !(ok_is_abs(out_dir_v.as_str())) {
+        throw_plain_error("Error", "outputDirectory must be an absolute path.")
+    }
+
+    var gen = office_kit_generation(ok_uuid())
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("config", config.share())
+    st.set_str("generation", JsVal.of_str(gen.clone()))
+    var conv_cb = register_js_function("ok_run", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "run_op", st: st.share() })
+    var queue = conversion_queue_create(config.share(), gen.clone(), conv_cb)
+    var store_opts = JsVal.of_object()
+    store_opts.set_str("root", out_dir_v.share())
+    store_opts.set_str("retentionMs", ok_gp(config.share(), "outputRetentionMs"))
+    store_opts.set_str("maxBytes", ok_gp(config, "maxOutputStoreBytes"))
+    var outputs = output_store_create(store_opts, JsVal.of_undefined())
+    st.set_str("queue", queue)
+    st.set_str("outputs", outputs)
+
+    var svc = JsVal.of_object()
+    svc.set_str("generation", JsVal.of_str(gen))
+    svc.set_str("outputDirectory", out_dir_v)
+    svc.set_str("getGeneration", register_js_function("getGeneration", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "get_generation", st: st.share() }))
+    svc.set_str("convert", register_js_function("convert", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "convert", st: st.share() }))
+    svc.set_str("renderImages", register_js_function("renderImages", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "render_images", st: st.share() }))
+    svc.set_str("convertTo", register_js_function("convertTo", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "convert_to", st: st.share() }))
+    svc.set_str("recalculate", register_js_function("recalculate", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "recalculate", st: st.share() }))
+    svc.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), OkCb { op: "dispose", st: st }))
+    return svc
+}

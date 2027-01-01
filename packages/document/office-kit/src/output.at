@@ -1,0 +1,270 @@
+// Pure Auto `@deepseek-ai/dsh-office-kit/output` mirrored from
+// `packages/document/office-kit/src/output.ts`
+// (blob 856ade21b2eda46869137c0a74688752cedbe204) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use errors.office_kit_error_create
+use locate.ok_arg
+use locate.ok_call_0
+use locate.ok_call_1
+use locate.ok_call_2
+use locate.ok_gp
+use locate.ok_host
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+fn out_is_file(stat_obj JsVal) bool {
+    var f = ok_gp(stat_obj.share(), "isFile")
+    if f.tag() != TAG_FUNC { return false }
+    var r = ok_call_0(f, stat_obj)
+    return r.tag() == TAG_BOOL && r.as_bool()
+}
+
+fn out_num(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn out_throw_if_aborted(signal JsVal) void {
+    if signal.tag() != TAG_OBJECT { return }
+    var tf = ok_gp(signal.share(), "throwIfAborted")
+    if tf.tag() == TAG_FUNC {
+        var _r = ok_call_0(tf, signal)
+    } else {
+        var ab = ok_gp(signal.share(), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            throw_js_val(ok_gp(signal, "reason"))
+        }
+    }
+}
+
+fn out_byte_at(bytes JsVal, idx int) int {
+    if bytes.tag() == TAG_ARRAY {
+        var v = bytes.arr_get(idx)
+        return out_num(v)
+    }
+    return -1
+}
+
+/// Check `%PDF-d.d` header and trailing `%%EOF` marker (within last 1024 bytes, ignoring trailing ASCII whitespace).
+pub fn is_valid_pdf_bytes(bytes JsVal) bool {
+    if bytes.tag() != TAG_ARRAY { return false }
+    var n = bytes.arr_len()
+    if n < 13 { return false }
+    // %PDF-d.d
+    if out_byte_at(bytes.share(), 0) != 37 { return false }
+    if out_byte_at(bytes.share(), 1) != 80 { return false }
+    if out_byte_at(bytes.share(), 2) != 68 { return false }
+    if out_byte_at(bytes.share(), 3) != 70 { return false }
+    if out_byte_at(bytes.share(), 4) != 45 { return false }
+    var d1 = out_byte_at(bytes.share(), 5)
+    var dot = out_byte_at(bytes.share(), 6)
+    var d2 = out_byte_at(bytes.share(), 7)
+    if d1 < 48 || d1 > 57 || dot != 46 || d2 < 48 || d2 > 57 { return false }
+    var end = n
+    var floor = n - 1024
+    if floor < 0 { floor = 0 }
+    while end > floor {
+        var b = out_byte_at(bytes.share(), end - 1)
+        if b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if end - floor < 5 { return false }
+    if out_byte_at(bytes.share(), end - 5) != 37 { return false }
+    if out_byte_at(bytes.share(), end - 4) != 37 { return false }
+    if out_byte_at(bytes.share(), end - 3) != 69 { return false }
+    if out_byte_at(bytes.share(), end - 2) != 79 { return false }
+    if out_byte_at(bytes, end - 1) != 70 { return false }
+    return true
+}
+
+/// Check PNG 8-byte signature `[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]`.
+pub fn is_valid_png_bytes(bytes JsVal) bool {
+    if bytes.tag() != TAG_ARRAY { return false }
+    if bytes.arr_len() < 8 { return false }
+    if out_byte_at(bytes.share(), 0) != 137 { return false }
+    if out_byte_at(bytes.share(), 1) != 80 { return false }
+    if out_byte_at(bytes.share(), 2) != 78 { return false }
+    if out_byte_at(bytes.share(), 3) != 71 { return false }
+    if out_byte_at(bytes.share(), 4) != 13 { return false }
+    if out_byte_at(bytes.share(), 5) != 10 { return false }
+    if out_byte_at(bytes.share(), 6) != 26 { return false }
+    if out_byte_at(bytes, 7) != 10 { return false }
+    return true
+}
+
+fn out_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "after_lstat" {
+        var entry = ok_arg(args, 0)
+        if !(out_is_file(entry)) {
+            return promise_reject(office_kit_error_create("invalid-output", "The converter output is not a regular file.", JsVal.of_undefined()))
+        }
+        var open_fn = ok_gp(ok_host(), "openNoFollow")
+        var p = ok_call_1(open_fn, JsVal.of_undefined(), ok_gp(st, "path"))
+        return promise_then(
+            promise_resolve(p),
+            register_js_function("ok_o_op", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "after_open", st: st }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "after_open" {
+        var file = ok_arg(args, 0)
+        st.set_str("file", file.share())
+        var sp = ok_call_0(ok_gp(file, "stat"), file.share())
+        return promise_then(
+            promise_resolve(sp),
+            register_js_function("ok_o_st", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "after_stat", st: st.share() }),
+            register_js_function("ok_o_cl", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "close_err", st: st }),
+        )
+    }
+    if op == "after_stat" {
+        var info = ok_arg(args, 0)
+        if !(out_is_file(info.share())) {
+            return out_close_then_reject(st, office_kit_error_create("invalid-output", "The converter output is not a regular file.", JsVal.of_undefined()))
+        }
+        var size = out_num(ok_gp(info, "size"))
+        var limit = out_num(ok_gp(st.share(), "limit"))
+        if size > limit {
+            return out_close_then_reject(st, office_kit_error_create("output-too-large", "The converter output exceeds its byte limit.", JsVal.of_undefined()))
+        }
+        var sig = ok_gp(st.share(), "signal")
+        var caught = ""
+        try { out_throw_if_aborted(sig) } catch m { caught = m }
+        if caught != "" { return out_close_then_reject(st, take_thrown_val(caught)) }
+        var file = ok_gp(st.share(), "file")
+        var rp = ok_call_2(ok_gp(file.share(), "readAll"), file, JsVal.of_int(size + 1), JsVal.of_int(limit))
+        st.set_str("expectedSize", JsVal.of_int(size))
+        return promise_then(
+            promise_resolve(rp),
+            register_js_function("ok_o_rd", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "after_read", st: st.share() }),
+            register_js_function("ok_o_ce", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "close_err", st: st }),
+        )
+    }
+    if op == "after_read" {
+        var bytes = ok_arg(args, 0)
+        var sig = ok_gp(st.share(), "signal")
+        var caught = ""
+        try { out_throw_if_aborted(sig) } catch m { caught = m }
+        if caught != "" { return out_close_then_reject(st, take_thrown_val(caught)) }
+        var len = 0
+        if bytes.tag() == TAG_ARRAY { len = bytes.arr_len() }
+        var limit = out_num(ok_gp(st.share(), "limit"))
+        var exp = out_num(ok_gp(st.share(), "expectedSize"))
+        if len > limit {
+            return out_close_then_reject(st, office_kit_error_create("output-too-large", "The converter output exceeds its byte limit.", JsVal.of_undefined()))
+        }
+        if len != exp {
+            return out_close_then_reject(st, office_kit_error_create("invalid-output", "The converter output changed while it was read.", JsVal.of_undefined()))
+        }
+        var file = ok_gp(st, "file")
+        var cp = ok_call_0(ok_gp(file.share(), "close"), file)
+        var rst = JsVal.of_object()
+        rst.set_str("bytes", bytes)
+        return promise_then(
+            promise_resolve(cp),
+            register_js_function("ok_o_ret", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "ret_bytes", st: rst }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "ret_bytes" {
+        return promise_resolve(ok_gp(st, "bytes"))
+    }
+    if op == "close_err" {
+        return out_close_then_reject(st, ok_arg(args, 0))
+    }
+    if op == "rethrow" {
+        return promise_reject(ok_gp(st, "err"))
+    }
+    if op == "check_pdf" {
+        var bytes = ok_arg(args, 0)
+        if !(is_valid_pdf_bytes(bytes.share())) {
+            return promise_reject(office_kit_error_create("invalid-output", "The converter did not produce a complete PDF.", JsVal.of_undefined()))
+        }
+        return promise_resolve(bytes)
+    }
+    if op == "check_png" {
+        var bytes = ok_arg(args, 0)
+        if !(is_valid_png_bytes(bytes.share())) {
+            return promise_reject(office_kit_error_create("invalid-output", "The converter did not produce a PNG image.", JsVal.of_undefined()))
+        }
+        return promise_resolve(bytes)
+    }
+    return JsVal.of_undefined()
+}
+
+type OutCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return out_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OutCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn out_close_then_reject(st JsVal, err JsVal) JsVal {
+    var file = ok_gp(st, "file")
+    var rst = JsVal.of_object()
+    rst.set_str("err", err)
+    var cb = register_js_function("ok_o_rt", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "rethrow", st: rst })
+    if file.tag() != TAG_OBJECT { return promise_reject(ok_gp(rst, "err")) }
+    var cp = ok_call_0(ok_gp(file.share(), "close"), file)
+    return promise_then(promise_resolve(cp), cb, cb)
+}
+
+/// Refuse missing, link-shaped, oversized, and truncated output.
+pub fn read_output(p Str, limit int, signal JsVal) JsVal {
+    var caught = ""
+    try { out_throw_if_aborted(signal.share()) } catch m { caught = m }
+    if caught != "" { return promise_reject(take_thrown_val(caught)) }
+    var st = JsVal.of_object()
+    st.set_str("path", JsVal.of_str(p.clone()))
+    st.set_str("limit", JsVal.of_int(limit))
+    st.set_str("signal", signal)
+    var ls_fn = ok_gp(ok_host(), "lstat")
+    var lp = ok_call_1(ls_fn, JsVal.of_undefined(), JsVal.of_str(p))
+    return promise_then(
+        promise_resolve(lp),
+        register_js_function("ok_o_ls", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "after_lstat", st: st }),
+        JsVal.of_undefined(),
+    )
+}
+
+/// Refuse missing, link-shaped, oversized, truncated, and non-PDF output.
+pub fn read_pdf(p Str, limit int, signal JsVal) JsVal {
+    return promise_then(
+        read_output(p, limit, signal),
+        register_js_function("ok_o_pdf", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "check_pdf", st: JsVal.of_undefined() }),
+        JsVal.of_undefined(),
+    )
+}
+
+/// Refuse missing, link-shaped, oversized, and non-PNG image output.
+pub fn read_png(p Str, limit int, signal JsVal) JsVal {
+    return promise_then(
+        read_output(p, limit, signal),
+        register_js_function("ok_o_png", FN_REGULAR, false, JsVal.of_undefined(), OutCb { op: "check_png", st: JsVal.of_undefined() }),
+        JsVal.of_undefined(),
+    )
+}

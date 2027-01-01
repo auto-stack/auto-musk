@@ -1,0 +1,572 @@
+// Pure Auto `@deepseek-ai/dsh-office-kit/queue` mirrored from
+// `packages/document/office-kit/src/queue.ts`
+// (blob c8141b1a34ad16517634fc8e4f7adc4d592f3d77) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Reuses pure Auto `atomic_write.index.sha256_hex` and `identity.office_kit_key`.
+
+use atomic_write.index.sha256_hex
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.misc.js_strict_equal
+use errors.office_kit_error_create
+use identity.office_kit_key
+use locate.ok_arg
+use locate.ok_call_0
+use locate.ok_call_1
+use locate.ok_call_2
+use locate.ok_call_3
+use locate.ok_gp
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+fn q_num(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn q_byte_len(v JsVal) int {
+    if v.tag() == TAG_ARRAY { return v.arr_len() }
+    if v.tag() == TAG_STR { return v.as_str().len() }
+    return q_num(ok_gp(v, "byteLength"))
+}
+
+fn q_clone_bytes(v JsVal) JsVal {
+    if v.tag() == TAG_ARRAY {
+        var out = JsVal.of_array()
+        var i = 0
+        while i < v.arr_len() {
+            out.arr_push(v.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn q_clone_str_arr(v JsVal) JsVal {
+    var out = JsVal.of_array()
+    if v.tag() == TAG_ARRAY {
+        var i = 0
+        while i < v.arr_len() {
+            out.arr_push(v.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn q_output_bytes(output JsVal) int {
+    var kv = ok_gp(output.share(), "kind")
+    var k = ""
+    if kv.tag() == TAG_STR { k = kv.as_str() }
+    if k == "pdf" { return q_byte_len(ok_gp(output, "pdf")) }
+    if k == "file" { return q_byte_len(ok_gp(output, "data")) }
+    if k == "images" {
+        var imgs = ok_gp(output, "images")
+        var total = 0
+        if imgs.tag() == TAG_ARRAY {
+            var i = 0
+            while i < imgs.arr_len() {
+                total = total + q_byte_len(ok_gp(imgs.arr_get(i), "png"))
+                i = i + 1
+            }
+        }
+        return total
+    }
+    return 0
+}
+
+fn q_copy_output(result JsVal) JsVal {
+    var kv = ok_gp(result.share(), "kind")
+    var k = ""
+    if kv.tag() == TAG_STR { k = kv.as_str() }
+    var out = JsVal.of_object()
+    out.set_str("kind", JsVal.of_str(k.clone()))
+    out.set_str("cacheKey", ok_gp(result.share(), "cacheKey"))
+    out.set_str("generation", ok_gp(result.share(), "generation"))
+    out.set_str("missingFonts", q_clone_str_arr(ok_gp(result.share(), "missingFonts")))
+    if k == "pdf" {
+        out.set_str("pdf", q_clone_bytes(ok_gp(result, "pdf")))
+    } else if k == "file" {
+        out.set_str("data", q_clone_bytes(ok_gp(result.share(), "data")))
+        var pc = ok_gp(result, "pageCount")
+        if pc.tag() != TAG_UNDEF { out.set_str("pageCount", pc) }
+    } else if k == "images" {
+        out.set_str("pageCount", ok_gp(result.share(), "pageCount"))
+        out.set_str("dpi", ok_gp(result.share(), "dpi"))
+        var imgs = ok_gp(result, "images")
+        var cimgs = JsVal.of_array()
+        if imgs.tag() == TAG_ARRAY {
+            var i = 0
+            while i < imgs.arr_len() {
+                var img = imgs.arr_get(i)
+                var ci = JsVal.of_object()
+                ci.set_str("png", q_clone_bytes(ok_gp(img.share(), "png")))
+                ci.set_str("width", ok_gp(img.share(), "width"))
+                ci.set_str("height", ok_gp(img.share(), "height"))
+                var pg = ok_gp(img.share(), "page")
+                if pg.tag() != TAG_UNDEF { ci.set_str("page", pg) }
+                var sh = ok_gp(img.share(), "sheet")
+                if sh.tag() != TAG_UNDEF { ci.set_str("sheet", sh) }
+                var rg = ok_gp(img, "range")
+                if rg.tag() != TAG_UNDEF { ci.set_str("range", rg) }
+                cimgs.arr_push(ci)
+                i = i + 1
+            }
+        }
+        out.set_str("images", cimgs)
+    }
+    return out
+}
+
+fn q_busy() JsVal {
+    return office_kit_error_create("busy", "The document converter has reached its admission limit.", JsVal.of_undefined())
+}
+
+fn q_unavail() JsVal {
+    return office_kit_error_create("unavailable", "The document converter is unavailable.", JsVal.of_undefined())
+}
+
+fn q_signal_aborted(sig JsVal) bool {
+    if sig.tag() != TAG_OBJECT { return false }
+    var ab = ok_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn q_reservation(cfg JsVal, job JsVal) int {
+    var src = ok_gp(ok_gp(job, "request"), "source")
+    var bv = ok_gp(src, "bytes")
+    var r = q_num(ok_gp(cfg, "maxInputBytes"))
+    if bv.tag() == TAG_INT || bv.tag() == TAG_FLOAT { r = q_num(bv) }
+    if r < 1 { return 1 }
+    return r
+}
+
+fn q_lru_touch(obj JsVal, key Str, val JsVal) void {
+    var _d = obj.delete_own(JsKey.str(key.clone()))
+    obj.set_str(key, val)
+}
+
+fn q_retain(st JsVal, result JsVal) void {
+    var cfg = ok_gp(st.share(), "config")
+    var max_entries = q_num(ok_gp(cfg.share(), "maxCachedEntries"))
+    var max_bytes = q_num(ok_gp(cfg, "maxCachedBytes"))
+    var bytes = q_output_bytes(result.share())
+    if bytes > max_bytes { return }
+    var ready = ok_gp(st.share(), "ready")
+    var aliases = ok_gp(st.share(), "aliases")
+    var cached_b = q_num(ok_gp(st.share(), "cachedBytes"))
+    var rkeys = ready.own_enumerable_string_keys()
+    var idx = 0
+    while idx < rkeys.len() && (rkeys.len() - idx >= max_entries || cached_b + bytes > max_bytes) {
+        var oldest_k = rkeys.get(idx).clone()
+        var oldest_v = ready.get_prop(JsKey.str(oldest_k.clone()))
+        var _d = ready.delete_own(JsKey.str(oldest_k.clone()))
+        cached_b = cached_b - q_output_bytes(oldest_v)
+        var akeys = aliases.own_enumerable_string_keys()
+        var ai = 0
+        while ai < akeys.len() {
+            var ak = akeys.get(ai).clone()
+            var av = aliases.get_prop(JsKey.str(ak.clone()))
+            if av.tag() == TAG_STR && av.as_str() == oldest_k {
+                var _da = aliases.delete_own(JsKey.str(ak))
+            }
+            ai = ai + 1
+        }
+        idx = idx + 1
+    }
+    var ck = ok_gp(result.share(), "cacheKey").as_str()
+    ready.set_str(ck, result)
+    st.set_str("cachedBytes", JsVal.of_int(cached_b + bytes))
+}
+
+fn q_finish(st JsVal, job JsVal, result JsVal) void {
+    var sources_map = ok_gp(st.share(), "sources")
+    var aliases = ok_gp(st.share(), "aliases")
+    var ready = ok_gp(st.share(), "ready")
+    var max_src = q_num(ok_gp(ok_gp(st.share(), "config"), "maxSourceEntries"))
+    var jsources = ok_gp(job.share(), "sources")
+    var ck = ok_gp(result.share(), "cacheKey").as_str()
+    var si = 0
+    while si < jsources.arr_len() {
+        var sk = jsources.arr_get(si).as_str()
+        var _ds = sources_map.delete_own(JsKey.str(sk.clone()))
+        if ready.has_own(JsKey.str(ck.clone())) {
+            q_lru_touch(aliases.share(), sk, JsVal.of_str(ck.clone()))
+            var akeys = aliases.own_enumerable_string_keys()
+            var ai = 0
+            while akeys.len() - ai > max_src {
+                var _da = aliases.delete_own(JsKey.str(akeys.get(ai).clone()))
+                ai = ai + 1
+            }
+        }
+        si = si + 1
+    }
+    var readers = ok_gp(job, "readers")
+    var ri = 0
+    while ri < readers.arr_len() {
+        var reader = readers.arr_get(ri)
+        var _rr = ok_call_1(ok_gp(reader, "resolve"), JsVal.of_undefined(), q_copy_output(result.share()))
+        ri = ri + 1
+    }
+    st.set_str("readers", JsVal.of_int(q_num(ok_gp(st.share(), "readers")) - readers.arr_len()))
+}
+
+fn q_fail(st JsVal, job JsVal, err JsVal) void {
+    var sources_map = ok_gp(st.share(), "sources")
+    var jsources = ok_gp(job.share(), "sources")
+    var si = 0
+    while si < jsources.arr_len() {
+        var sk = jsources.arr_get(si).as_str()
+        if sources_map.has_own(JsKey.str(sk.clone())) {
+            var _ds = sources_map.delete_own(JsKey.str(sk))
+        }
+        si = si + 1
+    }
+    var readers = ok_gp(job.share(), "readers")
+    var ri = 0
+    while ri < readers.arr_len() {
+        var reader = readers.arr_get(ri)
+        var _rr = ok_call_1(ok_gp(reader, "reject"), JsVal.of_undefined(), err.share())
+        ri = ri + 1
+    }
+    st.set_str("readers", JsVal.of_int(q_num(ok_gp(st.share(), "readers")) - readers.arr_len()))
+    job.set_str("state", JsVal.of_str("finished"))
+    job.set_str("aborted", JsVal.of_bool(true))
+    var q = ok_gp(st, "queue")
+    var qi = 0
+    while qi < q.arr_len() {
+        if js_strict_equal(q.arr_get(qi), job.share()) {
+            q.arr_splice_remove_one(qi)
+            break
+        }
+        qi = qi + 1
+    }
+}
+
+fn q_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "read" {
+        var req = ok_arg(args, 0)
+        var sig = ok_arg(args, 1)
+        if q_signal_aborted(sig.share()) {
+            return promise_reject(ok_gp(sig, "reason"))
+        }
+        var dv = ok_gp(st.share(), "disposed")
+        if dv.tag() == TAG_BOOL && dv.as_bool() {
+            return promise_reject(q_unavail())
+        }
+        var cfg = ok_gp(st.share(), "config")
+        var max_in = q_num(ok_gp(cfg.share(), "maxInputBytes"))
+        var src = ok_gp(req.share(), "source")
+        var sb = ok_gp(src.share(), "bytes")
+        if (sb.tag() == TAG_INT || sb.tag() == TAG_FLOAT) && q_num(sb) > max_in {
+            return promise_reject(office_kit_error_create("input-too-large", "The Office source exceeds maxInputBytes.", JsVal.of_undefined()))
+        }
+        var op_json = js_json_stringify(ok_gp(req.share(), "operation"))
+        var skey_arr = JsVal.of_array()
+        skey_arr.arr_push(ok_gp(src.share(), "key"))
+        skey_arr.arr_push(ok_gp(src.share(), "version"))
+        skey_arr.arr_push(ok_gp(req.share(), "extension"))
+        skey_arr.arr_push(JsVal.of_str(op_json.clone()))
+        var src_id = js_json_stringify(skey_arr)
+
+        var aliases = ok_gp(st.share(), "aliases")
+        var ready = ok_gp(st.share(), "ready")
+        if aliases.has_own(JsKey.str(src_id.clone())) {
+            var ck = aliases.get_prop(JsKey.str(src_id.clone())).as_str()
+            if ready.has_own(JsKey.str(ck.clone())) {
+                var cached = ready.get_prop(JsKey.str(ck.clone()))
+                q_lru_touch(ready, ck.clone(), cached.share())
+                q_lru_touch(aliases, src_id, JsVal.of_str(ck))
+                return promise_resolve(q_copy_output(cached))
+            }
+        }
+
+        var prio_v = ok_gp(req.share(), "priority")
+        var prio = "foreground"
+        if prio_v.tag() == TAG_STR { prio = prio_v.as_str() }
+        var max_readers = q_num(ok_gp(cfg.share(), "maxReaders"))
+        var r_limit = max_readers
+        if prio == "background" { r_limit = max_readers - 1 }
+        if q_num(ok_gp(st.share(), "readers")) >= r_limit {
+            return promise_reject(q_busy())
+        }
+        if prio == "background" && q_num(ok_gp(cfg.share(), "maxBackgroundConversions")) == 0 {
+            return promise_reject(q_busy())
+        }
+
+        var sources_map = ok_gp(st.share(), "sources")
+        var queue = ok_gp(st.share(), "queue")
+        var job = JsVal.of_undefined()
+        if sources_map.has_own(JsKey.str(src_id.clone())) {
+            job = sources_map.get_prop(JsKey.str(src_id.clone()))
+        } else {
+            var max_q = q_num(ok_gp(cfg, "maxQueuedJobs"))
+            if queue.arr_len() >= max_q {
+                var evicted = false
+                if prio == "foreground" {
+                    var ei = 0
+                    while ei < queue.arr_len() {
+                        var cand = queue.arr_get(ei)
+                        var cp = ok_gp(cand.share(), "priority")
+                        if cp.tag() == TAG_STR && cp.as_str() == "background" {
+                            q_fail(st.share(), cand, q_busy())
+                            evicted = true
+                            break
+                        }
+                        ei = ei + 1
+                    }
+                }
+                if !evicted { return promise_reject(q_busy()) }
+            }
+            job = JsVal.of_object()
+            job.set_str("request", req)
+            job.set_str("operation", JsVal.of_str(op_json))
+            job.set_str("priority", JsVal.of_str(prio.clone()))
+            job.set_str("readers", JsVal.of_array())
+            var js = JsVal.of_array()
+            js.arr_push(JsVal.of_str(src_id.clone()))
+            job.set_str("sources", js)
+            job.set_str("state", JsVal.of_str("queued"))
+            job.set_str("aborted", JsVal.of_bool(false))
+            sources_map.set_str(src_id, job.share())
+            queue.arr_push(job.share())
+        }
+        if prio == "foreground" { job.set_str("priority", JsVal.of_str("foreground")) }
+
+        var pair = promise_with_resolvers()
+        var out_p = ok_gp(pair.share(), "promise")
+        var reader = JsVal.of_object()
+        reader.set_str("resolve", ok_gp(pair.share(), "resolve"))
+        reader.set_str("reject", ok_gp(pair, "reject"))
+        ok_gp(job, "readers").arr_push(reader)
+        st.set_str("readers", JsVal.of_int(q_num(ok_gp(st.share(), "readers")) + 1))
+        q_drain(st)
+        return out_p
+    }
+    if op == "exec_after_read" {
+        var input = ok_arg(args, 0)
+        var qst = ok_gp(st.share(), "qst")
+        var job = ok_gp(st.share(), "job")
+        var reserved = q_num(ok_gp(st, "reserved"))
+        var req = ok_gp(job.share(), "request")
+        var src = ok_gp(req.share(), "source")
+        var exp_ver = ok_gp(src, "version")
+        var got_ver = ok_gp(input.share(), "version")
+        if exp_ver.tag() == TAG_STR && (got_ver.tag() != TAG_STR || got_ver.as_str() != exp_ver.as_str()) {
+            return promise_reject(office_kit_error_create("source-changed", "The source changed while waiting for conversion.", JsVal.of_undefined()))
+        }
+        var bytes = ok_gp(input, "bytes")
+        if q_byte_len(bytes.share()) > reserved {
+            return promise_reject(office_kit_error_create("input-too-large", "The source exceeds its reserved read capacity.", JsVal.of_undefined()))
+        }
+        var ext_s = ok_gp(req.share(), "extension").as_str()
+        var op_s = ok_gp(job.share(), "operation").as_str()
+        var digest = sha256_hex(ext_s + "\0" + op_s + "\0" + js_json_stringify(bytes.share()))
+        var gen = ok_gp(qst.share(), "generation").as_str()
+        var key = office_kit_key(gen + ":" + digest)
+        var ready = ok_gp(qst.share(), "ready")
+        if ready.has_own(JsKey.str(key.clone())) {
+            var cached = ready.get_prop(JsKey.str(key.clone()))
+            q_lru_touch(ready, key, cached.share())
+            q_finish(qst, job, cached)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var conv_fn = ok_gp(qst.share(), "convert")
+        var cv_req = JsVal.of_object()
+        cv_req.set_str("extension", ok_gp(req.share(), "extension"))
+        cv_req.set_str("operation", ok_gp(req, "operation"))
+        var c_st = JsVal.of_object()
+        c_st.set_str("qst", qst)
+        c_st.set_str("job", job)
+        c_st.set_str("key", JsVal.of_str(key))
+        var cp = ok_call_3(conv_fn, JsVal.of_undefined(), bytes, cv_req, JsVal.of_undefined())
+        return promise_then(
+            promise_resolve(cp),
+            register_js_function("ok_q_cv", FN_REGULAR, false, JsVal.of_undefined(), QCb { op: "exec_after_convert", st: c_st }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "exec_after_convert" {
+        var converted = ok_arg(args, 0)
+        var qst = ok_gp(st.share(), "qst")
+        var job = ok_gp(st.share(), "job")
+        var key = ok_gp(st, "key").as_str()
+        var res = JsVal.of_object()
+        var keys = converted.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            res.set_str(k.clone(), converted.get_prop(JsKey.str(k)))
+            ki = ki + 1
+        }
+        res.set_str("cacheKey", JsVal.of_str(key))
+        res.set_str("generation", ok_gp(qst.share(), "generation"))
+        q_retain(qst.share(), res.share())
+        q_finish(qst, job, res)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "task_err" {
+        q_fail(ok_gp(st.share(), "qst"), ok_gp(st, "job"), ok_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "task_finally" {
+        var qst = ok_gp(st.share(), "qst")
+        var job = ok_gp(st.share(), "job")
+        var bg = ok_gp(st.share(), "bg").as_bool()
+        var reserved = q_num(ok_gp(st, "reserved"))
+        qst.set_str("running", JsVal.of_int(q_num(ok_gp(qst.share(), "running")) - 1))
+        if bg { qst.set_str("background", JsVal.of_int(q_num(ok_gp(qst.share(), "background")) - 1)) }
+        qst.set_str("sourceBytes", JsVal.of_int(q_num(ok_gp(qst.share(), "sourceBytes")) - reserved))
+        job.set_str("state", JsVal.of_str("finished"))
+        q_drain(qst)
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        var q = ok_gp(st.share(), "queue")
+        while q.arr_len() > 0 {
+            q_fail(st.share(), q.arr_get(0), q_unavail())
+        }
+        var ready = ok_gp(st.share(), "ready")
+        var rkeys = ready.own_enumerable_string_keys()
+        var ri = 0
+        while ri < rkeys.len() {
+            var _d = ready.delete_own(JsKey.str(rkeys.get(ri).clone()))
+            ri = ri + 1
+        }
+        var aliases = ok_gp(st.share(), "aliases")
+        var akeys = aliases.own_enumerable_string_keys()
+        var ai = 0
+        while ai < akeys.len() {
+            var _da = aliases.delete_own(JsKey.str(akeys.get(ai).clone()))
+            ai = ai + 1
+        }
+        st.set_str("cachedBytes", JsVal.of_int(0))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type QCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return q_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = QCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn q_drain(st JsVal) void {
+    var dv = ok_gp(st.share(), "disposed")
+    if dv.tag() == TAG_BOOL && dv.as_bool() { return }
+    var cfg = ok_gp(st.share(), "config")
+    var max_conc = q_num(ok_gp(cfg.share(), "maxConcurrentConversions"))
+    var max_src_b = q_num(ok_gp(cfg.share(), "maxSourceBytes"))
+    var max_bg = q_num(ok_gp(cfg, "maxBackgroundConversions"))
+    var bg_cap = max_conc - 1
+    if bg_cap < 1 { bg_cap = 1 }
+    if max_bg < bg_cap { bg_cap = max_bg }
+
+    while q_num(ok_gp(st.share(), "running")) < max_conc {
+        var queue = ok_gp(st.share(), "queue")
+        var fg_waiting = false
+        var fi = 0
+        while fi < queue.arr_len() {
+            var pv = ok_gp(queue.arr_get(fi), "priority")
+            if pv.tag() == TAG_STR && pv.as_str() == "foreground" { fg_waiting = true; break }
+            fi = fi + 1
+        }
+        var cur_sb = q_num(ok_gp(st.share(), "sourceBytes"))
+        var cur_bg = q_num(ok_gp(st.share(), "background"))
+        var picked_idx = -1
+        var qi = 0
+        while qi < queue.arr_len() {
+            var cand = queue.arr_get(qi)
+            var pv = ok_gp(cand.share(), "priority")
+            var is_fg = pv.tag() == TAG_STR && pv.as_str() == "foreground"
+            var ok_prio = (!fg_waiting) || is_fg
+            var ok_bg = is_fg || (cur_bg < bg_cap)
+            var ok_mem = cur_sb + q_reservation(cfg.share(), cand) <= max_src_b
+            if ok_prio && ok_bg && ok_mem {
+                picked_idx = qi
+                break
+            }
+            qi = qi + 1
+        }
+        if picked_idx < 0 { return }
+        var job = queue.arr_get(picked_idx)
+        queue.arr_splice_remove_one(picked_idx)
+        job.set_str("state", JsVal.of_str("running"))
+        var pv = ok_gp(job.share(), "priority")
+        var is_bg = !(pv.tag() == TAG_STR && pv.as_str() == "foreground")
+        var reserved = q_reservation(cfg.share(), job.share())
+        st.set_str("running", JsVal.of_int(q_num(ok_gp(st.share(), "running")) + 1))
+        if is_bg { st.set_str("background", JsVal.of_int(cur_bg + 1)) }
+        st.set_str("sourceBytes", JsVal.of_int(cur_sb + reserved))
+
+        var est = JsVal.of_object()
+        est.set_str("qst", st.share())
+        est.set_str("job", job.share())
+        est.set_str("reserved", JsVal.of_int(reserved))
+        est.set_str("bg", JsVal.of_bool(is_bg))
+
+        var read_fn = ok_gp(ok_gp(ok_gp(job, "request"), "source"), "read")
+        var rp = ok_call_2(read_fn, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_int(reserved))
+        var p1 = promise_then(
+            promise_resolve(rp),
+            register_js_function("ok_q_ar", FN_REGULAR, false, JsVal.of_undefined(), QCb { op: "exec_after_read", st: est.share() }),
+            JsVal.of_undefined(),
+        )
+        var p2 = promise_then(
+            p1,
+            JsVal.of_undefined(),
+            register_js_function("ok_q_er", FN_REGULAR, false, JsVal.of_undefined(), QCb { op: "task_err", st: est.share() }),
+        )
+        var fin_cb = register_js_function("ok_q_fn", FN_REGULAR, false, JsVal.of_undefined(), QCb { op: "task_finally", st: est })
+        var _p3 = promise_then(p2, fin_cb.share(), fin_cb)
+    }
+}
+
+/// Create a `ConversionQueue` over validated `config`, `generation`, and `convert`.
+pub fn conversion_queue_create(config JsVal, generation Str, convert JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("config", config)
+    st.set_str("generation", JsVal.of_str(generation))
+    st.set_str("convert", convert)
+    st.set_str("ready", JsVal.of_object())
+    st.set_str("aliases", JsVal.of_object())
+    st.set_str("sources", JsVal.of_object())
+    st.set_str("queue", JsVal.of_array())
+    st.set_str("cachedBytes", JsVal.of_int(0))
+    st.set_str("sourceBytes", JsVal.of_int(0))
+    st.set_str("running", JsVal.of_int(0))
+    st.set_str("background", JsVal.of_int(0))
+    st.set_str("readers", JsVal.of_int(0))
+    st.set_str("disposed", JsVal.of_bool(false))
+    var q = JsVal.of_object()
+    q.set_str("read", register_js_function("read", FN_REGULAR, false, JsVal.of_undefined(), QCb { op: "read", st: st.share() }))
+    q.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), QCb { op: "dispose", st: st }))
+    return q
+}

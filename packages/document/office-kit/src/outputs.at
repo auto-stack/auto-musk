@@ -1,0 +1,233 @@
+// Pure Auto `@deepseek-ai/dsh-office-kit/outputs` mirrored from
+// `packages/document/office-kit/src/outputs.ts`
+// (blob 2b5cfef65684505d52bd11f7cc7fb40263929c91) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Reuses pure Auto `atomic_write.index.sha256_hex` and `home_paths.index.{hp_basename,hp_join}`.
+
+use atomic_write.index.sha256_hex
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use errors.office_kit_error_create
+use home_paths.index.hp_basename
+use home_paths.index.hp_join
+use locate.ok_arg
+use locate.ok_call_0
+use locate.ok_call_1
+use locate.ok_call_2
+use locate.ok_call_3
+use locate.ok_gp
+use locate.ok_host
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+/// Compute `session-<first 24 lowercase hex chars of sha256(owner)>`.
+pub fn owner_directory(owner Str) Str {
+    return "session-" + sha256_hex(owner).slice(0, 24).to(Str)
+}
+
+fn os_is_hex_lower(cp int) bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+}
+
+/// Match `^session-[0-9a-f]{24}$`.
+pub fn is_owner_dir_name(name Str) bool {
+    if name.len() != 32 { return false }
+    if name.slice(0, 8).to(Str) != "session-" { return false }
+    var i = 8
+    while i < 32 {
+        if !(os_is_hex_lower(name.char_at(i).to_codepoint())) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+/// Match lowercase UUID v4 `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`.
+pub fn is_output_dir_name(name Str) bool {
+    if name.len() != 36 { return false }
+    if name.char_at(8).to_codepoint() != 45 { return false }
+    if name.char_at(13).to_codepoint() != 45 { return false }
+    if name.char_at(18).to_codepoint() != 45 { return false }
+    if name.char_at(23).to_codepoint() != 45 { return false }
+    if name.char_at(14).to_codepoint() != 52 { return false }
+    var c19 = name.char_at(19).to_codepoint()
+    if c19 != 56 && c19 != 57 && c19 != 97 && c19 != 98 { return false }
+    var i = 0
+    while i < 36 {
+        if i != 8 && i != 13 && i != 18 && i != 23 {
+            if !(os_is_hex_lower(name.char_at(i).to_codepoint())) { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn os_num(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64).to(int) }
+    return 0
+}
+
+fn os_byte_len(data JsVal) int {
+    if data.tag() == TAG_ARRAY { return data.arr_len() }
+    if data.tag() == TAG_STR { return data.as_str().len() }
+    return os_num(ok_gp(data, "byteLength"))
+}
+
+fn os_join2(a Str, b Str) Str {
+    var parts = List<Str>.new()
+    parts.push(a.clone())
+    parts.push(b.clone())
+    return hp_join(parts)
+}
+
+fn os_uuid() Str {
+    var uf = ok_gp(ok_host(), "randomUUID")
+    if uf.tag() == TAG_FUNC {
+        var r = ok_call_0(uf, JsVal.of_undefined())
+        if r.tag() == TAG_STR { return r.as_str() }
+    }
+    return "00000000-0000-4000-8000-000000000001"
+}
+
+fn os_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "save" {
+        var owner = ok_arg(args, 0)
+        var name = ok_arg(args, 1)
+        var data = ok_arg(args, 2)
+        var dv = ok_gp(st.share(), "disposed")
+        if dv.tag() == TAG_BOOL && dv.as_bool() {
+            return promise_reject(office_kit_error_create("unavailable", "The document converter is unavailable.", JsVal.of_undefined()))
+        }
+        var dlen = os_byte_len(data.share())
+        var max_b = os_num(ok_gp(st.share(), "maxBytes"))
+        if dlen > max_b {
+            return promise_reject(office_kit_error_create("output-too-large", "The output exceeds the output store limit.", JsVal.of_undefined()))
+        }
+        var entries = ok_gp(st.share(), "entries")
+        var keys = entries.own_enumerable_string_keys()
+        var ki = 0
+        var cur_b = os_num(ok_gp(st.share(), "bytes"))
+        while ki < keys.len() && cur_b + dlen > max_b {
+            var k = keys.get(ki).clone()
+            var ent = entries.get_prop(JsKey.str(k.clone()))
+            var eb = os_num(ok_gp(ent, "bytes"))
+            var _d = entries.delete_own(JsKey.str(k))
+            cur_b = cur_b - eb
+            st.set_str("bytes", JsVal.of_int(cur_b))
+            ki = ki + 1
+        }
+        var root = ok_gp(st.share(), "root").as_str()
+        var owner_s = ""
+        if owner.tag() == TAG_STR { owner_s = owner.as_str() }
+        var name_s = ""
+        if name.tag() == TAG_STR { name_s = name.as_str() }
+        var dir = os_join2(os_join2(root, owner_directory(owner_s.clone())), os_uuid())
+        var out_path = os_join2(dir.clone(), hp_basename(name_s))
+        var ent = JsVal.of_object()
+        ent.set_str("path", JsVal.of_str(out_path.clone()))
+        ent.set_str("directory", JsVal.of_str(dir))
+        ent.set_str("owner", JsVal.of_str(owner_s))
+        ent.set_str("bytes", JsVal.of_int(dlen))
+        entries.set_str(out_path.clone(), ent.share())
+        st.set_str("bytes", JsVal.of_int(os_num(ok_gp(st.share(), "bytes")) + dlen))
+        var wf = ok_gp(ok_host(), "writeOutput")
+        if wf.tag() == TAG_FUNC {
+            var wp = ok_call_3(wf, JsVal.of_undefined(), ok_gp(ent, "directory"), JsVal.of_str(out_path.clone()), data)
+            var rst = JsVal.of_object()
+            rst.set_str("path", JsVal.of_str(out_path))
+            return promise_then(
+                promise_resolve(wp),
+                register_js_function("os_retp", FN_REGULAR, false, JsVal.of_undefined(), OsCb { op: "ret_path", st: rst }),
+                JsVal.of_undefined(),
+            )
+        }
+        return promise_resolve(JsVal.of_str(out_path))
+    }
+    if op == "ret_path" {
+        return promise_resolve(ok_gp(st, "path"))
+    }
+    if op == "release" {
+        var owner = ok_arg(args, 0)
+        var owner_s = ""
+        if owner.tag() == TAG_STR { owner_s = owner.as_str() }
+        var entries = ok_gp(st.share(), "entries")
+        var keys = entries.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            var ent = entries.get_prop(JsKey.str(k.clone()))
+            var ov = ok_gp(ent.share(), "owner")
+            if ov.tag() == TAG_STR && ov.as_str() == owner_s {
+                var eb = os_num(ok_gp(ent, "bytes"))
+                var _d = entries.delete_own(JsKey.str(k))
+                st.set_str("bytes", JsVal.of_int(os_num(ok_gp(st.share(), "bytes")) - eb))
+            }
+            ki = ki + 1
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "dispose" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        var entries = ok_gp(st.share(), "entries")
+        var keys = entries.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var _d = entries.delete_own(JsKey.str(keys.get(ki).clone()))
+            ki = ki + 1
+        }
+        st.set_str("bytes", JsVal.of_int(0))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "entry_count" {
+        return JsVal.of_int(ok_gp(st, "entries").own_enumerable_string_keys().len())
+    }
+    if op == "total_bytes" {
+        return ok_gp(st, "bytes")
+    }
+    return JsVal.of_undefined()
+}
+
+type OsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return os_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Create an `OutputStore` over `{ root, retentionMs, maxBytes }` and `warn`.
+pub fn output_store_create(options JsVal, warn JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("root", ok_gp(options.share(), "root"))
+    st.set_str("retentionMs", ok_gp(options.share(), "retentionMs"))
+    st.set_str("maxBytes", ok_gp(options, "maxBytes"))
+    st.set_str("warn", warn)
+    st.set_str("entries", JsVal.of_object())
+    st.set_str("bytes", JsVal.of_int(0))
+    st.set_str("disposed", JsVal.of_bool(false))
+    var o = JsVal.of_object()
+    o.set_str("save", register_js_function("save", FN_REGULAR, false, JsVal.of_undefined(), OsCb { op: "save", st: st.share() }))
+    o.set_str("release", register_js_function("release", FN_REGULAR, false, JsVal.of_undefined(), OsCb { op: "release", st: st.share() }))
+    o.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), OsCb { op: "dispose", st: st.share() }))
+    o.set_str("entryCount", register_js_function("entryCount", FN_REGULAR, false, JsVal.of_undefined(), OsCb { op: "entry_count", st: st.share() }))
+    o.set_str("totalBytes", register_js_function("totalBytes", FN_REGULAR, false, JsVal.of_undefined(), OsCb { op: "total_bytes", st: st }))
+    return o
+}
