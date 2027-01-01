@@ -30,11 +30,13 @@ def _run_verify(*args: str, root: Path = ROOT) -> subprocess.CompletedProcess[st
 
 
 def _make_isolated_root(dest: Path) -> Path:
-    shutil.copytree(
-        ROOT,
-        dest,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", ".pytest_cache"),
-    )
+    def ignore(_dir: str, names: list[str]) -> set[str]:
+        return {n for n in names if n in {".git", ".worktrees", ".wt", "target", "__pycache__", "node_modules"}}
+
+    for name in ("upstream", "vendor", "packages", "tools"):
+        src = ROOT / name
+        if src.exists():
+            shutil.copytree(src, dest / name, ignore=ignore)
     return dest
 
 
