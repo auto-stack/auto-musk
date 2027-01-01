@@ -96,7 +96,7 @@ class Plan258TypertLoaderTest(unittest.TestCase):
                 "skip_face_host_check",
                 "packages/typert/loader/src/index.at",
                 'if face.tag() != TAG_STR || face.as_str() != "host" {',
-                'if face.tag() != TAG_STR || face.as_str() != "client" {',
+                'if false {',
             ),
             (
                 "invoke_accessor_in_own_data_field",
