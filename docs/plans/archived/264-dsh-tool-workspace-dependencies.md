@@ -1,6 +1,6 @@
 # PLAN-264: `@deepseek-ai/dsh-tool-workspace-dependencies`
 
-- **Status**: In Progress
+- **Status**: Completed (archived)
 - **Upstream Anchor**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-tool-workspace-dependencies` (1/1 closure — **closes `packages/skill/*` 100%**)
 - **Depends On**: `022`, `027`, `058`
