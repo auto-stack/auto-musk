@@ -111,10 +111,10 @@ class Plan265OfficeKitTest(unittest.TestCase):
                 'return "sess-" + sha256_hex(owner).slice(0, 24).to(Str)',
             ),
             (
-                "wrong_office_ext_check",
-                "packages/document/office-kit/src/types.at",
-                'return ext_name == "doc" || ext_name == "docx" || ext_name == "xls" || ext_name == "xlsx" || ext_name == "ppt" || ext_name == "pptx"',
-                "return false",
+                "skip_queue_max_input_guard",
+                "packages/document/office-kit/src/queue.at",
+                "if (sb.tag() == TAG_INT || sb.tag() == TAG_FLOAT) && q_num(sb) > max_in {",
+                "if false {",
             ),
             (
                 "skip_max_source_guard",
