@@ -1,0 +1,249 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/sessions/notifier` mirrored from
+// `packages/api/session-controller/src/client/sessions/notifier.ts`
+// (blob 660c8645b41e4e8bb2bfb22b486ac05818e3e716) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `globalThis.requestAnimationFrame` is exposed via an injectable pure-Auto host
+// seam (falling back to `queueMicrotask` when unset), documented in
+// `upstream/maps/packages/api/session-controller/src/client/sessions/notifier.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.enqueue_microtask
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_client_store.index.notify_subscribers
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Batches structural updates in microtasks and stream updates by animation frame (`Notifier`).
+pub type Notifier {
+    pub raw JsVal
+}
+
+var _nt_raf_box List<JsVal> = List<JsVal>.new()
+
+/// Inject a `requestAnimationFrame(cb)` hook (or `undefined` to use microtask fallback).
+pub fn set_notifier_raf(raf_fn JsVal) void {
+    if _nt_raf_box.len() == 0 {
+        _nt_raf_box.push(raf_fn.move)
+    } else {
+        _nt_raf_box.set(0, raf_fn.move)
+    }
+}
+
+/// Reset the injectable `requestAnimationFrame` hook.
+pub fn reset_notifier_raf() void {
+    if _nt_raf_box.len() > 0 {
+        _nt_raf_box.set(0, JsVal.of_undefined())
+    }
+}
+
+fn nt_get_raf() JsVal {
+    if _nt_raf_box.len() > 0 {
+        var f = _nt_raf_box.get(0).share()
+        if f.tag() == TAG_FUNC {
+            return f
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn nt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn nt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn nt_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn nt_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn nt_int(v JsVal) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return 0
+}
+
+fn nt_listeners_index(listeners JsVal, target JsVal) int {
+    var n = listeners.arr_len()
+    var i = 0
+    while i < n {
+        if listeners.arr_get(i).same_ref(target.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn nt_remove_listener(listeners JsVal, target JsVal) void {
+    var idx = nt_listeners_index(listeners.share(), target)
+    if idx < 0 { return }
+    listeners.arr_splice_remove_one(idx)
+}
+
+fn nt_invalidate_schedule(st JsVal) void {
+    var gen = nt_int(nt_gp(st.share(), "scheduleGeneration")) + 1
+    st.set_str("scheduleGeneration", JsVal.of_int(gen))
+    st.set_str("scheduled", JsVal.of_str("none"))
+}
+
+fn nt_flush(st JsVal) void {
+    if !nt_bool(nt_gp(st.share(), "notifyPending")) { return }
+    var listeners = nt_gp(st.share(), "listeners")
+    if listeners.arr_len() == 0 { return }
+    st.set_str("notifyPending", JsVal.of_bool(false))
+    if nt_bool(nt_gp(st.share(), "dirty")) {
+        st.set_str("dirty", JsVal.of_bool(false))
+        var rebuild = nt_gp(st, "rebuild")
+        var _r = proxy_apply(rebuild, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    notify_subscribers(listeners, "[session-controller]", List<JsVal>.new())
+}
+
+fn nt_schedule(st JsVal, kind Str) void {
+    var gen = nt_int(nt_gp(st.share(), "scheduleGeneration")) + 1
+    st.set_str("scheduleGeneration", JsVal.of_int(gen))
+    st.set_str("scheduled", JsVal.of_str(kind.clone()))
+    var pst = JsVal.of_object()
+    pst.set_str("st", st)
+    pst.set_str("generation", JsVal.of_int(gen))
+    var publish = nt_mk_cb("publish", pst)
+    if kind == "frame" {
+        var raf = nt_get_raf()
+        var a = List<JsVal>.new()
+        a.push(publish.move)
+        var _r = proxy_apply(raf, JsVal.of_undefined(), a)
+    } else {
+        enqueue_microtask(publish)
+    }
+}
+
+fn nt_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "publish" {
+        var inner_st = nt_gp(st.share(), "st")
+        var gen = nt_int(nt_gp(st, "generation"))
+        if gen != nt_int(nt_gp(inner_st.share(), "scheduleGeneration")) {
+            return JsVal.of_undefined()
+        }
+        inner_st.set_str("scheduled", JsVal.of_str("none"))
+        nt_flush(inner_st)
+        return JsVal.of_undefined()
+    }
+    if op == "subscribe" {
+        var listener = nt_arg(args, 0)
+        var listeners = nt_gp(st.share(), "listeners")
+        if nt_listeners_index(listeners.share(), listener.share()) < 0 {
+            listeners.arr_push(listener.share())
+        }
+        var ust = JsVal.of_object()
+        ust.set_str("listeners", listeners)
+        ust.set_str("listener", listener)
+        return nt_mk_cb("unsubscribe", ust)
+    }
+    if op == "unsubscribe" {
+        var listeners = nt_gp(st.share(), "listeners")
+        var listener = nt_gp(st, "listener")
+        nt_remove_listener(listeners, listener)
+        return JsVal.of_undefined()
+    }
+    if op == "markDirty" {
+        st.set_str("dirty", JsVal.of_bool(true))
+        st.set_str("notifyPending", JsVal.of_bool(true))
+        if nt_str(nt_gp(st.share(), "scheduled")) == "microtask" {
+            return JsVal.of_undefined()
+        }
+        nt_schedule(st, "microtask")
+        return JsVal.of_undefined()
+    }
+    if op == "markFrameDirty" {
+        st.set_str("dirty", JsVal.of_bool(true))
+        st.set_str("notifyPending", JsVal.of_bool(true))
+        if nt_str(nt_gp(st.share(), "scheduled")) != "none" {
+            return JsVal.of_undefined()
+        }
+        if nt_get_raf().tag() == TAG_FUNC {
+            nt_schedule(st, "frame")
+        } else {
+            nt_schedule(st, "microtask")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "notifyNow" {
+        st.set_str("dirty", JsVal.of_bool(true))
+        st.set_str("notifyPending", JsVal.of_bool(true))
+        nt_invalidate_schedule(st.share())
+        nt_flush(st)
+        return JsVal.of_undefined()
+    }
+    if op == "ensureFresh" {
+        if !nt_bool(nt_gp(st.share(), "dirty")) {
+            return JsVal.of_undefined()
+        }
+        st.set_str("dirty", JsVal.of_bool(false))
+        var rebuild = nt_gp(st, "rebuild")
+        var _r = proxy_apply(rebuild, JsVal.of_undefined(), List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type NtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return nt_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn nt_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), NtCb { op: op, st: st })
+}
+
+/// Construct a `Notifier` instance wrapping the owner's `rebuild` callback.
+pub fn create_notifier(rebuild JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("listeners", JsVal.of_array())
+    st.set_str("dirty", JsVal.of_bool(false))
+    st.set_str("notifyPending", JsVal.of_bool(false))
+    st.set_str("scheduled", JsVal.of_str("none"))
+    st.set_str("scheduleGeneration", JsVal.of_int(0))
+    st.set_str("rebuild", rebuild)
+
+    var obj = JsVal.of_object()
+    obj.set_str("subscribe", nt_mk_cb("subscribe", st.share()))
+    obj.set_str("markDirty", nt_mk_cb("markDirty", st.share()))
+    obj.set_str("markFrameDirty", nt_mk_cb("markFrameDirty", st.share()))
+    obj.set_str("notifyNow", nt_mk_cb("notifyNow", st.share()))
+    obj.set_str("ensureFresh", nt_mk_cb("ensureFresh", st))
+    return obj
+}

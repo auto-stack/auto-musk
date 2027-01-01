@@ -1,0 +1,412 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/sessions/assistant-stream` mirrored from
+// `packages/api/session-controller/src/client/sessions/assistant-stream.ts`
+// (blob 973fd10853ac946e98c2fd11d87bd8381f0e35c2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_llm.assistant_stream.expand_assistant_stream
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+pub type ClientAssistantStreamResult { pub raw JsVal }
+
+/// Keeps transient Assistant presentation behind one settlement-aware interface (`ClientAssistantStream`).
+pub type ClientAssistantStream {
+    pub raw JsVal
+}
+
+fn cas_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cas_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cas_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn cas_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn cas_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn cas_seq_find(list JsVal, target f64) int {
+    var n = list.arr_len()
+    var i = 0
+    while i < n {
+        if cas_num_f64(list.arr_get(i)) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn cas_seq_add(list JsVal, target f64) void {
+    if cas_seq_find(list.share(), target) < 0 {
+        list.arr_push(JsVal.of_float(target))
+    }
+}
+
+fn cas_pending_find(pending JsVal, seq_f f64) int {
+    var n = pending.arr_len()
+    var i = 0
+    while i < n {
+        if cas_num_f64(pending.arr_get(i).arr_get(0)) == seq_f {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn cas_pending_set(pending JsVal, seq_f f64, entry JsVal) void {
+    var idx = cas_pending_find(pending.share(), seq_f)
+    if idx >= 0 {
+        pending.arr_get(idx).arr_set(1, entry)
+        return
+    }
+    var pair = JsVal.of_array()
+    pair.arr_push(JsVal.of_float(seq_f))
+    pair.arr_push(entry)
+    pending.arr_push(pair)
+}
+
+fn cas_pending_delete(pending JsVal, seq_f f64) void {
+    var idx = cas_pending_find(pending.share(), seq_f)
+    if idx < 0 { return }
+    pending.arr_splice_remove_one(idx)
+}
+
+fn cas_rebaseline() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("rebaseline"))
+    return o
+}
+
+fn cas_is_settlement(entry JsVal) bool {
+    var t = cas_str(cas_gp(cas_gp(entry, "event"), "type"))
+    return t == "assistant/message" || t == "assistant/attempt"
+}
+
+fn cas_attempt_for_settlement(st JsVal, ev JsVal) JsVal {
+    var attempt = cas_gp(st, "activeAttempt")
+    if attempt.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    var ev_type = cas_str(cas_gp(ev.share(), "type"))
+    if ev_type == "assistant/message" && cas_str(cas_gp(ev.share(), "surfaceOp")) != "append" {
+        return JsVal.of_undefined()
+    }
+    var ev_seq = cas_num_f64(cas_gp(ev.share(), "seq"))
+    var started_after = cas_num_f64(cas_gp(attempt.share(), "startedAfterSeq"))
+    if ev_seq <= started_after { return JsVal.of_undefined() }
+    var data = cas_gp(ev, "data")
+    if cas_num_f64(cas_gp(attempt.share(), "turn")) != cas_num_f64(cas_gp(data.share(), "turn")) {
+        return JsVal.of_undefined()
+    }
+    if cas_num_f64(cas_gp(attempt.share(), "step")) != cas_num_f64(cas_gp(data, "step")) {
+        return JsVal.of_undefined()
+    }
+    return attempt
+}
+
+fn cas_publish(st JsVal, entry JsVal) JsVal {
+    var ev = cas_gp(entry.share(), "event")
+    var ev_seq = cas_num_f64(cas_gp(ev.share(), "seq"))
+    cas_seq_add(cas_gp(st.share(), "publishedSeqs"), ev_seq)
+    var retained = cas_gp(st.share(), "retainedAttempt")
+    var ev_type = cas_str(cas_gp(ev.share(), "type"))
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("publish"))
+    out.set_str("entry", entry)
+    if retained.tag() != TAG_UNDEF && ev_type == "step/end" {
+        var data = cas_gp(ev, "data")
+        if cas_num_f64(cas_gp(data.share(), "turn")) == cas_num_f64(cas_gp(retained.share(), "turn")) && cas_num_f64(cas_gp(data, "step")) == cas_num_f64(cas_gp(retained.share(), "step")) {
+            st.set_str("retainedAttempt", JsVal.of_undefined())
+            out.set_str("retireAttemptId", cas_gp(retained, "attemptId"))
+        }
+    }
+    return out
+}
+
+fn cas_make_transient_entry(cursor_f f64, gap_int int, attempt_id JsVal, turn JsVal, step JsVal, time_v JsVal, chunk JsVal) JsVal {
+    var seq_f = cursor_f + 1.0d - 1.0d / (gap_int + 1).to(f64)
+    var data = JsVal.of_object()
+    data.set_str("attemptId", attempt_id)
+    data.set_str("turn", turn)
+    data.set_str("step", step)
+    data.set_str("chunk", chunk)
+
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("assistant/live-chunk"))
+    ev.set_str("seq", JsVal.of_float(seq_f))
+    ev.set_str("time", time_v)
+    ev.set_str("data", data)
+
+    var item = JsVal.of_object()
+    item.set_str("type", JsVal.of_str("transient"))
+    item.set_str("event", ev)
+    return item
+}
+
+fn cas_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "replace" {
+        var entries = cas_arg(args, 0)
+        var baseline = cas_arg(args, 1)
+        st.set_str("pending", JsVal.of_array())
+        st.set_str("transientInGap", JsVal.of_int(0))
+        st.set_str("activeAttempt", JsVal.of_undefined())
+        st.set_str("retainedAttempt", JsVal.of_undefined())
+
+        var opening = JsVal.of_undefined()
+        if !is_nullable(baseline.share()) {
+            opening = cas_gp(baseline, "activeAttempt")
+        }
+        if opening.tag() != TAG_UNDEF {
+            var active = JsVal.of_object()
+            active.set_str("attemptId", cas_gp(opening.share(), "attemptId"))
+            active.set_str("startedAfterSeq", cas_gp(opening.share(), "startedAfterSeq"))
+            active.set_str("turn", cas_gp(opening.share(), "turn"))
+            active.set_str("step", cas_gp(opening.share(), "step"))
+            active.set_str("nextIndex", cas_gp(opening.share(), "nextIndex"))
+            st.set_str("activeAttempt", active)
+        }
+
+        var visible = JsVal.of_array()
+        var pub_seqs = JsVal.of_array()
+        var cursor_f = -1.0d
+        var n = entries.arr_len()
+        var i = 0
+        while i < n {
+            var e = entries.arr_get(i)
+            var s = cas_num_f64(cas_gp(cas_gp(e.share(), "event"), "seq"))
+            cas_seq_add(pub_seqs.share(), s)
+            if s > cursor_f {
+                cursor_f = s
+            }
+            visible.arr_push(e)
+            i = i + 1
+        }
+        st.set_str("publishedSeqs", pub_seqs)
+        st.set_str("durableCursor", JsVal.of_float(cursor_f))
+
+        if opening.tag() != TAG_UNDEF {
+            var expanded = expand_assistant_stream(cas_gp(opening.share(), "stream"))
+            var en = expanded.arr_len()
+            var next_idx = cas_num_f64(cas_gp(opening.share(), "nextIndex"))
+            var aid = cas_gp(opening.share(), "attemptId")
+            var turn = cas_gp(opening.share(), "turn")
+            var step = cas_gp(opening, "step")
+            var gap = 0
+            var idx = 0
+            while idx < en {
+                var member = expanded.arr_get(idx)
+                gap = gap + 1
+                visible.arr_push(cas_make_transient_entry(
+                    cursor_f,
+                    gap,
+                    aid.share(),
+                    turn.share(),
+                    step.share(),
+                    cas_gp(member.share(), "time"),
+                    cas_gp(member, "chunk")
+                ))
+                if (idx + 1).to(f64) >= next_idx {
+                    break
+                }
+                idx = idx + 1
+            }
+            st.set_str("transientInGap", JsVal.of_int(gap))
+        }
+        return visible
+    }
+    if op == "acceptDurable" {
+        var entry = cas_arg(args, 0)
+        var ev = cas_gp(entry.share(), "event")
+        var ev_seq = cas_num_f64(cas_gp(ev.share(), "seq"))
+        var cur = cas_num_f64(cas_gp(st.share(), "durableCursor"))
+        if ev_seq > cur {
+            st.set_str("durableCursor", JsVal.of_float(ev_seq))
+        }
+        st.set_str("transientInGap", JsVal.of_int(0))
+        if cas_is_settlement(entry.share()) && cas_attempt_for_settlement(st.share(), ev).tag() != TAG_UNDEF {
+            var pending = cas_gp(st, "pending")
+            if cas_pending_find(pending.share(), ev_seq) >= 0 {
+                return cas_rebaseline()
+            }
+            cas_pending_set(pending, ev_seq, entry)
+            return JsVal.of_undefined()
+        }
+        return cas_publish(st, entry)
+    }
+    if op == "acceptFrame" {
+        var frame = cas_arg(args, 0)
+        var ftype = cas_str(cas_gp(frame.share(), "type"))
+        if ftype == "start" {
+            if cas_gp(st.share(), "activeAttempt").tag() != TAG_UNDEF || cas_gp(st.share(), "retainedAttempt").tag() != TAG_UNDEF || cas_gp(st.share(), "pending").arr_len() > 0 {
+                return cas_rebaseline()
+            }
+            st.set_str("pending", JsVal.of_array())
+            var active = JsVal.of_object()
+            active.set_str("attemptId", cas_gp(frame.share(), "attemptId"))
+            active.set_str("startedAfterSeq", cas_gp(frame.share(), "startedAfterSeq"))
+            active.set_str("turn", cas_gp(frame.share(), "turn"))
+            active.set_str("step", cas_gp(frame, "step"))
+            active.set_str("nextIndex", JsVal.of_int(0))
+            st.set_str("activeAttempt", active)
+            return JsVal.of_undefined()
+        }
+        if ftype == "chunk" {
+            var attempt = cas_gp(st.share(), "activeAttempt")
+            if attempt.tag() == TAG_UNDEF {
+                return JsVal.of_undefined()
+            }
+            var aid = cas_gp(frame.share(), "attemptId")
+            if cas_str(cas_gp(attempt.share(), "attemptId")) != cas_str(aid.share()) {
+                return JsVal.of_undefined()
+            }
+            var next_idx = cas_num_f64(cas_gp(attempt.share(), "nextIndex"))
+            if cas_num_f64(cas_gp(frame.share(), "index")) != next_idx {
+                return cas_rebaseline()
+            }
+            attempt.set_str("nextIndex", JsVal.of_float(next_idx + 1.0d))
+            var gap = cas_gp(st.share(), "transientInGap").as_int() + 1
+            st.set_str("transientInGap", JsVal.of_int(gap))
+            var cursor_f = cas_num_f64(cas_gp(st, "durableCursor"))
+            var te = cas_make_transient_entry(
+                cursor_f,
+                gap,
+                aid,
+                cas_gp(attempt.share(), "turn"),
+                cas_gp(attempt, "step"),
+                cas_gp(frame.share(), "time"),
+                cas_gp(frame, "chunk")
+            )
+            var out = JsVal.of_object()
+            out.set_str("type", JsVal.of_str("transient"))
+            out.set_str("entry", te)
+            return out
+        }
+        if ftype == "end" {
+            var attempt = cas_gp(st.share(), "activeAttempt")
+            if attempt.tag() == TAG_UNDEF {
+                return JsVal.of_undefined()
+            }
+            var aid = cas_gp(frame.share(), "attemptId")
+            if cas_str(cas_gp(attempt.share(), "attemptId")) != cas_str(aid) {
+                return JsVal.of_undefined()
+            }
+            st.set_str("activeAttempt", JsVal.of_undefined())
+            if cas_num_f64(cas_gp(frame.share(), "index")) != cas_num_f64(cas_gp(attempt.share(), "nextIndex")) {
+                return cas_rebaseline()
+            }
+            var outcome = cas_gp(frame, "outcome")
+            var okind = cas_str(cas_gp(outcome.share(), "kind"))
+            if okind == "abandoned" {
+                if cas_gp(st, "pending").arr_len() == 0 {
+                    var ab = JsVal.of_object()
+                    ab.set_str("type", JsVal.of_str("abandonment"))
+                    ab.set_str("attemptId", cas_gp(attempt, "attemptId"))
+                    return ab
+                }
+                return cas_rebaseline()
+            }
+            var oseq = cas_num_f64(cas_gp(outcome.share(), "seq"))
+            var pub_seqs = cas_gp(st.share(), "publishedSeqs")
+            if cas_seq_find(pub_seqs.share(), oseq) >= 0 {
+                return JsVal.of_undefined()
+            }
+            var pending = cas_gp(st.share(), "pending")
+            var pidx = cas_pending_find(pending.share(), oseq)
+            if pidx < 0 {
+                return cas_rebaseline()
+            }
+            var entry = pending.arr_get(pidx).arr_get(1)
+            var ev = cas_gp(entry.share(), "event")
+            var ev_type = cas_str(cas_gp(ev.share(), "type"))
+            if ev_type != cas_str(cas_gp(outcome, "eventType")) {
+                return cas_rebaseline()
+            }
+            cas_pending_delete(pending, oseq)
+            var interrupted = cas_bool(cas_gp(cas_gp(ev, "data"), "interrupted"))
+            if ev_type == "assistant/message" && !interrupted {
+                var ret = JsVal.of_object()
+                ret.set_str("attemptId", cas_gp(attempt.share(), "attemptId"))
+                ret.set_str("turn", cas_gp(attempt.share(), "turn"))
+                ret.set_str("step", cas_gp(attempt, "step"))
+                st.set_str("retainedAttempt", ret)
+                return cas_publish(st, entry)
+            }
+            cas_seq_add(pub_seqs, oseq)
+            var sout = JsVal.of_object()
+            sout.set_str("type", JsVal.of_str("settlement"))
+            sout.set_str("attemptId", cas_gp(attempt, "attemptId"))
+            sout.set_str("entry", entry)
+            return sout
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type CasCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cas_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CasCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn cas_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), CasCb { op: op, st: st })
+}
+
+/// Construct a `ClientAssistantStream` instance.
+pub fn create_client_assistant_stream() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("activeAttempt", JsVal.of_undefined())
+    st.set_str("retainedAttempt", JsVal.of_undefined())
+    st.set_str("pending", JsVal.of_array())
+    st.set_str("publishedSeqs", JsVal.of_array())
+    st.set_str("durableCursor", JsVal.of_float(-1.0d))
+    st.set_str("transientInGap", JsVal.of_int(0))
+
+    var obj = JsVal.of_object()
+    obj.set_str("replace", cas_mk_cb("replace", st.share()))
+    obj.set_str("acceptDurable", cas_mk_cb("acceptDurable", st.share()))
+    obj.set_str("acceptFrame", cas_mk_cb("acceptFrame", st))
+    return obj
+}

@@ -1,0 +1,369 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/sessions/projection-store` mirrored from
+// `packages/api/session-controller/src/client/sessions/projection-store.ts`
+// (blob c10c81c4751d98dd592453aea18bc3a6a270e208) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use client.sessions.notifier.create_notifier
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+pub type SessionProjectionMap { pub raw JsVal }
+pub type UseProjection { pub raw JsVal }
+pub type ProjectionsBaseline { pub raw JsVal }
+
+/// One session's projection values (`ProjectionValueStore`).
+pub type ProjectionValueStore {
+    pub raw JsVal
+}
+
+fn ps_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ps_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ps_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ps_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn ps_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn ps_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+// Prototype-key-safe entry map backed by JS array of `[key, val]` pairs.
+fn ps_map_find(entries JsVal, key Str) int {
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        var pair = entries.arr_get(i)
+        if ps_str(pair.arr_get(0)) == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ps_map_get(entries JsVal, key Str) JsVal {
+    var idx = ps_map_find(entries.share(), key)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return entries.arr_get(idx).arr_get(1)
+}
+
+fn ps_map_set(entries JsVal, key Str, val JsVal) void {
+    var idx = ps_map_find(entries.share(), key.clone())
+    if idx >= 0 {
+        entries.arr_get(idx).arr_set(1, val)
+        return
+    }
+    var pair = JsVal.of_array()
+    pair.arr_push(JsVal.of_str(key))
+    pair.arr_push(val)
+    entries.arr_push(pair)
+}
+
+fn ps_map_delete(entries JsVal, key Str) bool {
+    var idx = ps_map_find(entries.share(), key)
+    if idx < 0 { return false }
+    entries.arr_splice_remove_one(idx)
+    return true
+}
+
+fn ps_changed(st JsVal, key Str) void {
+    st.set_str("valuesCache", JsVal.of_undefined())
+    var channels = ps_gp(st.share(), "channels")
+    var ch = ps_map_get(channels, key)
+    if ch.tag() != TAG_UNDEF {
+        var cn = ps_gp(ch, "notifier")
+        var _c = ps_call_0(ps_gp(cn.share(), "markDirty"), cn)
+    }
+    var any_n = ps_gp(st, "anyNotifier")
+    var _a = ps_call_0(ps_gp(any_n.share(), "markDirty"), any_n)
+}
+
+fn ps_channel(st JsVal, key Str) JsVal {
+    var channels = ps_gp(st.share(), "channels")
+    var ch = ps_map_get(channels.share(), key.clone())
+    if ch.tag() != TAG_UNDEF {
+        return ch
+    }
+    var notifier = create_notifier(ps_mk_cb("noop", JsVal.of_undefined()))
+    var fst = JsVal.of_object()
+    fst.set_str("rows", ps_gp(st, "rows"))
+    fst.set_str("key", JsVal.of_str(key.clone()))
+    fst.set_str("notifier", notifier.share())
+    var face = JsVal.of_object()
+    face.set_str("getSnapshot", ps_mk_cb("face_get", fst.share()))
+    face.set_str("subscribe", ps_mk_cb("face_sub", fst))
+
+    var next_ch = JsVal.of_object()
+    next_ch.set_str("notifier", notifier)
+    next_ch.set_str("face", face)
+    ps_map_set(channels, key, next_ch.share())
+    return next_ch
+}
+
+fn ps_apply(st JsVal, key Str, value JsVal, seq JsVal) void {
+    var rows = ps_gp(st.share(), "rows")
+    var row = ps_map_get(rows.share(), key.clone())
+    if row.tag() != TAG_UNDEF && ps_str(ps_gp(row.share(), "kind")) == "sequenced" {
+        if ps_num_f64(seq.share()) <= ps_num_f64(ps_gp(row, "seq")) {
+            return
+        }
+    }
+    var next_row = JsVal.of_object()
+    next_row.set_str("kind", JsVal.of_str("sequenced"))
+    next_row.set_str("value", value)
+    next_row.set_str("seq", seq)
+    ps_map_set(rows, key.clone(), next_row)
+    ps_changed(st, key)
+}
+
+fn ps_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "face_get" {
+        var rows = ps_gp(st.share(), "rows")
+        var key = ps_str(ps_gp(st, "key"))
+        var row = ps_map_get(rows, key)
+        if row.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        return ps_gp(row, "value")
+    }
+    if op == "face_sub" {
+        var notifier = ps_gp(st, "notifier")
+        return ps_call_1(ps_gp(notifier.share(), "subscribe"), notifier, ps_arg(args, 0))
+    }
+    if op == "faceOf" {
+        var key = ps_str(ps_arg(args, 0))
+        return ps_gp(ps_channel(st, key), "face")
+    }
+    if op == "get" {
+        var rows = ps_gp(st, "rows")
+        var key = ps_str(ps_arg(args, 0))
+        var row = ps_map_get(rows, key)
+        if row.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        return ps_gp(row, "value")
+    }
+    if op == "seqOf" {
+        var rows = ps_gp(st, "rows")
+        var key = ps_str(ps_arg(args, 0))
+        var row = ps_map_get(rows, key)
+        if row.tag() != TAG_UNDEF && ps_str(ps_gp(row.share(), "kind")) == "sequenced" {
+            return ps_gp(row, "seq")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "values" {
+        var cached = ps_gp(st.share(), "valuesCache")
+        if cached.tag() != TAG_UNDEF {
+            return cached
+        }
+        var out = JsVal.of_object()
+        var rows = ps_gp(st.share(), "rows")
+        var n = rows.arr_len()
+        var i = 0
+        while i < n {
+            var pair = rows.arr_get(i)
+            var k = ps_str(pair.arr_get(0))
+            var v = ps_gp(pair.arr_get(1), "value")
+            out.set_str(k, v)
+            i = i + 1
+        }
+        var frozen = out.freeze()
+        st.set_str("valuesCache", frozen.share())
+        return frozen
+    }
+    if op == "subscribeAny" {
+        var any_n = ps_gp(st, "anyNotifier")
+        return ps_call_1(ps_gp(any_n.share(), "subscribe"), any_n, ps_arg(args, 0))
+    }
+    if op == "apply" {
+        var key = ps_str(ps_arg(args, 0))
+        var value = ps_arg(args, 1)
+        var seq = ps_arg(args, 2)
+        ps_apply(st, key, value, seq)
+        return JsVal.of_undefined()
+    }
+    if op == "applyCached" {
+        var values = ps_arg(args, 0)
+        var keys = values.own_enumerable_string_keys()
+        var rows = ps_gp(st.share(), "rows")
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var existing = ps_map_get(rows.share(), k.clone())
+            var is_seq = existing.tag() != TAG_UNDEF && ps_str(ps_gp(existing, "kind")) == "sequenced"
+            if !is_seq {
+                var crow = JsVal.of_object()
+                crow.set_str("kind", JsVal.of_str("cached"))
+                crow.set_str("value", ps_gp(values.share(), k.clone()))
+                ps_map_set(rows.share(), k.clone(), crow)
+                ps_changed(st.share(), k)
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "seed" {
+        var baseline = ps_arg(args, 0)
+        var as_of = ps_gp(baseline.share(), "asOfSeq")
+        var values = ps_gp(baseline, "values")
+        var rows = ps_gp(st.share(), "rows")
+
+        // Phase 1: remove all cached rows
+        var cached_keys = List<Str>.new()
+        var n = rows.arr_len()
+        var i = 0
+        while i < n {
+            var pair = rows.arr_get(i)
+            var r = pair.arr_get(1)
+            if ps_str(ps_gp(r, "kind")) == "cached" {
+                cached_keys.push(ps_str(pair.arr_get(0)))
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < cached_keys.len() {
+            var ck = cached_keys.get(i).clone()
+            var _d = ps_map_delete(rows.share(), ck.clone())
+            ps_changed(st.share(), ck)
+            i = i + 1
+        }
+
+        // Phase 2: apply every own key of baseline.values at asOfSeq
+        var bkeys = values.own_enumerable_string_keys()
+        i = 0
+        while i < bkeys.len() {
+            var bk = bkeys.get(i).clone()
+            ps_apply(st.share(), bk.clone(), ps_gp(values.share(), bk), as_of.share())
+            i = i + 1
+        }
+
+        // Phase 3: clear keys absent from baseline.values unless sequenced with seq > asOfSeq
+        var drop_keys = List<Str>.new()
+        var as_of_f = ps_num_f64(as_of)
+        n = rows.arr_len()
+        i = 0
+        while i < n {
+            var pair = rows.arr_get(i)
+            var rk = ps_str(pair.arr_get(0))
+            if !values.has_own(JsKey.str(rk.clone())) {
+                var r = pair.arr_get(1)
+                var keep = ps_str(ps_gp(r.share(), "kind")) == "sequenced" && ps_num_f64(ps_gp(r, "seq")) > as_of_f
+                if !keep {
+                    drop_keys.push(rk.move)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < drop_keys.len() {
+            var dk = drop_keys.get(i).clone()
+            var _d = ps_map_delete(rows.share(), dk.clone())
+            ps_changed(st.share(), dk)
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "clear" {
+        var rows = ps_gp(st.share(), "rows")
+        var keys = List<Str>.new()
+        var n = rows.arr_len()
+        var i = 0
+        while i < n {
+            keys.push(ps_str(rows.arr_get(i).arr_get(0)))
+            i = i + 1
+        }
+        i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var _d = ps_map_delete(rows.share(), k.clone())
+            ps_changed(st.share(), k)
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type PsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ps_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ps_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), PsCb { op: op, st: st })
+}
+
+/// Construct a `ProjectionValueStore` instance.
+pub fn create_projection_value_store() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("rows", JsVal.of_array())
+    st.set_str("channels", JsVal.of_array())
+    st.set_str("valuesCache", JsVal.of_undefined())
+    st.set_str("anyNotifier", create_notifier(ps_mk_cb("noop", JsVal.of_undefined())))
+
+    var obj = JsVal.of_object()
+    obj.set_str("faceOf", ps_mk_cb("faceOf", st.share()))
+    obj.set_str("get", ps_mk_cb("get", st.share()))
+    obj.set_str("seqOf", ps_mk_cb("seqOf", st.share()))
+    obj.set_str("values", ps_mk_cb("values", st.share()))
+    obj.set_str("subscribeAny", ps_mk_cb("subscribeAny", st.share()))
+    obj.set_str("apply", ps_mk_cb("apply", st.share()))
+    obj.set_str("applyCached", ps_mk_cb("applyCached", st.share()))
+    obj.set_str("seed", ps_mk_cb("seed", st.share()))
+    obj.set_str("clear", ps_mk_cb("clear", st))
+    return obj
+}

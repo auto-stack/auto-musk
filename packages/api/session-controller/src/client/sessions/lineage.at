@@ -1,0 +1,169 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/sessions/lineage` mirrored from
+// `packages/api/session-controller/src/client/sessions/lineage.ts`
+// (blob b6d8bbdfc53a8f585161f3ed379db0cd04c89ef1) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+pub type TitledSessionSummary { pub raw JsVal }
+pub type SessionListEntry { pub raw JsVal }
+
+var _lineage_warn_box List<JsVal> = List<JsVal>.new()
+
+/// Inject a custom `console.warn(message)` hook for cycle diagnostics (or `undefined` to silence).
+pub fn set_lineage_warn_hook(fn_val JsVal) void {
+    if _lineage_warn_box.len() == 0 {
+        _lineage_warn_box.push(fn_val.move)
+    } else {
+        _lineage_warn_box.set(0, fn_val.move)
+    }
+}
+
+/// Reset the injectable warn hook.
+pub fn reset_lineage_warn_hook() void {
+    if _lineage_warn_box.len() > 0 {
+        _lineage_warn_box.set(0, JsVal.of_undefined())
+    }
+}
+
+fn ln_warn(msg Str) void {
+    if _lineage_warn_box.len() > 0 {
+        var hook = _lineage_warn_box.get(0).share()
+        if hook.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(msg))
+            var _r = proxy_apply(hook, JsVal.of_undefined(), a)
+        }
+    }
+}
+
+fn ln_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ln_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ln_find_str(keys List<Str>, target Str) int {
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ln_has_str(keys List<Str>, target Str) bool {
+    return ln_find_str(keys, target) >= 0
+}
+
+fn ln_copy_row_with_depth(s JsVal, depth int) JsVal {
+    var row = JsVal.of_object()
+    var keys = s.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != "agentAvailable" {
+            row.set_str(k.clone(), ln_gp(s.share(), k))
+        }
+        i = i + 1
+    }
+    row.set_str("depth", JsVal.of_int(depth))
+    return row
+}
+
+fn ln_walk(s JsVal, depth int, child_keys List<Str>, child_lists List<JsVal>, visited List<Str>, out JsVal) void {
+    var sid = ln_str(ln_gp(s.share(), "sessionId"))
+    if ln_has_str(visited, sid.clone()) {
+        ln_warn("[session-controller] lineage cycle at " + sid + "; emitting as root")
+        return
+    }
+    visited.push(sid.clone())
+    out.arr_push(ln_copy_row_with_depth(s, depth))
+    var cidx = ln_find_str(child_keys, sid)
+    if cidx < 0 { return }
+    var kids = child_lists.get(cidx).share()
+    var kn = kids.arr_len()
+    var ki = 0
+    while ki < kn {
+        ln_walk(kids.arr_get(ki), depth + 1, child_keys, child_lists, visited, out.share())
+        ki = ki + 1
+    }
+}
+
+/// Summaries -> flat list with lineage indentation (`flattenLineage`).
+pub fn flatten_lineage(summaries JsVal) JsVal {
+    var by_id_keys = List<Str>.new()
+    var n = summaries.arr_len()
+    var i = 0
+    while i < n {
+        var s = summaries.arr_get(i)
+        var sid = ln_str(ln_gp(s, "sessionId"))
+        if !ln_has_str(by_id_keys, sid.clone()) {
+            by_id_keys.push(sid.move)
+        }
+        i = i + 1
+    }
+
+    var child_keys = List<Str>.new()
+    var child_lists = List<JsVal>.new()
+    var roots = JsVal.of_array()
+    i = 0
+    while i < n {
+        var s = summaries.arr_get(i)
+        var origin = ln_gp(s.share(), "origin")
+        var parent_v = ln_gp(s.share(), "parentSessionId")
+        var is_sub = origin.tag() == TAG_STR && origin.as_str() == "subagent"
+        var has_parent = parent_v.tag() != TAG_UNDEF && ln_has_str(by_id_keys, ln_str(parent_v.share()))
+        if is_sub && has_parent {
+            var pid = ln_str(parent_v)
+            var idx = ln_find_str(child_keys, pid.clone())
+            if idx < 0 {
+                var arr = JsVal.of_array()
+                arr.arr_push(s)
+                child_keys.push(pid.move)
+                child_lists.push(arr.move)
+            } else {
+                child_lists.get(idx).share().arr_push(s)
+            }
+        } else {
+            roots.arr_push(s)
+        }
+        i = i + 1
+    }
+
+    var out = JsVal.of_array()
+    var visited = List<Str>.new()
+    var rn = roots.arr_len()
+    var ri = 0
+    while ri < rn {
+        ln_walk(roots.arr_get(ri), 0, child_keys, child_lists, visited, out.share())
+        ri = ri + 1
+    }
+    i = 0
+    while i < n {
+        var s = summaries.arr_get(i)
+        var sid = ln_str(ln_gp(s.share(), "sessionId"))
+        if !ln_has_str(visited, sid) {
+            ln_walk(s, 0, child_keys, child_lists, visited, out.share())
+        }
+        i = i + 1
+    }
+    return out
+}

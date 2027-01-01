@@ -1,0 +1,157 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/ordered-baseline` mirrored from
+// `packages/api/session-controller/src/client/ordered-baseline.ts`
+// (blob b7fdcd545edb379af1abbb93bd10f99fa1469d7e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.misc.js_same_value_zero
+use cordis.index.proxy_apply
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn ob_call_1(f JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, JsVal.of_undefined(), a)
+}
+
+fn ob_arr_len(arr JsVal) int {
+    return arr.arr_len()
+}
+
+fn ob_is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_NEG_ZERO || t == TAG_FLOAT
+}
+
+fn ob_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn ob_strict_eq(a JsVal, b JsVal) bool {
+    if a.is_nan() || b.is_nan() {
+        return false
+    }
+    if ob_is_num(a.share()) && ob_is_num(b.share()) {
+        var fa = ob_num_f64(a)
+        var fb = ob_num_f64(b)
+        // NaN !== NaN, +0 === -0
+        if fa != fa || fb != fb { return false }
+        return fa == fb
+    }
+    return js_same_value_zero(a, b)
+}
+
+fn ob_map_find(keys List<JsVal>, key JsVal) int {
+    var i = 0
+    while i < keys.len() {
+        if js_same_value_zero(keys.get(i).share(), key.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Merge an authoritative baseline without moving identities already visible to the client (`mergeOrderedBaseline`).
+pub fn merge_ordered_baseline(current JsVal, baseline JsVal, key_of JsVal) JsVal {
+    var map_keys = List<JsVal>.new()
+    var map_vals = List<JsVal>.new()
+    var base_len = ob_arr_len(baseline.share())
+    var bi = 0
+    while bi < base_len {
+        var bv = baseline.arr_get(bi)
+        var bk = ob_call_1(key_of.share(), bv.share())
+        var idx = ob_map_find(map_keys, bk.share())
+        if idx >= 0 {
+            map_vals.set(idx, bv.move)
+        } else {
+            map_keys.push(bk.move)
+            map_vals.push(bv.move)
+        }
+        bi = bi + 1
+    }
+
+    var merged_items = List<JsVal>.new()
+    var merged_keys = List<JsVal>.new()
+    var cur_len = ob_arr_len(current.share())
+    var ci = 0
+    while ci < cur_len {
+        var cv = current.arr_get(ci)
+        var ck = ob_call_1(key_of.share(), cv)
+        var midx = ob_map_find(map_keys, ck)
+        if midx >= 0 {
+            var mv = map_vals.get(midx).share()
+            if mv.tag() != TAG_UNDEF {
+                var mk = ob_call_1(key_of.share(), mv.share())
+                merged_items.push(mv.move)
+                if ob_map_find(merged_keys, mk.share()) < 0 {
+                    merged_keys.push(mk.move)
+                }
+            }
+        }
+        ci = ci + 1
+    }
+
+    var index = 0
+    while index < base_len {
+        var value = baseline.arr_get(index)
+        if value.tag() != TAG_UNDEF {
+            var vk = ob_call_1(key_of.share(), value.share())
+            if ob_map_find(merged_keys, vk.share()) < 0 {
+                var insertion = merged_items.len()
+                var following = index + 1
+                while following < base_len {
+                    var candidate = baseline.arr_get(following)
+                    if candidate.tag() != TAG_UNDEF {
+                        var cand_k = ob_call_1(key_of.share(), candidate)
+                        var known = -1
+                        var mi = 0
+                        while mi < merged_items.len() {
+                            var item_k = ob_call_1(key_of.share(), merged_items.get(mi).share())
+                            if ob_strict_eq(item_k, cand_k.share()) {
+                                known = mi
+                                break
+                            }
+                            mi = mi + 1
+                        }
+                        if known != -1 {
+                            insertion = known
+                            break
+                        }
+                    }
+                    following = following + 1
+                }
+                // splice(insertion, 0, value)
+                var next_items = List<JsVal>.new()
+                var pi = 0
+                while pi < insertion {
+                    next_items.push(merged_items.get(pi).share())
+                    pi = pi + 1
+                }
+                next_items.push(value.move)
+                while pi < merged_items.len() {
+                    next_items.push(merged_items.get(pi).share())
+                    pi = pi + 1
+                }
+                merged_items = next_items
+                merged_keys.push(vk.move)
+            }
+        }
+        index = index + 1
+    }
+
+    var out = JsVal.of_array()
+    var oi = 0
+    while oi < merged_items.len() {
+        out.arr_push(merged_items.get(oi).share())
+        oi = oi + 1
+    }
+    return out
+}

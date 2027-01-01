@@ -1,0 +1,98 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/session-wire-event` mirrored from
+// `packages/api/session-controller/src/client/session-wire-event.ts`
+// (blob 59d6ef5b934f849381b12518b90a5bf4adb0cbd5) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_session.surface.validate_session_event_data
+use dsh_session.surface.validate_surface_metadata
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn swe_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at assertSessionWireEvent (<native>:1:1)")
+}
+
+fn swe_gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn swe_is_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return true }
+    if v.tag() == TAG_NEG_ZERO { return true }
+    if v.is_finite_number() {
+        var f = v.as_f64()
+        if f >= -MAX_SAFE_INT_F64 && f <= MAX_SAFE_INT_F64 {
+            var k i64 = f.to(i64)
+            return k.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn swe_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_NEG_ZERO { return 0.0d }
+    if v.is_finite_number() { return v.as_f64() }
+    return 0.0d
+}
+
+fn swe_is_allowed_key(k Str) bool {
+    if k == "type" { return true }
+    if k == "seq" { return true }
+    if k == "time" { return true }
+    if k == "data" { return true }
+    if k == "ignorable" { return true }
+    if k == "surfaceOp" { return true }
+    if k == "sourceEventSeqs" { return true }
+    return false
+}
+
+/// Reject non-current event envelopes without stripping or normalizing wire fields (`assertSessionWireEvent`).
+pub fn assert_session_wire_event(value JsVal) void {
+    var subject = "session wire event"
+    var t = value.tag()
+    if (t != TAG_OBJECT && t != TAG_FUNC) || t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        throw_js_val(swe_err(subject + " must be an object"))
+    }
+    var keys = value.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if !swe_is_allowed_key(k.clone()) {
+            throw_js_val(swe_err(subject + " has unexpected field " + k))
+        }
+        i = i + 1
+    }
+    var type_v = swe_gp(value.share(), "type")
+    var seq_v = swe_gp(value.share(), "seq")
+    var time_v = swe_gp(value.share(), "time")
+    var has_data = value.has_own(JsKey.str("data"))
+    var data_v = JsVal.of_undefined()
+    if has_data {
+        data_v = swe_gp(value.share(), "data")
+    }
+    var has_ign = value.has_own(JsKey.str("ignorable"))
+    var ign_ok = true
+    if has_ign {
+        var ign_v = swe_gp(value.share(), "ignorable")
+        ign_ok = ign_v.tag() == TAG_BOOL && ign_v.as_bool()
+    }
+    if type_v.tag() != TAG_STR || !swe_is_safe_int(seq_v.share()) || swe_num_f64(seq_v.share()) < 0.0d || seq_v.tag() == TAG_NEG_ZERO || !swe_is_safe_int(time_v) || !has_data || data_v.tag() == TAG_UNDEF || !ign_ok {
+        throw_js_val(swe_err(subject + " has an invalid envelope"))
+    }
+    var _sm = validate_surface_metadata(value.share())
+    validate_session_event_data(value, subject)
+}

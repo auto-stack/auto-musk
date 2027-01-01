@@ -1,0 +1,355 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/contract/events` mirrored from
+// `packages/api/session-controller/src/client/contract/events.ts`
+// (blob bc825f08fd5c84309b1483c27d0565991d4b8d8b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_client_store.index.notify_subscribers
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+pub type AssistantLiveChunkEvent { pub raw JsVal }
+pub type SessionEventLike { pub raw JsVal }
+pub type SessionEventLikeEntry { pub raw JsVal }
+pub type SessionLiveEventEntry { pub raw JsVal }
+pub type SessionAssistantSettlementEntry { pub raw JsVal }
+pub type SessionTransientEventEntry { pub raw JsVal }
+pub type SessionEventChange { pub raw JsVal }
+pub type SessionEventWindow { pub raw JsVal }
+pub type SessionEventSource { pub raw JsVal }
+
+/// Session-owned event feed; every accepted window mutation publishes synchronously (`MutableSessionEventSource`).
+pub type MutableSessionEventSource {
+    pub raw JsVal
+}
+
+fn ev_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ev_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ev_bool(v JsVal) bool {
+    return v.tag() == 2 && v.as_bool()
+}
+
+fn ev_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ev_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn ev_leaf(entries JsVal) JsVal {
+    var node = JsVal.of_object()
+    node.set_str("kind", JsVal.of_str("leaf"))
+    node.set_str("entries", entries.share())
+    node.set_str("length", JsVal.of_int(entries.arr_len()))
+    return node
+}
+
+fn ev_concat(left JsVal, right JsVal) JsVal {
+    var len = ev_gp(left.share(), "length").as_int() + ev_gp(right.share(), "length").as_int()
+    var node = JsVal.of_object()
+    node.set_str("kind", JsVal.of_str("concat"))
+    node.set_str("left", left)
+    node.set_str("right", right)
+    node.set_str("length", JsVal.of_int(len))
+    return node
+}
+
+fn ev_materialize(node JsVal) JsVal {
+    if ev_str(ev_gp(node.share(), "kind")) == "leaf" {
+        return ev_gp(node, "entries")
+    }
+    var out = JsVal.of_array()
+    var pending = List<JsVal>.new()
+    pending.push(node.move)
+    while pending.len() > 0 {
+        var last_idx = pending.len() - 1
+        var current = pending.get(last_idx).share()
+        var _pop = pending.pop()
+        if ev_str(ev_gp(current.share(), "kind")) == "concat" {
+            pending.push(ev_gp(current.share(), "right"))
+            pending.push(ev_gp(current, "left"))
+        } else {
+            var entries = ev_gp(current, "entries")
+            var n = entries.arr_len()
+            var i = 0
+            while i < n {
+                out.arr_push(entries.arr_get(i))
+                i = i + 1
+            }
+        }
+    }
+    return out
+}
+
+type EvSnapHandler as JsProxyHandler {
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, _receiver JsVal) JsVal {
+        if !prop.is_sym() && prop.str_key == "entries" {
+            var cached = ev_gp(target.share(), "entries")
+            if cached.tag() == TAG_UNDEF {
+                var node = ev_gp(.state.share(), "node")
+                var mat = ev_materialize(node)
+                target.set_str("entries", mat.share())
+                return mat
+            }
+            return cached
+        }
+        return target.get_prop(prop)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, _receiver JsVal) bool {
+        target.set_prop(prop, value)
+        return true
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if !prop.is_sym() && prop.str_key == "entries" {
+            return true
+        }
+        return target.has_prop(prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = EvSnapHandler { state: .state.share() }
+        return h
+    }
+}
+
+fn ev_window_snapshot(node JsVal, has_more bool, revision int, change JsVal) JsVal {
+    var target = JsVal.of_object()
+    target.set_str("entries", JsVal.of_undefined())
+    target.set_str("hasMore", JsVal.of_bool(has_more))
+    target.set_str("revision", JsVal.of_int(revision))
+    target.set_str("change", change)
+    var st = JsVal.of_object()
+    st.set_str("node", node)
+    var h JsProxyHandler = EvSnapHandler { state: st }
+    return create_proxy(target, h)
+}
+
+fn ev_listeners_index(listeners JsVal, target JsVal) int {
+    var n = listeners.arr_len()
+    var i = 0
+    while i < n {
+        if listeners.arr_get(i).same_ref(target.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ev_remove_listener(listeners JsVal, target JsVal) void {
+    var idx = ev_listeners_index(listeners.share(), target)
+    if idx < 0 { return }
+    listeners.arr_splice_remove_one(idx)
+}
+
+fn ev_publish(st JsVal, has_more bool, change JsVal) void {
+    var prev = ev_gp(st.share(), "snapshot")
+    var rev = ev_gp(prev, "revision").as_int() + 1
+    var win = ev_gp(st.share(), "window")
+    st.set_str("snapshot", ev_window_snapshot(win, has_more, rev, change))
+    var listeners = ev_gp(st, "listeners")
+    notify_subscribers(listeners, "[session-controller] event feed", List<JsVal>.new())
+}
+
+fn ev_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "getSnapshot" {
+        return ev_gp(st, "snapshot")
+    }
+    if op == "subscribe" {
+        var listener = ev_arg(args, 0)
+        var listeners = ev_gp(st.share(), "listeners")
+        if ev_listeners_index(listeners.share(), listener.share()) < 0 {
+            listeners.arr_push(listener.share())
+        }
+        var ust = JsVal.of_object()
+        ust.set_str("listeners", listeners)
+        ust.set_str("listener", listener)
+        return ev_mk_cb("unsubscribe", ust)
+    }
+    if op == "unsubscribe" {
+        var listeners = ev_gp(st.share(), "listeners")
+        var listener = ev_gp(st, "listener")
+        ev_remove_listener(listeners, listener)
+        return JsVal.of_undefined()
+    }
+    if op == "replace" {
+        var entries = ev_arg(args, 0)
+        var has_more = ev_bool(ev_arg(args, 1))
+        st.set_str("window", ev_leaf(entries.share()))
+        var change = JsVal.of_object()
+        change.set_str("kind", JsVal.of_str("replace"))
+        change.set_str("entries", entries)
+        ev_publish(st, has_more, change)
+        return JsVal.of_undefined()
+    }
+    if op == "prepend" {
+        var entries = ev_arg(args, 0)
+        var has_more = ev_bool(ev_arg(args, 1))
+        var cur = ev_gp(st.share(), "window")
+        st.set_str("window", ev_concat(ev_leaf(entries.share()), cur))
+        var change = JsVal.of_object()
+        change.set_str("kind", JsVal.of_str("prepend"))
+        change.set_str("entries", entries)
+        ev_publish(st, has_more, change)
+        return JsVal.of_undefined()
+    }
+    if op == "append" {
+        var entry = ev_arg(args, 0)
+        var entries = JsVal.of_array()
+        entries.arr_push(entry)
+        var cur = ev_gp(st.share(), "window")
+        st.set_str("window", ev_concat(cur, ev_leaf(entries.share())))
+        var snap = ev_gp(st.share(), "snapshot")
+        var has_more = ev_bool(ev_gp(snap, "hasMore"))
+        var change = JsVal.of_object()
+        change.set_str("kind", JsVal.of_str("append"))
+        change.set_str("entries", entries)
+        ev_publish(st, has_more, change)
+        return JsVal.of_undefined()
+    }
+    if op == "settleAssistant" {
+        var attempt_id = ev_arg(args, 0)
+        var entry = ev_arg(args, 1)
+        var mat = ev_materialize(ev_gp(st.share(), "window"))
+        var filtered = JsVal.of_array()
+        var n = mat.arr_len()
+        var i = 0
+        while i < n {
+            var cand = mat.arr_get(i)
+            var is_trans = ev_str(ev_gp(cand.share(), "type")) == "transient"
+            var match_id = false
+            if is_trans {
+                var ev = ev_gp(cand.share(), "event")
+                var dat = ev_gp(ev, "data")
+                var aid = ev_gp(dat, "attemptId")
+                match_id = ev_str(aid) == ev_str(attempt_id.share()) && aid.tag() == attempt_id.tag()
+            }
+            if !(is_trans && match_id) {
+                filtered.arr_push(cand)
+            }
+            i = i + 1
+        }
+        if entry.tag() != TAG_UNDEF {
+            var entry_seq = ev_num_f64(ev_gp(ev_gp(entry.share(), "event"), "seq"))
+            var ins = -1
+            var fn_len = filtered.arr_len()
+            var j = 0
+            while j < fn_len {
+                var c = filtered.arr_get(j)
+                var c_seq = ev_num_f64(ev_gp(ev_gp(c, "event"), "seq"))
+                if c_seq > entry_seq {
+                    ins = j
+                    break
+                }
+                j = j + 1
+            }
+            if ins < 0 {
+                filtered.arr_push(entry.share())
+            } else {
+                var spliced = JsVal.of_array()
+                var k = 0
+                while k < ins {
+                    spliced.arr_push(filtered.arr_get(k))
+                    k = k + 1
+                }
+                spliced.arr_push(entry.share())
+                while k < fn_len {
+                    spliced.arr_push(filtered.arr_get(k))
+                    k = k + 1
+                }
+                filtered = spliced
+            }
+        }
+        st.set_str("window", ev_leaf(filtered))
+        var snap = ev_gp(st.share(), "snapshot")
+        var has_more = ev_bool(ev_gp(snap, "hasMore"))
+        var change = JsVal.of_object()
+        change.set_str("kind", JsVal.of_str("settle-assistant"))
+        change.set_str("attemptId", attempt_id)
+        if entry.tag() != TAG_UNDEF {
+            change.set_str("entry", entry)
+        }
+        ev_publish(st, has_more, change)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type EvCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ev_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EvCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ev_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), EvCb { op: op, st: st })
+}
+
+/// Construct a `MutableSessionEventSource` JS object.
+pub fn create_mutable_session_event_source() JsVal {
+    var empty = JsVal.of_array()
+    var win = ev_leaf(empty.share())
+    var init_change = JsVal.of_object()
+    init_change.set_str("kind", JsVal.of_str("replace"))
+    init_change.set_str("entries", empty)
+    var st = JsVal.of_object()
+    st.set_str("listeners", JsVal.of_array())
+    st.set_str("window", win.share())
+    st.set_str("snapshot", ev_window_snapshot(win, false, 0, init_change))
+
+    var obj = JsVal.of_object()
+    obj.set_str("getSnapshot", ev_mk_cb("getSnapshot", st.share()))
+    obj.set_str("subscribe", ev_mk_cb("subscribe", st.share()))
+    obj.set_str("replace", ev_mk_cb("replace", st.share()))
+    obj.set_str("prepend", ev_mk_cb("prepend", st.share()))
+    obj.set_str("append", ev_mk_cb("append", st.share()))
+    obj.set_str("settleAssistant", ev_mk_cb("settleAssistant", st))
+    return obj
+}

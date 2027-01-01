@@ -1,0 +1,138 @@
+// Pure Auto `@deepseek-ai/dsh-api-session-controller/client/scope` mirrored from
+// `packages/api/session-controller/src/client/scope.ts`
+// (blob 3c9618d405423fe0940e6f6d71160a76308740bb) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.context_filter
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_UNDEF int = 0
+const FN_REGULAR int = 0
+
+/// Client Cordis Context carrying one Agent identity and its scoped Remote namespaces (`AgentContext`).
+pub type AgentContext {
+    pub raw JsVal
+}
+
+/// A minted Agent scope and its disposal boundary (`AgentScopeHandle`).
+pub type AgentScopeHandle {
+    pub ctx AgentContext
+    pub fiber JsVal
+}
+
+var _k_scope_box List<JsVal> = List<JsVal>.new()
+var _agent_scope_fn_box List<JsVal> = List<JsVal>.new()
+
+fn sc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn get_k_scope() JsSymbol {
+    if _k_scope_box.len() == 0 {
+        _k_scope_box.push(JsVal.of_symbol(JsSymbol.unique("dsh.client.scope")))
+    }
+    return _k_scope_box.get(0).share().as_sym()
+}
+
+fn sc_scope_identity_raw(ctx JsVal) JsVal {
+    if is_nullable(ctx.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(ctx.share(), JsKey.sym(get_k_scope()), ctx)
+}
+
+fn sc_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "agent_scope" {
+        return JsVal.of_undefined()
+    }
+    if op == "filter" {
+        var listener_ctx = sc_arg(args, 0)
+        var tag = sc_scope_identity_raw(listener_ctx)
+        if tag.tag() == TAG_UNDEF {
+            return JsVal.of_bool(true)
+        }
+        return JsVal.of_bool(tag.same_ref(st))
+    }
+    return JsVal.of_undefined()
+}
+
+type ScopeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ScopeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), ScopeCb { op: op, st: st })
+}
+
+fn get_agent_scope_fn() JsVal {
+    if _agent_scope_fn_box.len() == 0 {
+        _agent_scope_fn_box.push(sc_mk_cb("agent_scope", JsVal.of_undefined()))
+    }
+    return _agent_scope_fn_box.get(0).share()
+}
+
+/// Mint an Agent scope under `ctx` (`createScope`).
+pub fn create_scope(ctx JsVal, key JsVal) JsVal {
+    var plugin_fn = sc_gp(ctx.share(), "plugin")
+    var p_args = List<JsVal>.new()
+    p_args.push(get_agent_scope_fn())
+    var fiber = proxy_apply(plugin_fn, ctx, p_args)
+
+    var identity = JsVal.of_object()
+    identity.set_str("sessionId", key)
+
+    var meta = JsVal.of_object()
+    meta.set_prop(JsKey.sym(get_k_scope()), identity.share())
+    meta.set_prop(JsKey.sym(context_filter()), sc_mk_cb("filter", identity))
+
+    var fctx = sc_gp(fiber.share(), "ctx")
+    var extend_fn = sc_gp(fctx.share(), "extend")
+    var e_args = List<JsVal>.new()
+    e_args.push(meta.move)
+    var scoped = proxy_apply(extend_fn, fctx, e_args)
+
+    var out = JsVal.of_object()
+    out.set_str("fiber", fiber)
+    out.set_str("ctx", scoped)
+    return out
+}
+
+/// Read the exact generation identity inherited by a Client Context (`scopeIdentityOf`).
+pub fn scope_identity_of(ctx JsVal) JsVal {
+    return sc_scope_identity_raw(ctx)
+}
+
+/// Read the nearest agent tag inherited by a context (`scopeOf`).
+pub fn scope_of(ctx JsVal) JsVal {
+    var identity = sc_scope_identity_raw(ctx)
+    if is_nullable(identity.share()) {
+        return JsVal.of_undefined()
+    }
+    return sc_gp(identity, "sessionId")
+}
