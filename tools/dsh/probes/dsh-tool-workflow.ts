@@ -4,7 +4,7 @@ function emit(obj: Record<string, unknown>): void {
   console.log(`TRACE|${JSON.stringify(obj)}`)
 }
 
-function makeHarness(cfg: Record<string, unknown>, runId: string, resultObj: any, withJobs: boolean) {
+function makeHarness(cfg: Record<string, unknown>, runId: string, resultObj: any, withJobs: boolean, resultPromise?: Promise<any>) {
   const listeners = new Map<string, Array<(...args: any[]) => any>>()
   const warnings: string[] = []
   const sections: any[] = []
@@ -58,7 +58,7 @@ function makeHarness(cfg: Record<string, unknown>, runId: string, resultObj: any
         return {
           id: runId,
           meta: opts.meta,
-          result: Promise.resolve(resultObj),
+          result: resultPromise ?? Promise.resolve(resultObj),
           cancel() {},
           async dispose() {},
         }
@@ -215,7 +215,9 @@ async function main() {
       signal: makeSig(),
     }))
 
-    const h = makeHarness({}, 'run-bg', rBg, true)
+    let resolveBg!: (v: any) => void
+    const bgPromise = new Promise<any>((res) => { resolveBg = res })
+    const h = makeHarness({}, 'run-bg', undefined, true, bgPromise)
     const tool = h.tools.workflow
     const bgVal = await tool.execute(makeCallArgs('demo-bg', true), {
       agent: makeAgent(h.sessionEvents, false),
@@ -225,6 +227,7 @@ async function main() {
     })
     h.emit('workflow/phase', { id: 'run-bg' }, 'Scan')
     h.emit('workflow/log', { id: 'run-bg' }, 'hi')
+    resolveBg(rBg)
     const doneVal = await h.getJobHandle().done
 
     emit({
