@@ -1,0 +1,297 @@
+// Differential Auto test for PLAN-270 (`@deepseek-ai/dsh-harness-dev-context`).
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use dsh_harness_dev_context.index.HARNESS_SOURCE
+use dsh_harness_dev_context.index.HARNESS_SOURCE_PROMPT
+use dsh_harness_dev_context.index.LEGACY_PROMPT
+use dsh_harness_dev_context.index.LEGACY_SOURCE_PREFIX
+use dsh_harness_dev_context.index.LEGACY_SOURCE_SUFFIX
+use dsh_harness_dev_context.index.LEGACY_WEB_PREFIX
+use dsh_harness_dev_context.index.LEGACY_WEB_SUFFIX
+use dsh_harness_dev_context.index.PLUGIN_NAME
+use dsh_harness_dev_context.index.WEB_SURFACE
+use dsh_harness_dev_context.index.WEB_SURFACE_PROMPT
+use dsh_harness_dev_context.index.apply_plugin
+use dsh_harness_dev_context.index.inject_services
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    return obj.get_str(key)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn t_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn t_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn t_trace(obj JsVal) {
+    print("TRACE|" + js_json_stringify(obj))
+}
+
+fn t_pass(name Str) {
+    print("CASE_PASS|" + name)
+}
+
+fn fake_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "proj_register" {
+        var opts = t_arg(args, 0)
+        st.set_str("proj_opts", opts.share())
+        var init_fn = t_gp(opts.share(), "init")
+        st.set_str("proj_state", t_call_0(init_fn, JsVal.of_undefined()))
+        var h = JsVal.of_object()
+        h.set_str("stateOf", register_js_function("stateOf", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "proj_state_of", st: st.share() }))
+        h.set_str("dispose", register_js_function("pdisp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "inc_dispose", st: st.share() }))
+        return h
+    }
+    if op == "proj_state_of" {
+        return t_gp(st, "proj_state")
+    }
+    if op == "sec_order" {
+        var k = t_arg(args, 0).as_str()
+        if k == "HARNESS_SOURCE" { return JsVal.of_int(10) }
+        return JsVal.of_int(20)
+    }
+    if op == "ctx_order" {
+        var k = t_arg(args, 0).as_str()
+        if k == "HARNESS_SOURCE" { return JsVal.of_int(11) }
+        return JsVal.of_int(21)
+    }
+    if op == "add_section" {
+        var secs = t_gp(st.share(), "sections")
+        secs.arr_push(t_arg(args, 0))
+        return register_js_function("sdisp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "inc_dispose", st: st })
+    }
+    if op == "add_context" {
+        var ctxs = t_gp(st.share(), "contexts")
+        ctxs.arr_push(t_arg(args, 0))
+        return register_js_function("cdisp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "inc_dispose", st: st })
+    }
+    if op == "inc_dispose" {
+        var cur = t_gp(st.share(), "disposed").as_int()
+        st.set_str("disposed", JsVal.of_int(cur + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "get_url" {
+        var port = t_gp(st, "port").as_int()
+        return JsVal.of_str("http://127.0.0.1:" + js_number_to_string(port.to(f64)))
+    }
+    return JsVal.of_undefined()
+}
+
+type FakeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return fake_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FakeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_ctx(port int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("port", JsVal.of_int(port))
+    st.set_str("disposed", JsVal.of_int(0))
+    st.set_str("sections", JsVal.of_array())
+    st.set_str("contexts", JsVal.of_array())
+
+    var proj = JsVal.of_object()
+    proj.set_str("register", register_js_function("reg", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "proj_register", st: st.share() }))
+
+    var sp = JsVal.of_object()
+    sp.set_str("getSectionOrder", register_js_function("gso", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "sec_order", st: st.share() }))
+    sp.set_str("getContextOrder", register_js_function("gco", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "ctx_order", st: st.share() }))
+    sp.set_str("section", register_js_function("sec", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "add_section", st: st.share() }))
+    sp.set_str("context", register_js_function("ctx", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "add_context", st: st.share() }))
+
+    var web = JsVal.of_object()
+    web.set_str("getAdvertisedUrl", register_js_function("url", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "get_url", st: st.share() }))
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("sessionProjections", proj)
+    ctx.set_str("systemPrompt", sp)
+    ctx.set_str("webApp", web)
+
+    var bundle = JsVal.of_object()
+    bundle.set_str("ctx", ctx)
+    bundle.set_str("st", st)
+    return bundle
+}
+
+fn make_sys_event(text Str) JsVal {
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+    var msg = JsVal.of_object()
+    msg.set_str("content", content)
+    var data = JsVal.of_object()
+    data.set_str("message", msg)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("system/message"))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn eval_text(entry JsVal, asm_ctx JsVal) Str {
+    var t = t_gp(entry, "text")
+    if t.tag() == TAG_FUNC {
+        return t_call_1(t, JsVal.of_undefined(), asm_ctx).as_str()
+    }
+    return t.as_str()
+}
+
+fn make_asm_ctx() JsVal {
+    var o = JsVal.of_object()
+    var ag = JsVal.of_object()
+    ag.set_str("session", JsVal.of_object())
+    o.set_str("agent", ag)
+    return o
+}
+
+fn case_1_fresh_registrations() {
+    var b = make_ctx(4567)
+    var ctx = t_gp(b.share(), "ctx")
+    var st = t_gp(b, "st")
+    var disp = apply_plugin(ctx, "/repo/dsh")
+    var secs = t_gp(st.share(), "sections")
+    var ctxs = t_gp(st.share(), "contexts")
+    var inj = inject_services()
+    var proj_opts = t_gp(st.share(), "proj_opts")
+    var asm = make_asm_ctx()
+
+    var s0_text = eval_text(secs.arr_get(0), asm.share())
+    var s1_text = eval_text(secs.arr_get(1), asm.share())
+    var c0_text = eval_text(ctxs.arr_get(0), asm.share())
+    var c1_text = eval_text(ctxs.arr_get(1), asm.share())
+    st.set_str("port", JsVal.of_int(4568))
+    var c1_updated = eval_text(ctxs.arr_get(1), asm)
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_fresh_registrations"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("fresh_registrations"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("injectCount", JsVal.of_int(inj.len()))
+    tr.set_str("projKey", t_gp(proj_opts, "key"))
+    tr.set_str("s0Name", t_gp(secs.arr_get(0), "name"))
+    tr.set_str("s1Name", t_gp(secs.arr_get(1), "name"))
+    tr.set_str("s0Matches", JsVal.of_bool(s0_text == HARNESS_SOURCE_PROMPT))
+    tr.set_str("s1Matches", JsVal.of_bool(s1_text == WEB_SURFACE_PROMPT))
+    tr.set_str("s0Len", JsVal.of_int(s0_text.len()))
+    tr.set_str("s1Len", JsVal.of_int(s1_text.len()))
+    tr.set_str("c0MatchesRoot", JsVal.of_bool(c0_text == "Current DeepSeek Harness implementation checkout: \"/repo/dsh\"."))
+    tr.set_str("c1Text", JsVal.of_str(c1_text))
+    tr.set_str("c1Updated", JsVal.of_str(c1_updated))
+    tr.set_str("secCount", JsVal.of_int(secs.arr_len()))
+    tr.set_str("ctxCount", JsVal.of_int(ctxs.arr_len()))
+    var _d = t_call_0(disp, JsVal.of_undefined())
+    t_trace(tr)
+    t_pass("case_1_fresh_registrations")
+}
+
+fn case_2_legacy_projection_fold() {
+    var b = make_ctx(4567)
+    var ctx = t_gp(b.share(), "ctx")
+    var st = t_gp(b, "st")
+    var disp = apply_plugin(ctx, "/repo/dsh")
+    var proj_opts = t_gp(st.share(), "proj_opts")
+    var fold_fn = t_gp(proj_opts, "apply")
+    var init_fn = t_gp(proj_opts, "init")
+    var cur = t_call_0(init_fn, JsVal.of_undefined())
+
+    var legacy_src = LEGACY_SOURCE_PREFIX + "/old/checkout/" + LEGACY_SOURCE_SUFFIX
+    var legacy_web = LEGACY_WEB_PREFIX + "http://127.0.0.1:3100" + LEGACY_WEB_SUFFIX
+    var ev1 = make_sys_event("Intro\n\n" + legacy_src + "\n\n" + legacy_web)
+    cur = t_call_2(fold_fn.share(), JsVal.of_undefined(), cur, ev1)
+    st.set_str("proj_state", cur.share())
+
+    var secs = t_gp(st.share(), "sections")
+    var asm = make_asm_ctx()
+    var s0_after = eval_text(secs.arr_get(0), asm.share())
+    var s1_after = eval_text(secs.arr_get(1), asm.share())
+
+    // Empty prompt consolidation preserves previous admitted paragraphs
+    var ev_empty = make_sys_event("")
+    var cur_empty = t_call_2(fold_fn.share(), JsVal.of_undefined(), cur.share(), ev_empty)
+    st.set_str("proj_state", cur_empty.share())
+    var s0_kept = eval_text(secs.arr_get(0), asm.share())
+
+    // Broken across lines does not match legacy paragraph
+    var broken_src = LEGACY_SOURCE_PREFIX + "/old/\ncheckout/" + LEGACY_SOURCE_SUFFIX
+    var ev_broken = make_sys_event(broken_src)
+    var cur_broken = t_call_2(fold_fn, JsVal.of_undefined(), cur_empty, ev_broken)
+    st.set_str("proj_state", cur_broken)
+    var s0_broken = eval_text(secs.arr_get(0), asm)
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_legacy_projection_fold"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("legacy_projection_fold"))
+    tr.set_str("s0IsLegacy", JsVal.of_bool(s0_after == legacy_src))
+    tr.set_str("s1IsLegacy", JsVal.of_bool(s1_after == legacy_web))
+    tr.set_str("s0KeptAfterEmpty", JsVal.of_bool(s0_kept == legacy_src))
+    tr.set_str("s0ReplacedOnBroken", JsVal.of_bool(s0_broken == HARNESS_SOURCE_PROMPT))
+    var _d = t_call_0(disp, JsVal.of_undefined())
+    t_trace(tr)
+    t_pass("case_2_legacy_projection_fold")
+}
+
+fn case_3_dispose_idempotent() {
+    var b = make_ctx(4567)
+    var ctx = t_gp(b.share(), "ctx")
+    var st = t_gp(b, "st")
+    var disp = apply_plugin(ctx, "/repo/dsh")
+    var d1 = t_gp(st.share(), "disposed").as_int()
+    var _a = t_call_0(disp.share(), JsVal.of_undefined())
+    var d2 = t_gp(st.share(), "disposed").as_int()
+    var _c = t_call_0(disp, JsVal.of_undefined())
+    var d3 = t_gp(st, "disposed").as_int()
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_dispose_idempotent"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("dispose_idempotent"))
+    tr.set_str("before", JsVal.of_int(d1))
+    tr.set_str("afterFirst", JsVal.of_int(d2))
+    tr.set_str("afterSecond", JsVal.of_int(d3))
+    t_trace(tr)
+    t_pass("case_3_dispose_idempotent")
+}
+
+fn main() {
+    case_1_fresh_registrations()
+    case_2_legacy_projection_fold()
+    case_3_dispose_idempotent()
+    print("ALL_SPEC_PASS|3")
+}
