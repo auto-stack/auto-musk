@@ -1,0 +1,597 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/client/rpc` mirrored from
+// `packages/client/connection/src/client/rpc.ts`
+// (blob c5d5c9b39460f40d6454766ceba759f558418fe0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use rpc.rpc_id
+use client.random_uuid.random_uuid
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+var _crpc_fetch_box List<JsVal> = List<JsVal>.new()
+
+/// Optional seam mirroring `globalThis.fetch` for non-browser tests.
+pub fn set_default_rpc_fetch(fetch_fn JsVal) void {
+    _crpc_fetch_box = List<JsVal>.new()
+    if !is_nullable(fetch_fn.share()) && fetch_fn.tag() == TAG_FUNC {
+        _crpc_fetch_box.push(fetch_fn.move)
+    }
+}
+
+fn cr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cr_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cr_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn cr_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cr_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cr_call_4(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cr_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT {
+        return false
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn cr_is_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn cr_throw_err(msg Str, kind Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), kind + ": " + msg))
+}
+
+fn cr_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn cr_trim_ws(s Str) Str {
+    var start = 0
+    var end = s.len()
+    while start < end {
+        var cp = s.char_at(start).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        var cp = s.char_at(end - 1).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn cr_media_type(ct Str) Str {
+    var semi = -1
+    var i = 0
+    while i < ct.len() {
+        if ct.char_at(i).to_codepoint() == 59 {
+            semi = i
+            break
+        }
+        i = i + 1
+    }
+    var head = ct
+    if semi >= 0 {
+        head = ct.slice(0, semi).to(Str)
+    }
+    return cr_to_lower(cr_trim_ws(head))
+}
+
+fn cr_is_channel_char(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 46 || cp == 95 || cp == 126 || cp == 45
+}
+
+fn cr_is_seg_char(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 95 || cp == 36 || cp == 46 || cp == 45
+}
+
+fn cr_is_valid_channel(channel Str) bool {
+    if channel.len() < 2 { return false }
+    if channel.char_at(0).to_codepoint() != 47 { return false }
+    var i = 1
+    while i < channel.len() {
+        if !cr_is_channel_char(channel.char_at(i).to_codepoint()) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn cr_is_valid_endpoint(endpoint Str) bool {
+    if endpoint.len() == 0 { return false }
+    var i = 0
+    var n = endpoint.len()
+    while i <= n {
+        var j = i
+        while j < n && endpoint.char_at(j).to_codepoint() != 47 {
+            if !cr_is_seg_char(endpoint.char_at(j).to_codepoint()) {
+                return false
+            }
+            j = j + 1
+        }
+        var seg = endpoint.slice(i, j).to(Str)
+        if seg.len() == 0 || seg == "." || seg == ".." {
+            return false
+        }
+        if j == n { break }
+        i = j + 1
+    }
+    return true
+}
+
+fn cr_assert_target(channel Str, endpoint Str) void {
+    if !cr_is_valid_channel(channel.clone()) || !cr_is_valid_endpoint(endpoint.clone()) {
+        var msg = "connection: invalid RPC target " + js_json_stringify(JsVal.of_str(channel + "/" + endpoint))
+        cr_throw_err(msg, "Error")
+    }
+}
+
+fn cr_throw_if_aborted(signal JsVal) void {
+    if is_nullable(signal.share()) { return }
+    var ab = cr_gp(signal.share(), "aborted")
+    if ab.tag() == TAG_BOOL && ab.as_bool() {
+        var reason = cr_gp(signal, "reason")
+        if !is_nullable(reason.share()) {
+            throw_js_val(reason)
+        }
+        cr_throw_err("This operation was aborted", "AbortError")
+    }
+}
+
+fn cr_parse_connection_response(value JsVal) JsVal {
+    if !cr_is_record(value.share()) {
+        cr_throw_err("connection: invalid server-response envelope", "TypeError")
+    }
+    var tp = cr_gp(value.share(), "type")
+    var rid = cr_gp(value.share(), "rpcId")
+    if tp.tag() != TAG_STR || tp.as_str() != "server-response" || rid.tag() != TAG_STR {
+        cr_throw_err("connection: invalid server-response envelope", "TypeError")
+    }
+    var result = cr_gp(value, "result")
+    if !cr_is_record(result.share()) {
+        cr_throw_err("connection: invalid server-response result", "TypeError")
+    }
+    var ok_v = cr_gp(result.share(), "ok")
+    if ok_v.tag() == TAG_BOOL && ok_v.as_bool() {
+        var out_ok = JsVal.of_object()
+        out_ok.set_str("ok", JsVal.of_bool(true))
+        out_ok.set_str("value", cr_gp(result, "value"))
+        var env_ok = JsVal.of_object()
+        env_ok.set_str("rpcId", JsVal.of_str(rpc_id(rid.as_str())))
+        env_ok.set_str("result", out_ok)
+        return env_ok
+    }
+    if ok_v.tag() != TAG_BOOL || ok_v.as_bool() {
+        cr_throw_err("connection: invalid server-response result", "TypeError")
+    }
+    var err_o = cr_gp(result, "error")
+    if !cr_is_record(err_o.share()) {
+        cr_throw_err("connection: invalid server-response result", "TypeError")
+    }
+    var code_v = cr_gp(err_o.share(), "code")
+    var msg_v = cr_gp(err_o.share(), "message")
+    var det_v = cr_gp(err_o, "details")
+    if code_v.tag() != TAG_STR || msg_v.tag() != TAG_STR || !cr_is_record(det_v.share()) {
+        cr_throw_err("connection: invalid server-response failure", "TypeError")
+    }
+    var err_out = JsVal.of_object()
+    err_out.set_str("code", code_v)
+    err_out.set_str("message", msg_v)
+    err_out.set_str("details", det_v)
+    var out_fail = JsVal.of_object()
+    out_fail.set_str("ok", JsVal.of_bool(false))
+    out_fail.set_str("error", err_out)
+    var env_fail = JsVal.of_object()
+    env_fail.set_str("rpcId", JsVal.of_str(rpc_id(rid.as_str())))
+    env_fail.set_str("result", out_fail)
+    return env_fail
+}
+
+fn cr_finalize_response(full JsVal, rpc_id_s Str, endpoint Str, signal JsVal) JsVal {
+    cr_throw_if_aborted(signal)
+    var got_id = cr_gp(full.share(), "rpcId")
+    var got_s = ""
+    if got_id.tag() == TAG_STR { got_s = got_id.as_str() }
+    if got_s != rpc_id_s {
+        cr_throw_err("rpcId mismatch for " + endpoint + ": sent " + rpc_id_s + ", got " + got_s, "Error")
+    }
+    return cr_gp(full, "result")
+}
+
+fn cr_extract_fields(body JsVal) JsVal {
+    var fields = JsVal.of_object()
+    var raw_entries = cr_gp(body.share(), "_entries")
+    if raw_entries.tag() == TAG_ARRAY {
+        var i = 0
+        while i < raw_entries.arr_len() {
+            var pair = raw_entries.arr_get(i)
+            var fk = pair.arr_get(0).as_str()
+            if cr_has_own(fields.share(), fk.clone()) {
+                cr_throw_err("connection: invalid binary response fields", "TypeError")
+            }
+            fields.set_str(fk, pair.arr_get(1))
+            i = i + 1
+        }
+        return fields
+    }
+    var keys = body.own_enumerable_string_keys()
+    var j = 0
+    while j < keys.len() {
+        var k = keys.get(j).clone()
+        fields.set_str(k.clone(), cr_gp(body.share(), k))
+        j = j + 1
+    }
+    return fields
+}
+
+fn cr_blob_to_bytes_p(data JsVal) JsVal {
+    if data.tag() == TAG_ARRAY {
+        return promise_resolve(data)
+    }
+    if data.tag() == TAG_OBJECT {
+        var ab_fn = cr_gp(data.share(), "arrayBuffer")
+        if ab_fn.tag() == TAG_FUNC {
+            return cr_call_0(ab_fn, data)
+        }
+        var raw_b = cr_gp(data, "_bytes")
+        if raw_b.tag() == TAG_ARRAY {
+            return promise_resolve(raw_b)
+        }
+    }
+    cr_throw_err("connection: invalid binary response fields", "TypeError")
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn cr_apply_binary_attachments(env JsVal, full JsVal, fields JsVal) JsVal {
+    var res_o = cr_gp(full.share(), "result")
+    var ok_v = cr_gp(res_o.share(), "ok")
+    var atts = cr_gp(env, "attachments")
+    if ok_v.tag() != TAG_BOOL || !ok_v.as_bool() || atts.tag() != TAG_ARRAY || atts.arr_len() == 0 {
+        cr_throw_err("connection: invalid binary response result", "TypeError")
+    }
+    var root = JsVal.of_object()
+    root.set_str("value", cr_gp(res_o, "value"))
+    var chain = promise_resolve(JsVal.of_undefined())
+    var i = 0
+    while i < atts.arr_len() {
+        var att = atts.arr_get(i)
+        if !cr_is_record(att.share()) {
+            cr_throw_err("connection: invalid binary response attachment", "TypeError")
+        }
+        var codec = cr_gp(att.share(), "codec")
+        var part = cr_gp(att.share(), "part")
+        var path = cr_gp(att, "path")
+        if codec.tag() != TAG_STR || codec.as_str() != "bytes" || part.tag() != TAG_STR || path.tag() != TAG_ARRAY {
+            cr_throw_err("connection: invalid binary response attachment", "TypeError")
+        }
+        var part_s = part.as_str()
+        if !cr_has_own(fields.share(), part_s.clone()) {
+            cr_throw_err("connection: invalid binary response fields", "TypeError")
+        }
+        var data = cr_gp(fields.share(), part_s.clone())
+        var _del = fields.delete_own(JsKey.str(part_s))
+        var bytes_p = cr_blob_to_bytes_p(data)
+        var pst = JsVal.of_object()
+        pst.set_str("root", root.share())
+        pst.set_str("path", path)
+        chain = promise_then(chain, cr_mk_cb("bin_step_wait", bytes_p), JsVal.of_undefined())
+        chain = promise_then(chain, cr_mk_cb("bin_step_apply", pst), JsVal.of_undefined())
+        i = i + 1
+    }
+    var fst = JsVal.of_object()
+    fst.set_str("fields", fields)
+    fst.set_str("rpcId", cr_gp(full, "rpcId"))
+    fst.set_str("root", root)
+    return promise_then(chain, cr_mk_cb("bin_finish", fst), JsVal.of_undefined())
+}
+
+fn cr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CrCb { op: op, st: st })
+}
+
+fn cr_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "bin_step_wait" {
+        return st
+    }
+    if op == "bin_step_apply" {
+        var bytes_val = cr_arg(args, 0)
+        var root = cr_gp(st.share(), "root")
+        var path = cr_gp(st, "path")
+        var parent = root
+        var key_str = "value"
+        var key_idx = -1
+        var key_is_arr = false
+        var pi = 0
+        while pi < path.arr_len() {
+            var seg = path.arr_get(pi)
+            var cur = JsVal.of_undefined()
+            if key_is_arr {
+                cur = parent.arr_get(key_idx)
+            } else {
+                cur = cr_gp(parent, key_str)
+            }
+            if is_nullable(cur.share()) || (cur.tag() != TAG_OBJECT && cur.tag() != TAG_ARRAY) {
+                cr_throw_err("connection: invalid binary response path", "TypeError")
+            }
+            if cur.tag() == TAG_ARRAY {
+                if seg.tag() != TAG_INT && seg.tag() != TAG_FLOAT {
+                    cr_throw_err("connection: invalid binary response path", "TypeError")
+                }
+                var idx = 0
+                if seg.tag() == TAG_INT {
+                    idx = seg.as_int()
+                } else {
+                    var df = seg.as_f64()
+                    var tr = df.to(int)
+                    if tr.to(f64) != df {
+                        cr_throw_err("connection: invalid binary response path", "TypeError")
+                    }
+                    idx = tr
+                }
+                if idx < 0 || idx >= cur.arr_len() {
+                    cr_throw_err("connection: invalid binary response path", "TypeError")
+                }
+                parent = cur
+                key_idx = idx
+                key_is_arr = true
+            } else {
+                if seg.tag() != TAG_STR {
+                    cr_throw_err("connection: invalid binary response path", "TypeError")
+                }
+                var sk = seg.as_str()
+                if !cr_has_own(cur.share(), sk.clone()) {
+                    cr_throw_err("connection: invalid binary response path", "TypeError")
+                }
+                parent = cur
+                key_str = sk
+                key_is_arr = false
+            }
+            pi = pi + 1
+        }
+        var existing = JsVal.of_undefined()
+        if key_is_arr {
+            existing = parent.arr_get(key_idx)
+        } else {
+            existing = cr_gp(parent.share(), key_str.clone())
+        }
+        if existing.tag() != TAG_NULL {
+            cr_throw_err("connection: invalid binary response placeholder", "TypeError")
+        }
+        if key_is_arr {
+            parent.arr_set(key_idx, bytes_val)
+        } else {
+            var _d = define_data_descriptor(parent, JsKey.str(key_str), bytes_val, true, true, true)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "bin_finish" {
+        var fields = cr_gp(st.share(), "fields")
+        var rem = fields.own_enumerable_string_keys()
+        if rem.len() != 0 {
+            cr_throw_err("connection: invalid binary response fields", "TypeError")
+        }
+        var ok_res = JsVal.of_object()
+        ok_res.set_str("ok", JsVal.of_bool(true))
+        ok_res.set_str("value", cr_gp(cr_gp(st.share(), "root"), "value"))
+        var out = JsVal.of_object()
+        out.set_str("rpcId", cr_gp(st, "rpcId"))
+        out.set_str("result", ok_res)
+        return out
+    }
+    if op == "parse_form_data" {
+        var body = cr_arg(args, 0)
+        var fields = cr_extract_fields(body)
+        if !cr_has_own(fields.share(), "metadata") {
+            cr_throw_err("connection: invalid binary response fields", "TypeError")
+        }
+        var meta_v = cr_gp(fields.share(), "metadata")
+        var _dm = fields.delete_own(JsKey.str("metadata"))
+        if meta_v.tag() != TAG_STR {
+            cr_throw_err("connection: invalid binary response fields", "TypeError")
+        }
+        var env = js_json_parse(meta_v.as_str())
+        var full = cr_parse_connection_response(env.share())
+        return cr_apply_binary_attachments(env, full, fields)
+    }
+    if op == "parse_json_val" {
+        return cr_parse_connection_response(cr_arg(args, 0))
+    }
+    if op == "after_parse" {
+        return cr_finalize_response(cr_arg(args, 0), cr_gp(st.share(), "rpcId").as_str(), cr_gp(st.share(), "endpoint").as_str(), cr_gp(st, "signal"))
+    }
+    if op == "after_fetch" {
+        var resp = cr_arg(args, 0)
+        var ok_v = cr_gp(resp.share(), "ok")
+        var channel = cr_gp(st.share(), "channel").as_str()
+        var endpoint = cr_gp(st.share(), "endpoint").as_str()
+        if ok_v.tag() != TAG_BOOL || !ok_v.as_bool() {
+            var status_v = cr_gp(resp, "status")
+            var st_s = "0"
+            if status_v.tag() == TAG_INT { st_s = status_v.as_int().to(Str) }
+            cr_throw_err("transport failure for " + channel + "/" + endpoint + ": HTTP " + st_s, "Error")
+        }
+        var hdrs = cr_gp(resp.share(), "headers")
+        var ct = ""
+        if !is_nullable(hdrs.share()) {
+            var gfn = cr_gp(hdrs.share(), "get")
+            if gfn.tag() == TAG_FUNC {
+                var ctv = cr_call_1(gfn, hdrs, JsVal.of_str("content-type"))
+                if ctv.tag() == TAG_STR { ct = ctv.as_str() }
+            }
+        }
+        var parsed_p = JsVal.of_undefined()
+        if cr_media_type(ct) == "multipart/form-data" {
+            var fd_p = cr_call_0(cr_gp(resp.share(), "formData"), resp)
+            parsed_p = promise_then(fd_p, cr_mk_cb("parse_form_data", JsVal.of_undefined()), JsVal.of_undefined())
+        } else {
+            var jp = cr_call_0(cr_gp(resp.share(), "json"), resp)
+            parsed_p = promise_then(jp, cr_mk_cb("parse_json_val", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        return promise_then(parsed_p, cr_mk_cb("after_parse", st), JsVal.of_undefined())
+    }
+    if op == "rpc_call" {
+        var channel = cr_arg(args, 0).as_str()
+        var endpoint = cr_arg(args, 1).as_str()
+        var payload = cr_arg(args, 2)
+        var signal = cr_arg(args, 3)
+        cr_assert_target(channel.clone(), endpoint.clone())
+        var rid = rpc_id(random_uuid())
+        var msg = JsVal.of_object()
+        msg.set_str("type", JsVal.of_str("client-request"))
+        msg.set_str("rpcId", JsVal.of_str(rid.clone()))
+        msg.set_str("method", JsVal.of_str(endpoint.clone()))
+        msg.set_str("payload", payload)
+        var full_target = channel.clone() + "/" + endpoint.clone()
+        var route_rel = full_target.slice(1, full_target.len()).to(Str)
+        var hdrs = JsVal.of_object()
+        hdrs.set_str("content-type", JsVal.of_str("application/json"))
+        var init = JsVal.of_object()
+        init.set_str("method", JsVal.of_str("POST"))
+        init.set_str("headers", hdrs)
+        init.set_str("body", JsVal.of_str(js_json_stringify(msg)))
+        if !is_nullable(signal.share()) {
+            init.set_str("signal", signal.share())
+        }
+        var send_fn = cr_gp(st, "send")
+        var resp_p = cr_call_2(send_fn, JsVal.of_undefined(), JsVal.of_str(route_rel), init)
+        var fst = JsVal.of_object()
+        fst.set_str("channel", JsVal.of_str(channel))
+        fst.set_str("endpoint", JsVal.of_str(endpoint))
+        fst.set_str("rpcId", JsVal.of_str(rid))
+        fst.set_str("signal", signal)
+        return promise_then(resp_p, cr_mk_cb("after_fetch", fst), JsVal.of_undefined())
+    }
+    if op == "rpc_open" {
+        var channel = cr_arg(args, 0).as_str()
+        var endpoint = cr_arg(args, 1).as_str()
+        var payload = cr_arg(args, 2)
+        var signal = cr_arg(args, 3)
+        var uplink = cr_arg(args, 4)
+        cr_assert_target(channel.clone(), endpoint.clone())
+        if channel != "/api" {
+            var emsg = "connection: worker-local streams require the /api channel, got " + js_json_stringify(JsVal.of_str(channel))
+            cr_throw_err(emsg, "Error")
+        }
+        var open_fn = cr_gp(st, "openStream")
+        return cr_call_4(open_fn, JsVal.of_undefined(), JsVal.of_str(endpoint), payload, signal, uplink)
+    }
+    return JsVal.of_undefined()
+}
+
+type CrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Create the browser-backed generic RPC caller (`createWebConnectionRpc`).
+pub fn create_web_connection_rpc(do_fetch JsVal, open_stream JsVal) JsVal {
+    var send_fn = do_fetch.share()
+    if is_nullable(send_fn.share()) || send_fn.tag() != TAG_FUNC {
+        if _crpc_fetch_box.len() > 0 {
+            send_fn = _crpc_fetch_box.get(0).share()
+        } else {
+            send_fn = JsVal.of_undefined()
+        }
+    }
+    var cst = JsVal.of_object()
+    cst.set_str("send", send_fn)
+    var out = JsVal.of_object()
+    out.set_str("call", cr_mk_cb("rpc_call", cst))
+    if !is_nullable(open_stream.share()) && open_stream.tag() == TAG_FUNC {
+        var ost = JsVal.of_object()
+        ost.set_str("openStream", open_stream)
+        out.set_str("open", cr_mk_cb("rpc_open", ost))
+    }
+    return out
+}

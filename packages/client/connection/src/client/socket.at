@@ -1,0 +1,198 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/client/socket` mirrored from
+// `packages/client/connection/src/client/socket.ts`
+// (blob a872f2c738fa74a625903a6069f4d2e3923e3b78) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.throw_js_val
+
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+var _sk_doc_base_box List<JsVal> = List<JsVal>.new()
+var _sk_default_factory_box List<JsVal> = List<JsVal>.new()
+
+/// Optional seam mirroring `document.baseURI` for non-browser tests.
+pub fn set_document_base_uri_provider(provider JsVal) void {
+    _sk_doc_base_box = List<JsVal>.new()
+    if !is_nullable(provider.share()) && provider.tag() == TAG_FUNC {
+        _sk_doc_base_box.push(provider.move)
+    }
+}
+
+/// Optional seam mirroring `url => new WebSocket(url)` for non-browser tests.
+pub fn set_default_websocket_factory(factory JsVal) void {
+    _sk_default_factory_box = List<JsVal>.new()
+    if !is_nullable(factory.share()) && factory.tag() == TAG_FUNC {
+        _sk_default_factory_box.push(factory.move)
+    }
+}
+
+fn sk_index_of(s Str, needle Str, start int) int {
+    var nlen = needle.len()
+    if nlen == 0 { return start }
+    var i = start
+    while i + nlen <= s.len() {
+        if s.slice(i, i + nlen).to(Str) == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sk_last_index_of_cp(s Str, cp int) int {
+    var i = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i).to_codepoint() == cp {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn sk_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sk_normalize_path(raw Str) Str {
+    var segs = List<Str>.new()
+    var i = 0
+    var n = raw.len()
+    while i <= n {
+        var next = sk_index_of(raw.clone(), "/", i)
+        if next < 0 {
+            next = n
+        }
+        var seg = raw.slice(i, next).to(Str)
+        if seg == ".." {
+            if segs.len() > 0 {
+                var _pop = segs.remove(segs.len() - 1)
+            }
+        } else if seg != "." && seg.len() > 0 {
+            segs.push(seg.move)
+        }
+        if next == n {
+            i = n + 1
+        } else {
+            i = next + 1
+        }
+    }
+    var out = ""
+    var j = 0
+    while j < segs.len() {
+        out = out + "/" + segs.get(j).clone()
+        j = j + 1
+    }
+    if out.len() == 0 {
+        return "/"
+    }
+    if n > 0 && raw.char_at(n - 1).to_codepoint() == 47 && out != "/" {
+        out = out + "/"
+    }
+    return out
+}
+
+/// Resolve a relative URL `rel` against an absolute HTTP/HTTPS/WS/WSS `base` and map protocol to ws/wss.
+pub fn resolve_websocket_url(path Str, base Str) Str {
+    var sep = sk_index_of(base.clone(), "://", 0)
+    if sep < 0 {
+        var emsg = "Invalid URL: " + base
+        throw_js_val(new_error_with_stack(emsg.clone(), "TypeError: " + emsg))
+    }
+    var scheme = sk_to_lower(base.slice(0, sep).to(Str))
+    var rest = base.slice(sep + 3, base.len()).to(Str)
+    var hash_pos = sk_index_of(rest.clone(), "#", 0)
+    if hash_pos >= 0 {
+        rest = rest.slice(0, hash_pos).to(Str)
+    }
+    var q_pos = sk_index_of(rest.clone(), "?", 0)
+    if q_pos >= 0 {
+        rest = rest.slice(0, q_pos).to(Str)
+    }
+    var slash_pos = sk_index_of(rest.clone(), "/", 0)
+    var authority = rest
+    var base_path = "/"
+    if slash_pos >= 0 {
+        authority = rest.slice(0, slash_pos).to(Str)
+        base_path = rest.slice(slash_pos, rest.len()).to(Str)
+    }
+    var rel = path
+    if path.len() > 0 {
+        rel = path.slice(1, path.len()).to(Str)
+    }
+    var rel_hash = ""
+    var rh_pos = sk_index_of(rel.clone(), "#", 0)
+    if rh_pos >= 0 {
+        rel_hash = rel.slice(rh_pos, rel.len()).to(Str)
+        rel = rel.slice(0, rh_pos).to(Str)
+    }
+    var rel_query = ""
+    var rq_pos = sk_index_of(rel.clone(), "?", 0)
+    if rq_pos >= 0 {
+        rel_query = rel.slice(rq_pos, rel.len()).to(Str)
+        rel = rel.slice(0, rq_pos).to(Str)
+    }
+    var combined = base_path
+    if rel.len() > 0 && rel.char_at(0).to_codepoint() == 47 {
+        combined = rel
+    } else if rel.len() > 0 {
+        var last_sl = sk_last_index_of_cp(base_path.clone(), 47)
+        var dir = "/"
+        if last_sl >= 0 {
+            dir = base_path.slice(0, last_sl + 1).to(Str)
+        }
+        combined = dir + rel
+    }
+    var norm_path = sk_normalize_path(combined)
+    var ws_scheme = "ws:"
+    if scheme == "https" || scheme == "wss" {
+        ws_scheme = "wss:"
+    }
+    return ws_scheme + "//" + authority + norm_path + rel_query + rel_hash
+}
+
+/// Resolve a logical channel against `baseUrl` or `document.baseURI` and open via `factory`.
+pub fn open_connection_web_socket(path Str, factory JsVal, base_url JsVal) JsVal {
+    var base = ""
+    if base_url.tag() == TAG_STR {
+        base = base_url.as_str()
+    } else if _sk_doc_base_box.len() > 0 {
+        var db_fn = _sk_doc_base_box.get(0).share()
+        var db_val = proxy_apply(db_fn, JsVal.of_undefined(), List<JsVal>.new())
+        if db_val.tag() == TAG_STR {
+            base = db_val.as_str()
+        }
+    }
+    if base.len() == 0 {
+        var msg = "connection: WebSocket carrier requires streamBaseUrl outside a document"
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+    var href = resolve_websocket_url(path, base)
+    var fn_to_call = factory.share()
+    if is_nullable(fn_to_call.share()) || fn_to_call.tag() != TAG_FUNC {
+        if _sk_default_factory_box.len() > 0 {
+            fn_to_call = _sk_default_factory_box.get(0).share()
+        } else {
+            var fmsg = "connection: WebSocket factory is unavailable outside a browser"
+            throw_js_val(new_error_with_stack(fmsg.clone(), "Error: " + fmsg))
+        }
+    }
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(href))
+    return proxy_apply(fn_to_call, JsVal.of_undefined(), args)
+}

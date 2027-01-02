@@ -1,0 +1,499 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/client` plugin entry mirrored from
+// `packages/client/connection/src/client/index.ts`
+// (blob 501b7280adba3e81497f5027edd3b1db575cf55b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use loopback_hostname.is_loopback_hostname
+use recovery_config.resolve_connection_config
+
+pub use client.api.result_of
+pub use client.api.rpc_id
+pub use client.api.transport_error
+pub use client.socket.open_connection_web_socket
+pub use client.rpc.create_web_connection_rpc
+pub use client.connection.connection_controller_create
+pub use client.random_uuid.random_uuid
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _ci_globals_box List<JsVal> = List<JsVal>.new()
+
+/// Optional seam mirroring `{ window, location, __DSH_TRANSPORT__, __DSH_CONNECTION_RECOVERY__, error }`.
+pub fn set_client_globals_provider(provider JsVal) void {
+    _ci_globals_box = List<JsVal>.new()
+    if !is_nullable(provider.share()) && provider.tag() == TAG_FUNC {
+        _ci_globals_box.push(provider.move)
+    }
+}
+
+fn ci_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ci_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ci_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn ci_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ci_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ci_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+fn ci_globals() JsVal {
+    if _ci_globals_box.len() > 0 {
+        var pf = _ci_globals_box.get(0).share()
+        var g = ci_call_0(pf, JsVal.of_undefined())
+        if g.tag() == TAG_OBJECT {
+            return g
+        }
+    }
+    return JsVal.of_object()
+}
+
+fn ci_log_err(msg Str, err JsVal) void {
+    var g = ci_globals()
+    var efn = ci_gp(g, "error")
+    if efn.tag() == TAG_FUNC {
+        var _r = ci_call_2(efn, JsVal.of_undefined(), JsVal.of_str(msg), err)
+    }
+}
+
+fn ci_same_value(a JsVal, b JsVal) bool {
+    if a.tag() != b.tag() { return false }
+    if a.tag() == TAG_STR { return a.as_str() == b.as_str() }
+    if a.tag() == TAG_INT { return a.as_int() == b.as_int() }
+    if a.tag() == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if a.tag() == 0 || a.tag() == 1 { return true }
+    return a.same_ref(b)
+}
+
+fn ci_merge_obj(base JsVal, over JsVal) JsVal {
+    var out = JsVal.of_object()
+    if base.tag() == TAG_OBJECT {
+        var bkeys = base.own_enumerable_string_keys()
+        var i = 0
+        while i < bkeys.len() {
+            var k = bkeys.get(i).clone()
+            out.set_str(k.clone(), ci_gp(base.share(), k))
+            i = i + 1
+        }
+    }
+    if over.tag() == TAG_OBJECT {
+        var okeys = over.own_enumerable_string_keys()
+        var j = 0
+        while j < okeys.len() {
+            var k2 = okeys.get(j).clone()
+            out.set_str(k2.clone(), ci_gp(over.share(), k2))
+            j = j + 1
+        }
+    }
+    return out
+}
+
+fn ci_notify(listeners JsVal, label Str) void {
+    var snap = JsVal.of_array()
+    var i = 0
+    while i < listeners.arr_len() {
+        snap.arr_push(listeners.arr_get(i))
+        i = i + 1
+    }
+    var j = 0
+    while j < snap.arr_len() {
+        try {
+            var _r = ci_call_0(snap.arr_get(j), JsVal.of_undefined())
+        } catch m {
+            ci_log_err(label.clone(), take_thrown_val(m))
+        }
+        j = j + 1
+    }
+}
+
+fn ci_publish_generation(st JsVal, next JsVal) void {
+    var cur = ci_gp(st.share(), "generation")
+    if ci_same_value(cur, next.share()) { return }
+    st.set_str("generation", next)
+    ci_notify(ci_gp(st, "genListeners"), "[connection] generation listener threw:")
+}
+
+fn ci_publish_state(st JsVal, next JsVal) void {
+    var cur = ci_gp(st.share(), "state")
+    if ci_same_value(cur, next.share()) { return }
+    st.set_str("state", next)
+    ci_notify(ci_gp(st, "stateListeners"), "[connection] state listener threw:")
+}
+
+fn ci_release_owner(st JsVal, current JsVal) void {
+    var owner = ci_gp(st.share(), "owner")
+    if !owner.same_ref(current.share()) { return }
+    st.set_str("owner", JsVal.of_undefined())
+    var _sn = ci_call_0(ci_gp(current.share(), "stopNetworkWatch"), JsVal.of_undefined())
+    var ctrl = ci_gp(current, "controller")
+    var _sc = ci_call_0(ci_gp(ctrl.share(), "stop"), ctrl)
+    ci_publish_generation(st.share(), JsVal.of_undefined())
+    ci_publish_state(st, JsVal.of_undefined())
+}
+
+fn ci_remove_listener(arr JsVal, target JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if !item.same_ref(target.share()) {
+            out.arr_push(item)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ci_has_listener(arr JsVal, target JsVal) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).same_ref(target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ci_watch_browser_network(controller JsVal) JsVal {
+    var g = ci_globals()
+    var browser = ci_gp(g, "window")
+    if is_nullable(browser.share()) {
+        return ci_mk_cb("noop", JsVal.of_undefined())
+    }
+    var nav = ci_gp(browser.share(), "navigator")
+    var online_init = ci_gp(nav, "onLine")
+    if online_init.tag() != TAG_BOOL {
+        return ci_mk_cb("noop", JsVal.of_undefined())
+    }
+    var _sn = ci_call_1(ci_gp(controller.share(), "setNetworkAvailable"), controller.share(), online_init)
+    var on_cb = ci_mk_cb("net_online", controller.share())
+    var off_cb = ci_mk_cb("net_offline", controller)
+    var _a1 = ci_call_2(ci_gp(browser.share(), "addEventListener"), browser.share(), JsVal.of_str("online"), on_cb.share())
+    var _a2 = ci_call_2(ci_gp(browser.share(), "addEventListener"), browser.share(), JsVal.of_str("offline"), off_cb.share())
+    var wst = JsVal.of_object()
+    wst.set_str("browser", browser)
+    wst.set_str("onCb", on_cb)
+    wst.set_str("offCb", off_cb)
+    return ci_mk_cb("net_stop", wst)
+}
+
+/// Required services (none — this is the wire root).
+pub fn client_inject() JsVal {
+    return JsVal.of_array()
+}
+
+fn ci_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CiCb { op: op, st: st })
+}
+
+fn ci_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "net_online" {
+        return ci_call_1(ci_gp(st.share(), "setNetworkAvailable"), st, JsVal.of_bool(true))
+    }
+    if op == "net_offline" {
+        return ci_call_1(ci_gp(st.share(), "setNetworkAvailable"), st, JsVal.of_bool(false))
+    }
+    if op == "net_stop" {
+        var b = ci_gp(st.share(), "browser")
+        var _r1 = ci_call_2(ci_gp(b.share(), "removeEventListener"), b.share(), JsVal.of_str("online"), ci_gp(st.share(), "onCb"))
+        var _r2 = ci_call_2(ci_gp(b.share(), "removeEventListener"), b, JsVal.of_str("offline"), ci_gp(st, "offCb"))
+        return JsVal.of_undefined()
+    }
+    if op == "open_ws" {
+        var path_s = ci_arg(args, 0).as_str()
+        var tr = ci_gp(st, "transport")
+        return open_connection_web_socket(path_s, ci_gp(tr.share(), "createWebSocket"), ci_gp(tr, "streamBaseUrl"))
+    }
+    if op == "gen_snap" {
+        return ci_gp(st, "generation")
+    }
+    if op == "gen_sub" {
+        var listener = ci_arg(args, 0)
+        var arr = ci_gp(st.share(), "genListeners")
+        if !ci_has_listener(arr.share(), listener.share()) {
+            arr.arr_push(listener.share())
+        }
+        var ust = JsVal.of_object()
+        ust.set_str("st", st)
+        ust.set_str("listener", listener)
+        return ci_mk_cb("gen_unsub", ust)
+    }
+    if op == "gen_unsub" {
+        var owner_st = ci_gp(st.share(), "st")
+        var next_arr = ci_remove_listener(ci_gp(owner_st.share(), "genListeners"), ci_gp(st, "listener"))
+        owner_st.set_str("genListeners", next_arr)
+        return JsVal.of_undefined()
+    }
+    if op == "state_snap" {
+        return ci_gp(st, "state")
+    }
+    if op == "state_sub" {
+        var listener = ci_arg(args, 0)
+        var arr = ci_gp(st.share(), "stateListeners")
+        if !ci_has_listener(arr.share(), listener.share()) {
+            arr.arr_push(listener.share())
+        }
+        var ust = JsVal.of_object()
+        ust.set_str("st", st)
+        ust.set_str("listener", listener)
+        return ci_mk_cb("state_unsub", ust)
+    }
+    if op == "state_unsub" {
+        var owner_st = ci_gp(st.share(), "st")
+        var next_arr = ci_remove_listener(ci_gp(owner_st.share(), "stateListeners"), ci_gp(st, "listener"))
+        owner_st.set_str("stateListeners", next_arr)
+        return JsVal.of_undefined()
+    }
+    if op == "reconnect" {
+        var owner = ci_gp(st, "owner")
+        if !is_nullable(owner.share()) {
+            var ctrl = ci_gp(owner, "controller")
+            var _r = ci_call_0(ci_gp(ctrl.share(), "reconnect"), ctrl)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "reg_source" {
+        var source = ci_arg(args, 0)
+        var existing = ci_gp(st.share(), "generationSource")
+        if !is_nullable(existing.share()) {
+            ci_throw("connection: a generation source is already registered")
+        }
+        st.set_str("generationSource", source.share())
+        var dst = JsVal.of_object()
+        dst.set_str("st", st)
+        dst.set_str("source", source)
+        return ci_mk_cb("unreg_source", dst)
+    }
+    if op == "unreg_source" {
+        var owner_st = ci_gp(st.share(), "st")
+        var source = ci_gp(st, "source")
+    var cur_src = ci_gp(owner_st.share(), "generationSource")
+        if !(cur_src.same_ref(source.share())) {
+            return JsVal.of_undefined()
+        }
+        owner_st.set_str("generationSource", JsVal.of_undefined())
+        var cur = ci_gp(owner_st.share(), "owner")
+        if !is_nullable(cur.share()) && ci_gp(cur.share(), "source").same_ref(source) {
+            ci_release_owner(owner_st, cur)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sink_connected" {
+        var host = ci_arg(args, 0)
+        var owner_st = ci_gp(st.share(), "st")
+        var token = ci_gp(st.share(), "token")
+        var next_id = ci_gp(owner_st.share(), "generationId").as_int() + 1
+        owner_st.set_str("generationId", JsVal.of_int(next_id))
+        var next_gen = JsVal.of_object()
+        next_gen.set_str("id", JsVal.of_int(next_id))
+        next_gen.set_str("host", host.share())
+        ci_publish_generation(owner_st.share(), next_gen.share())
+        var cur_owner = ci_gp(owner_st.share(), "owner")
+        var owns = !is_nullable(cur_owner.share()) && ci_gp(cur_owner, "token").same_ref(token)
+        if !owns || !ci_same_value(ci_gp(owner_st, "generation"), next_gen) {
+            return JsVal.of_undefined()
+        }
+        var sinks = ci_gp(st, "sinks")
+        var user_cb = ci_gp(sinks, "onConnected")
+        if user_cb.tag() == TAG_FUNC {
+            var _r = ci_call_1(user_cb, JsVal.of_undefined(), host)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sink_state" {
+        var next_state = ci_arg(args, 0)
+        var owner_st = ci_gp(st.share(), "st")
+        var token = ci_gp(st.share(), "token")
+        if next_state.tag() != TAG_STR || next_state.as_str() != "connected" {
+            ci_publish_generation(owner_st.share(), JsVal.of_undefined())
+        }
+        var cur_owner = ci_gp(owner_st.share(), "owner")
+        var owns = !is_nullable(cur_owner.share()) && ci_gp(cur_owner, "token").same_ref(token)
+        if !owns {
+            return JsVal.of_undefined()
+        }
+        ci_publish_state(owner_st, next_state.share())
+        var sinks = ci_gp(st, "sinks")
+        var user_cb = ci_gp(sinks, "onStateChange")
+        if user_cb.tag() == TAG_FUNC {
+            var _r = ci_call_1(user_cb, JsVal.of_undefined(), next_state)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "loop_stop" {
+        ci_release_owner(ci_gp(st.share(), "st"), ci_gp(st, "current"))
+        return JsVal.of_undefined()
+    }
+    if op == "start" {
+        var sinks = ci_arg(args, 0)
+        var config = ci_arg(args, 1)
+        if is_nullable(sinks.share()) { sinks = JsVal.of_object() }
+        if !is_nullable(ci_gp(st.share(), "owner")) {
+            ci_throw("connection: the stream loop is already owned by another consumer")
+        }
+        var source = ci_gp(st.share(), "generationSource")
+        if is_nullable(source.share()) {
+            ci_throw("connection: no generation source is registered")
+        }
+        var token = JsVal.of_object()
+        var sk_st = JsVal.of_object()
+        sk_st.set_str("st", st.share())
+        sk_st.set_str("token", token.share())
+        sk_st.set_str("sinks", sinks.share())
+        var wrapped_sinks = ci_merge_obj(sinks, JsVal.of_object())
+        wrapped_sinks.set_str("onConnected", ci_mk_cb("sink_connected", sk_st.share()))
+        wrapped_sinks.set_str("onStateChange", ci_mk_cb("sink_state", sk_st))
+        var merged_cfg = ci_merge_obj(ci_gp(st.share(), "recovery"), config)
+        var controller = connection_controller_create(source.share(), wrapped_sinks, merged_cfg)
+        var stop_net = ci_watch_browser_network(controller.share())
+        var current = JsVal.of_object()
+        current.set_str("token", token)
+        current.set_str("source", source)
+        current.set_str("controller", controller.share())
+        current.set_str("stopNetworkWatch", stop_net)
+        st.set_str("owner", current.share())
+        var _s = ci_call_0(ci_gp(controller.share(), "start"), controller)
+        var lst = JsVal.of_object()
+        lst.set_str("st", st)
+        lst.set_str("current", current)
+        var loop_h = JsVal.of_object()
+        loop_h.set_str("stop", ci_mk_cb("loop_stop", lst))
+        return loop_h
+    }
+    return JsVal.of_undefined()
+}
+
+type CiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ci_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Install one Context-owned Connection service from explicit composition inputs (`installConnection`).
+pub fn install_connection(ctx_js JsVal, options JsVal) void {
+    var eff_opts = options.share()
+    if is_nullable(eff_opts.share()) { eff_opts = JsVal.of_object() }
+    var page_loc = ci_gp(eff_opts.share(), "location")
+    var transport = ci_gp(eff_opts.share(), "transport")
+    var recovery = ci_gp(eff_opts.share(), "recovery")
+    if is_nullable(recovery.share()) { recovery = JsVal.of_object() }
+    var inter_v = ci_gp(eff_opts, "interactions")
+    var interactions = "none"
+    if inter_v.tag() == TAG_STR {
+        interactions = inter_v.as_str()
+    } else if !is_nullable(page_loc.share()) {
+        interactions = "answer"
+    }
+    var rpc_obj = ci_gp(transport.share(), "rpc")
+    if is_nullable(rpc_obj.share()) {
+        rpc_obj = create_web_connection_rpc(ci_gp(transport.share(), "fetch"), ci_gp(transport.share(), "openStream"))
+    }
+    var owns_host = ci_gp(transport.share(), "ownsHost")
+    var is_loopback = (owns_host.tag() == TAG_BOOL && owns_host.as_bool()) || is_nullable(page_loc.share())
+    if !is_loopback {
+        var hn = ci_gp(page_loc, "hostname")
+        if hn.tag() == TAG_STR {
+            is_loopback = is_loopback_hostname(hn.as_str())
+        }
+    }
+
+    var st = JsVal.of_object()
+    st.set_str("transport", transport)
+    st.set_str("recovery", recovery)
+    st.set_str("generationSource", JsVal.of_undefined())
+    st.set_str("owner", JsVal.of_undefined())
+    st.set_str("generationId", JsVal.of_int(0))
+    st.set_str("generation", JsVal.of_undefined())
+    st.set_str("state", JsVal.of_undefined())
+    st.set_str("genListeners", JsVal.of_array())
+    st.set_str("stateListeners", JsVal.of_array())
+
+    var gen_store = JsVal.of_object()
+    gen_store.set_str("getSnapshot", ci_mk_cb("gen_snap", st.share()))
+    gen_store.set_str("subscribe", ci_mk_cb("gen_sub", st.share()))
+
+    var state_store = JsVal.of_object()
+    state_store.set_str("getSnapshot", ci_mk_cb("state_snap", st.share()))
+    state_store.set_str("subscribe", ci_mk_cb("state_sub", st.share()))
+
+    var handle = JsVal.of_object()
+    handle.set_str("interactions", JsVal.of_str(interactions))
+    handle.set_str("openWebSocket", ci_mk_cb("open_ws", st.share()))
+    handle.set_str("isLoopback", JsVal.of_bool(is_loopback))
+    handle.set_str("generation", gen_store)
+    handle.set_str("state", state_store)
+    handle.set_str("rpc", rpc_obj)
+    handle.set_str("reconnect", ci_mk_cb("reconnect", st.share()))
+    handle.set_str("registerGenerationSource", ci_mk_cb("reg_source", st.share()))
+    handle.set_str("start", ci_mk_cb("start", st))
+
+    var _p = ci_call_2(ci_gp(ctx_js.share(), "provide"), ctx_js, JsVal.of_str("connection"), handle)
+}
+
+/// Client plugin body (`apply`).
+pub fn apply(ctx_js JsVal) void {
+    var g = ci_globals()
+    var page_loc = ci_gp(g.share(), "location")
+    var transport = ci_gp(g.share(), "__DSH_TRANSPORT__")
+    var rec_raw = ci_gp(g, "__DSH_CONNECTION_RECOVERY__")
+    var opts = JsVal.of_object()
+    if !is_nullable(transport.share()) {
+        opts.set_str("transport", transport)
+    }
+    opts.set_str("recovery", resolve_connection_config(rec_raw))
+    if !is_nullable(page_loc.share()) {
+        opts.set_str("location", page_loc)
+    }
+    install_connection(ctx_js, opts)
+}
