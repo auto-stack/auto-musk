@@ -1,0 +1,981 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/rpc-host` mirrored from
+// `packages/client/connection/src/rpc-host.ts`
+// (blob 88e7b48baa54df58392b0f1bcec6d4416cb30c7a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.define_property
+use cosmokit.index.define_property_str
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.Service
+use cordis.index.create_proxy
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_tracker
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use api_path.API_PATH
+use api_request_trust.is_remote_authority
+use api_request_trust.is_trusted_api_request
+use api_request_trust.parse_http_url
+use http_bridge.DEFAULT_MAX_REQUEST_BODY_BYTES
+use http_bridge.bridge
+use http_bridge.make_fetch_response
+use http_bridge.make_json_response
+use http_bridge.make_text_response
+use peer.peer_create
+use rpc.rpc_id
+use rpc_schema.client_request_schema
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const INVALID_REQUEST_RPC_ID Str = "invalid-request"
+
+var _rh_proto_box List<JsVal> = List<JsVal>.new()
+var _rh_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn rh_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rh_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rh_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn rh_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rh_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rh_call_4(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rh_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT {
+        return false
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn rh_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn rh_trim_ws(s Str) Str {
+    var start = 0
+    var stop = s.len()
+    while start < stop && s.char_at(start).to_codepoint() <= 32 {
+        start = start + 1
+    }
+    while stop > start && s.char_at(stop - 1).to_codepoint() <= 32 {
+        stop = stop - 1
+    }
+    return s.slice(start, stop).to(Str)
+}
+
+fn rh_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn rh_is_alpha_num(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)
+}
+
+fn rh_is_channel_valid(channel Str) bool {
+    if channel.len() < 2 || channel.char_at(0).to_codepoint() != 47 {
+        return false
+    }
+    var i = 1
+    while i < channel.len() {
+        var cp = channel.char_at(i).to_codepoint()
+        if !rh_is_alpha_num(cp) && cp != 46 && cp != 95 && cp != 126 && cp != 45 {
+            return false
+        }
+        i = i + 1
+    }
+    return channel != API_PATH
+}
+
+fn rh_is_segment_valid(seg Str) bool {
+    if seg.len() == 0 || seg == "." || seg == ".." {
+        return false
+    }
+    var i = 0
+    while i < seg.len() {
+        var cp = seg.char_at(i).to_codepoint()
+        if !rh_is_alpha_num(cp) && cp != 95 && cp != 36 && cp != 46 && cp != 45 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn rh_endpoint_from_path(channel Str, pathname Str) Str {
+    var prefix = channel + "/"
+    if !rh_starts_with(pathname.clone(), prefix.clone()) {
+        return ""
+    }
+    var endpoint = pathname.slice(prefix.len(), pathname.len()).to(Str)
+    var start = 0
+    var i = 0
+    var n = endpoint.len()
+    while i <= n {
+        if i == n || endpoint.char_at(i).to_codepoint() == 47 {
+            var seg = endpoint.slice(start, i).to(Str)
+            if !rh_is_segment_valid(seg) {
+                return ""
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return endpoint
+}
+
+fn rh_assert_channel(channel Str) void {
+    if !rh_is_channel_valid(channel.clone()) {
+        var msg = "connection: invalid or reserved RPC channel " + js_json_stringify(JsVal.of_str(channel))
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+}
+
+fn rh_arr_has_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if el.tag() == TAG_STR && el.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn rh_assert_fetch_route(route JsVal) void {
+    var p = rh_gp(route.share(), "path")
+    var path_s = ""
+    if p.tag() == TAG_STR {
+        path_s = p.as_str()
+    }
+    if rh_endpoint_from_path(API_PATH, path_s.clone()).len() == 0 {
+        var msg = "connection: invalid exact Fetch route " + js_json_stringify(JsVal.of_str(path_s))
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+    var methods = rh_gp(route, "methods")
+    if methods.tag() != TAG_ARRAY || methods.arr_len() == 0 {
+        var msg2 = "connection: exact Fetch route " + js_json_stringify(JsVal.of_str(path_s)) + " declares no methods"
+        throw_js_val(new_error_with_stack(msg2.clone(), "Error: " + msg2))
+    }
+    var seen = JsVal.of_array()
+    var i = 0
+    while i < methods.arr_len() {
+        var m = methods.arr_get(i)
+        var ms = ""
+        if m.tag() == TAG_STR {
+            ms = m.as_str()
+        }
+        if rh_arr_has_str(seen.share(), ms.clone()) {
+            var msg3 = "connection: exact Fetch route " + js_json_stringify(JsVal.of_str(path_s)) + " repeats a method"
+            throw_js_val(new_error_with_stack(msg3.clone(), "Error: " + msg3))
+        }
+        seen.arr_push(JsVal.of_str(ms))
+        i = i + 1
+    }
+}
+
+fn rh_media_type(ct JsVal) Str {
+    if ct.tag() != TAG_STR {
+        return ""
+    }
+    var s = ct.as_str()
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 59 {
+            return rh_to_lower(rh_trim_ws(s.slice(0, i).to(Str)))
+        }
+        i = i + 1
+    }
+    return rh_to_lower(rh_trim_ws(s))
+}
+
+fn rh_full_response(rpc_id_s Str, result JsVal) JsVal {
+    var ok_v = rh_gp(result.share(), "ok")
+    var ok_b = ok_v.tag() == TAG_BOOL && ok_v.as_bool()
+    if !ok_b {
+        var body = JsVal.of_object()
+        body.set_str("type", JsVal.of_str("server-response"))
+        body.set_str("rpcId", JsVal.of_str(rpc_id_s))
+        body.set_str("result", result)
+        return make_json_response(body, 200)
+    }
+    var attachments = rh_gp(result.share(), "attachments")
+    var success = JsVal.of_object()
+    var rkeys = result.own_enumerable_string_keys()
+    var ri = 0
+    while ri < rkeys.len() {
+        var rk = rkeys.get(ri).clone()
+        if rk != "attachments" {
+            success.set_str(rk.clone(), rh_gp(result.share(), rk))
+        }
+        ri = ri + 1
+    }
+    var body2 = JsVal.of_object()
+    body2.set_str("type", JsVal.of_str("server-response"))
+    body2.set_str("rpcId", JsVal.of_str(rpc_id_s))
+    body2.set_str("result", success)
+    if attachments.tag() != TAG_ARRAY || attachments.arr_len() == 0 {
+        return make_json_response(body2, 200)
+    }
+    // Multipart FormData response preserving binary attachment parts + metadata JSON.
+    var parts_map = JsVal.of_object()
+    var meta_atts = JsVal.of_array()
+    var ai = 0
+    while ai < attachments.arr_len() {
+        var att = attachments.arr_get(ai)
+        var part_name = "bytes-" + ai.to(Str)
+        var bytes_v = rh_gp(att.share(), "bytes")
+        parts_map.set_str(part_name.clone(), bytes_v)
+        var meta_item = JsVal.of_object()
+        meta_item.set_str("path", rh_gp(att, "path"))
+        meta_item.set_str("codec", JsVal.of_str("bytes"))
+        meta_item.set_str("part", JsVal.of_str(part_name))
+        meta_atts.arr_push(meta_item)
+        ai = ai + 1
+    }
+    body2.set_str("attachments", meta_atts)
+    parts_map.set_str("metadata", JsVal.of_str(js_json_stringify(body2)))
+    var fd = JsVal.of_object()
+    fd.set_str("_parts", parts_map.share())
+    fd.set_str("get", rh_mk_cb("fd_get", parts_map))
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("content-type", JsVal.of_str("multipart/form-data; boundary=dsh-auto-boundary"))
+    var resp = make_fetch_response(200, JsVal.of_undefined(), hdrs)
+    resp.set_str("_formData", fd)
+    return resp
+}
+
+fn rh_error_response(rpc_id_s Str, code Str, message Str, details JsVal) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("code", JsVal.of_str(code))
+    err.set_str("message", JsVal.of_str(message))
+    err.set_str("details", details)
+    var res = JsVal.of_object()
+    res.set_str("ok", JsVal.of_bool(false))
+    res.set_str("error", err)
+    return rh_full_response(rpc_id_s, res)
+}
+
+fn rh_invalid_envelope_response(body JsVal, issues JsVal) JsVal {
+    var raw_id = rh_gp(body, "rpcId")
+    var id_s = INVALID_REQUEST_RPC_ID
+    if raw_id.tag() == TAG_STR {
+        id_s = rpc_id(raw_id.as_str())
+    }
+    var det = JsVal.of_object()
+    det.set_str("issues", issues)
+    return rh_error_response(id_s, "gateway/bad-request", "invalid client-request message", det)
+}
+
+fn rh_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RhCb { op: op, st: st })
+}
+
+fn rh_make_rpc_fetch_handler(channel Str, handler JsVal) JsVal {
+    var hst = JsVal.of_object()
+    hst.set_str("channel", JsVal.of_str(channel))
+    hst.set_str("handler", handler)
+    var obj = JsVal.of_object()
+    obj.set_str("requestBodyMode", rh_mk_cb("rpc_body_mode", hst.share()))
+    obj.set_str("fetch", rh_mk_cb("rpc_fetch", hst))
+    return obj
+}
+
+fn rh_is_trusted(svc JsVal, request JsVal) bool {
+    var owner = rh_gp(svc.share(), "_owner")
+    var carrier = rh_call_1(rh_gp(owner.share(), "get"), owner, JsVal.of_str("webServer"))
+    var bind_host = rh_gp(carrier.share(), "host")
+    var proto = rh_gp(carrier, "protocol")
+    if proto.tag() != TAG_STR {
+        proto = JsVal.of_str("http:")
+    }
+    var trusted = rh_gp(svc, "_trustedHosts")
+    return is_trusted_api_request(request, trusted, bind_host, proto)
+}
+
+fn rh_is_secure(ctx_js JsVal) bool {
+    var carrier = rh_call_1(rh_gp(ctx_js.share(), "get"), ctx_js, JsVal.of_str("webServer"))
+    var proto = rh_gp(carrier, "protocol")
+    return proto.tag() == TAG_STR && proto.as_str() == "https:"
+}
+
+fn rh_admit(svc JsVal, request JsVal) JsVal {
+    if !rh_is_trusted(svc.share(), request.share()) {
+        var r = JsVal.of_object()
+        r.set_str("rejection", JsVal.of_int(403))
+        return r
+    }
+    var disp = rh_gp(svc.share(), "_disposed")
+    if disp.tag() == TAG_BOOL && disp.as_bool() {
+        var r2 = JsVal.of_object()
+        r2.set_str("rejection", JsVal.of_int(401))
+        return r2
+    }
+    var owner = rh_gp(svc.share(), "_owner")
+    var secure = rh_is_secure(owner)
+    var ba = rh_gp(svc.share(), "_browserAuth")
+    var ok_b = rh_call_2(rh_gp(ba.share(), "isAuthenticated"), ba.share(), request.share(), JsVal.of_bool(secure))
+    if ok_b.tag() == TAG_BOOL && ok_b.as_bool() {
+        var r3 = JsVal.of_object()
+        r3.set_str("peer", rh_gp(svc, "_browserPeer"))
+        return r3
+    }
+    var api_id = rh_call_2(rh_gp(ba.share(), "authenticateApi"), ba, request, JsVal.of_bool(secure))
+    if api_id.tag() == TAG_STR {
+        var peers = rh_gp(svc, "_peers")
+        var rec = rh_gp(peers, api_id.as_str())
+        if !is_nullable(rec.share()) {
+            var r4 = JsVal.of_object()
+            r4.set_str("peer", rh_gp(rec, "peer"))
+            return r4
+        }
+    }
+    var r5 = JsVal.of_object()
+    r5.set_str("rejection", JsVal.of_int(401))
+    return r5
+}
+
+fn rh_publish_peer(svc JsVal, interactions JsVal) JsVal {
+    var owner = rh_gp(svc.share(), "_owner")
+    var opts = JsVal.of_object()
+    var pr = JsVal.of_object()
+    pr.set_str("kind", JsVal.of_str("owner"))
+    opts.set_str("principal", pr)
+    opts.set_str("interactions", interactions)
+    var p = peer_create(owner, opts)
+    var pid = rh_gp(p.share(), "id").as_str()
+    var rec = JsVal.of_object()
+    rec.set_str("peer", p)
+    rec.set_str("ownsSocket", JsVal.of_bool(false))
+    var peers = rh_gp(svc, "_peers")
+    peers.set_str(pid.clone(), rec)
+    return JsVal.of_str(pid)
+}
+
+fn rh_register_fetch_route(svc JsVal, owner_ctx JsVal, route JsVal) JsVal {
+    rh_assert_fetch_route(route.share())
+    var path_s = rh_gp(route.share(), "path").as_str()
+    var reg = JsVal.of_object()
+    reg.set_str("methods", rh_gp(route.share(), "methods"))
+    reg.set_str("requestBody", rh_gp(route.share(), "requestBody"))
+    reg.set_str("fetch", rh_gp(route, "fetch"))
+    var est = JsVal.of_object()
+    est.set_str("svc", svc)
+    est.set_str("path", JsVal.of_str(path_s.clone()))
+    est.set_str("reg", reg)
+    return rh_call_2(rh_gp(owner_ctx.share(), "effect"), owner_ctx, rh_mk_cb("eff_fetch_route", est), JsVal.of_str("client-connection: " + path_s + " Fetch route"))
+}
+
+fn rh_register_channel(svc JsVal, owner_ctx JsVal, channel Str, handler JsVal) JsVal {
+    rh_assert_channel(channel.clone())
+    var fetch_handler = rh_make_rpc_fetch_handler(channel.clone(), handler)
+    var rst = JsVal.of_object()
+    rst.set_str("svc", svc)
+    rst.set_str("fetchHandler", fetch_handler)
+    var route = JsVal.of_object()
+    route.set_str("kind", JsVal.of_str("prefix"))
+    route.set_str("path", JsVal.of_str(channel.clone()))
+    route.set_str("handler", rh_mk_cb("channel_http_handler", rst))
+    var est = JsVal.of_object()
+    est.set_str("owner", owner_ctx.share())
+    est.set_str("route", route)
+    return rh_call_2(rh_gp(owner_ctx.share(), "effect"), owner_ctx, rh_mk_cb("eff_channel", est), JsVal.of_str("client-connection: " + channel + " rpc channel"))
+}
+
+fn rh_register_interceptor(svc JsVal, owner_ctx JsVal, channel Str, matches JsVal, handler JsVal) JsVal {
+    if channel != API_PATH {
+        var msg = "connection: invalid shared RPC channel " + js_json_stringify(JsVal.of_str(channel))
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+    var inter = JsVal.of_object()
+    inter.set_str("matches", matches)
+    inter.set_str("fetchHandler", rh_make_rpc_fetch_handler(channel.clone(), handler))
+    var est = JsVal.of_object()
+    est.set_str("svc", svc)
+    est.set_str("channel", JsVal.of_str(channel.clone()))
+    est.set_str("inter", inter)
+    return rh_call_2(rh_gp(owner_ctx.share(), "effect"), owner_ctx, rh_mk_cb("eff_interceptor", est), JsVal.of_str("client-connection: " + channel + " rpc interceptor"))
+}
+
+fn rh_error_string(e JsVal) Str {
+    if e.tag() == TAG_STR {
+        return e.as_str()
+    }
+    if e.tag() == TAG_OBJECT {
+        var nm = rh_gp(e.share(), "name")
+        var em = rh_gp(e, "message")
+        var ns = ""
+        if nm.tag() == TAG_STR { ns = nm.as_str() }
+        var ms = ""
+        if em.tag() == TAG_STR { ms = em.as_str() }
+        if ns.len() > 0 && ms.len() > 0 {
+            return ns + ": " + ms
+        }
+        if ms.len() > 0 {
+            return "Error: " + ms
+        }
+        if ns.len() > 0 {
+            return ns
+        }
+    }
+    return js_json_stringify(e)
+}
+
+fn rh_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        return host_connection_service_create(rh_arg(args, 0), rh_arg(args, 1), rh_arg(args, 2))
+    }
+    if op == "fd_get" {
+        var k = rh_arg(args, 0)
+        if k.tag() != TAG_STR {
+            return JsVal.of_null()
+        }
+        var v = rh_gp(st, k.as_str())
+        if v.tag() == TAG_UNDEF {
+            return JsVal.of_null()
+        }
+        return v
+    }
+    if op == "eff_peers" {
+        return rh_mk_cb("eff_peers_dispose", st)
+    }
+    if op == "eff_peers_dispose" {
+        st.set_str("_disposed", JsVal.of_bool(true))
+        var bp = rh_gp(st.share(), "_browserPeer")
+        var peers = rh_gp(st, "_peers")
+        var ps = JsVal.of_array()
+        ps.arr_push(rh_call_0(rh_gp(bp.share(), "dispose"), bp))
+        var keys = peers.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var rec = rh_gp(peers.share(), k.clone())
+            var p = rh_gp(rec, "peer")
+            ps.arr_push(rh_call_0(rh_gp(p.share(), "dispose"), p))
+            var _del = peers.delete_own(JsKey.str(k))
+            i = i + 1
+        }
+        return promise_all(ps)
+    }
+    if op == "rpc_body_mode" {
+        return JsVal.of_str("buffered")
+    }
+    if op == "rpc_fetch" {
+        var req = rh_arg(args, 0)
+        var peer = rh_arg(args, 1)
+        var channel = rh_gp(st.share(), "channel").as_str()
+        var url_obj = parse_http_url(rh_gp(req.share(), "url").as_str())
+        var pathname = rh_gp(url_obj, "pathname").as_str()
+        var endpoint = rh_endpoint_from_path(channel, pathname)
+        var method = rh_gp(req.share(), "method")
+        if method.tag() != TAG_STR || method.as_str() != "POST" || endpoint.len() == 0 {
+            return promise_resolve(make_text_response("not found", 404))
+        }
+        var hdrs = rh_gp(req.share(), "headers")
+        var ct = rh_call_1(rh_gp(hdrs.share(), "get"), hdrs, JsVal.of_str("content-type"))
+        if rh_media_type(ct) != "application/json" {
+            return promise_resolve(make_text_response("content type must be application/json", 415))
+        }
+        var jst = JsVal.of_object()
+        jst.set_str("handler", rh_gp(st, "handler"))
+        jst.set_str("endpoint", JsVal.of_str(endpoint))
+        jst.set_str("req", req.share())
+        jst.set_str("peer", peer)
+        var jp = rh_call_0(rh_gp(req.share(), "json"), req)
+        return promise_then(promise_resolve(jp), rh_mk_cb("rpc_got_json", jst), rh_mk_cb("rpc_bad_json", JsVal.of_undefined()))
+    }
+    if op == "rpc_bad_json" {
+        return make_text_response("body is not JSON", 400)
+    }
+    if op == "rpc_got_json" {
+        var body = rh_arg(args, 0)
+        var schema = client_request_schema()
+        var env = rh_call_1(rh_gp(schema.share(), "safeParse"), schema, body.share())
+        var succ = rh_gp(env.share(), "success")
+        if !(succ.tag() == TAG_BOOL && succ.as_bool()) {
+            return rh_invalid_envelope_response(body, JsVal.of_array())
+        }
+        var msg = rh_gp(env, "data")
+        var m_name = rh_gp(msg.share(), "method").as_str()
+        var m_id = rh_gp(msg.share(), "rpcId").as_str()
+        var endpoint = rh_gp(st.share(), "endpoint").as_str()
+        if m_name != endpoint {
+            var emsg = "method " + js_json_stringify(JsVal.of_str(m_name)) + " does not match endpoint " + js_json_stringify(JsVal.of_str(endpoint))
+            var det = JsVal.of_object()
+            det.set_str("issues", JsVal.of_array())
+            return rh_error_response(m_id, "gateway/bad-request", emsg, det)
+        }
+        var handler = rh_gp(st.share(), "handler")
+        var req = rh_gp(st.share(), "req")
+        var peer = rh_gp(st, "peer")
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        var hp = JsVal.of_undefined()
+        try {
+            hp = rh_call_4(handler, JsVal.of_undefined(), JsVal.of_str(endpoint), rh_gp(msg, "payload"), rh_gp(req, "signal"), peer)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            return make_text_response("handler failure: " + rh_error_string(err_v), 500)
+        }
+        var hst = JsVal.of_object()
+        hst.set_str("rpcId", JsVal.of_str(m_id))
+        return promise_then(promise_resolve(hp), rh_mk_cb("rpc_handler_ok", hst), rh_mk_cb("rpc_handler_err", JsVal.of_undefined()))
+    }
+    if op == "rpc_handler_ok" {
+        return rh_full_response(rh_gp(st, "rpcId").as_str(), rh_arg(args, 0))
+    }
+    if op == "rpc_handler_err" {
+        return make_text_response("handler failure: " + rh_error_string(rh_arg(args, 0)), 500)
+    }
+    if op == "channel_http_handler" {
+        var req = rh_arg(args, 0)
+        var res = rh_arg(args, 1)
+        var adm = rh_admit(rh_gp(st.share(), "svc"), req.share())
+        if rh_has_own(adm.share(), "rejection") {
+            var code = rh_gp(adm, "rejection").as_int()
+            var _wh = rh_call_1(rh_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(code))
+            var body = "forbidden"
+            if code == 401 { body = "unauthorized" }
+            var _e = rh_call_1(rh_gp(res.share(), "end"), res, JsVal.of_str(body))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return bridge(req, res, rh_gp(st, "fetchHandler"), rh_gp(adm, "peer"), JsVal.of_int(DEFAULT_MAX_REQUEST_BODY_BYTES))
+    }
+    if op == "eff_fetch_route" {
+        var svc = rh_gp(st.share(), "svc")
+        var path_s = rh_gp(st.share(), "path").as_str()
+        var route_map = rh_gp(svc, "_fetchRoutes")
+        if rh_has_own(route_map.share(), path_s.clone()) {
+            var msg = "connection: exact Fetch route " + js_json_stringify(JsVal.of_str(path_s)) + " is already registered"
+            throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+        }
+        route_map.set_str(path_s.clone(), rh_gp(st, "reg"))
+        var dst = JsVal.of_object()
+        dst.set_str("routes", route_map)
+        dst.set_str("path", JsVal.of_str(path_s))
+        return rh_mk_cb("eff_fetch_route_dispose", dst)
+    }
+    if op == "eff_fetch_route_dispose" {
+        var route_map = rh_gp(st.share(), "routes")
+        var path_s = rh_gp(st, "path").as_str()
+        var _d = route_map.delete_own(JsKey.str(path_s))
+        return JsVal.of_undefined()
+    }
+    if op == "eff_channel" {
+        var owner = rh_gp(st.share(), "owner")
+        var ws = rh_gp(owner, "webServer")
+        return rh_call_1(rh_gp(ws.share(), "register"), ws, rh_gp(st, "route"))
+    }
+    if op == "eff_interceptor" {
+        var svc = rh_gp(st.share(), "svc")
+        var channel = rh_gp(st.share(), "channel").as_str()
+        var inters = rh_gp(svc, "_interceptors")
+        if rh_has_own(inters.share(), channel.clone()) {
+            var msg = "connection: shared RPC channel " + js_json_stringify(JsVal.of_str(channel)) + " already has an interceptor"
+            throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+        }
+        inters.set_str(channel.clone(), rh_gp(st, "inter"))
+        var dst = JsVal.of_object()
+        dst.set_str("inters", inters)
+        dst.set_str("channel", JsVal.of_str(channel))
+        return rh_mk_cb("eff_interceptor_dispose", dst)
+    }
+    if op == "eff_interceptor_dispose" {
+        var inters = rh_gp(st.share(), "inters")
+        var channel = rh_gp(st, "channel").as_str()
+        var _d = inters.delete_own(JsKey.str(channel))
+        return JsVal.of_undefined()
+    }
+    if op == "rpc_handle" {
+        return rh_register_channel(rh_gp(st.share(), "svc"), rh_gp(st, "owner"), rh_arg(args, 0).as_str(), rh_arg(args, 1))
+    }
+    if op == "rpc_intercept" {
+        return rh_register_interceptor(rh_gp(st.share(), "svc"), rh_gp(st, "owner"), rh_arg(args, 0).as_str(), rh_arg(args, 1), rh_arg(args, 2))
+    }
+    if op == "fetch_register" {
+        return rh_register_fetch_route(rh_gp(st.share(), "svc"), rh_gp(st, "owner"), rh_arg(args, 0))
+    }
+    if op == "publish_peer" {
+        return rh_publish_peer(st, rh_arg(args, 0))
+    }
+    if op == "release_noop" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "release_api" {
+        var cached = rh_gp(st.share(), "released")
+        if !is_nullable(cached.share()) {
+            return cached
+        }
+        var peers = rh_gp(st.share(), "peers")
+        var pid = rh_gp(st.share(), "id").as_str()
+        var _del = peers.delete_own(JsKey.str(pid))
+        var p = rh_gp(st.share(), "peer")
+        var rel = rh_call_0(rh_gp(p.share(), "dispose"), p)
+        st.set_str("released", rel.share())
+        return rel
+    }
+    if op == "shared_body_mode" {
+        var info = rh_arg(args, 0)
+        var method = rh_gp(info.share(), "method").as_str()
+        var pathname = rh_gp(rh_gp(info, "url"), "pathname").as_str()
+        var route_map = rh_gp(st, "_fetchRoutes")
+        var route = rh_gp(route_map, pathname)
+        if !is_nullable(route.share()) && rh_arr_has_str(rh_gp(route.share(), "methods"), method) {
+            return rh_gp(route, "requestBody")
+        }
+        return JsVal.of_str("buffered")
+    }
+    if op == "shared_fetch" {
+        var req = rh_arg(args, 0)
+        var peer = rh_arg(args, 1)
+        var svc = rh_gp(st.share(), "svc")
+        var channel = rh_gp(st, "channel").as_str()
+        var url_obj = parse_http_url(rh_gp(req.share(), "url").as_str())
+        var pathname = rh_gp(url_obj, "pathname").as_str()
+        var route_map = rh_gp(svc.share(), "_fetchRoutes")
+        var route = rh_gp(route_map, pathname.clone())
+        var method = rh_gp(req.share(), "method").as_str()
+        if !is_nullable(route.share()) && rh_arr_has_str(rh_gp(route.share(), "methods"), method) {
+            var kind = rh_gp(rh_gp(peer, "principal"), "kind")
+            if kind.tag() != TAG_STR || kind.as_str() != "owner" {
+                return promise_resolve(make_text_response("forbidden", 403))
+            }
+            return rh_call_1(rh_gp(route.share(), "fetch"), route, req)
+        }
+        var endpoint = rh_endpoint_from_path(channel.clone(), pathname)
+        var inters = rh_gp(svc, "_interceptors")
+        var inter = rh_gp(inters, channel)
+        if endpoint.len() == 0 || is_nullable(inter.share()) {
+            return promise_resolve(make_text_response("not found", 404))
+        }
+        var matches_ok = rh_call_1(rh_gp(inter.share(), "matches"), inter.share(), JsVal.of_str(endpoint))
+        if !(matches_ok.tag() == TAG_BOOL && matches_ok.as_bool()) {
+            return promise_resolve(make_text_response("not found", 404))
+        }
+        var fh = rh_gp(inter, "fetchHandler")
+        return rh_call_2(rh_gp(fh.share(), "fetch"), fh, req, peer)
+    }
+    if op == "requestRejection" {
+        var adm = rh_admit(this_arg, rh_arg(args, 0))
+        if rh_has_own(adm.share(), "rejection") {
+            return rh_gp(adm, "rejection")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "admit" {
+        return rh_admit(this_arg, rh_arg(args, 0))
+    }
+    if op == "createPeer" {
+        var owner_ctx = rh_gp(this_arg, "ctx")
+        return peer_create(owner_ctx, rh_arg(args, 0))
+    }
+    if op == "admitConnection" {
+        var adm = rh_admit(this_arg.share(), rh_arg(args, 0))
+        if rh_has_own(adm.share(), "rejection") {
+            return adm
+        }
+        var p = rh_gp(adm, "peer")
+        var pid = rh_gp(p.share(), "id").as_str()
+        var peers = rh_gp(this_arg, "_peers")
+        var rec = rh_gp(peers.share(), pid.clone())
+        if is_nullable(rec.share()) {
+            var out = JsVal.of_object()
+            out.set_str("peer", p)
+            out.set_str("release", rh_mk_cb("release_noop", JsVal.of_undefined()))
+            return out
+        }
+        var owns = rh_gp(rec.share(), "ownsSocket")
+        if owns.tag() == TAG_BOOL && owns.as_bool() {
+            var rej = JsVal.of_object()
+            rej.set_str("rejection", JsVal.of_int(409))
+            return rej
+        }
+        rec.set_str("ownsSocket", JsVal.of_bool(true))
+        var rst = JsVal.of_object()
+        rst.set_str("peers", peers)
+        rst.set_str("id", JsVal.of_str(pid))
+        rst.set_str("peer", p.share())
+        rst.set_str("released", JsVal.of_undefined())
+        var out2 = JsVal.of_object()
+        out2.set_str("peer", p)
+        out2.set_str("release", rh_mk_cb("release_api", rst))
+        return out2
+    }
+    if op == "authorizeConnect" {
+        var req = rh_arg(args, 0)
+        var res = rh_arg(args, 1)
+        var disp = rh_gp(this_arg.share(), "_disposed")
+        var is_disp = disp.tag() == TAG_BOOL && disp.as_bool()
+        if !rh_is_trusted(this_arg.share(), req.share()) || is_disp {
+            var status = 403
+            var body = "forbidden"
+            if is_disp {
+                status = 401
+                body = "unauthorized"
+            }
+            var _wh = rh_call_1(rh_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(status))
+            var _e = rh_call_1(rh_gp(res.share(), "end"), res, JsVal.of_str(body))
+            return JsVal.of_undefined()
+        }
+        var owner = rh_gp(this_arg.share(), "_owner")
+        var ba = rh_gp(this_arg.share(), "_browserAuth")
+        return rh_call_4(rh_gp(ba.share(), "authorizeConnect"), ba, req, res, JsVal.of_bool(rh_is_secure(owner)), rh_mk_cb("publish_peer", this_arg))
+    }
+    if op == "authorizeIndex" {
+        var owner = rh_gp(this_arg.share(), "ctx")
+        var ba = rh_gp(this_arg, "_browserAuth")
+        var a = List<JsVal>.new()
+        a.push(rh_arg(args, 0))
+        a.push(rh_arg(args, 1))
+        a.push(JsVal.of_bool(rh_is_secure(owner)))
+        return proxy_apply(rh_gp(ba.share(), "authorizeIndex"), ba, a)
+    }
+    if op == "authenticatedUrl" {
+        var ba = rh_gp(this_arg, "_browserAuth")
+        return rh_call_1(rh_gp(ba.share(), "authenticatedUrl"), ba, rh_arg(args, 0))
+    }
+    if op == "createSharedFetchHandler" {
+        var channel = rh_arg(args, 0).as_str()
+        var hst = JsVal.of_object()
+        hst.set_str("svc", this_arg.share())
+        hst.set_str("channel", JsVal.of_str(channel))
+        var h = JsVal.of_object()
+        h.set_str("requestBodyMode", rh_mk_cb("shared_body_mode", this_arg))
+        h.set_str("fetch", rh_mk_cb("shared_fetch", hst))
+        return h
+    }
+    return JsVal.of_undefined()
+}
+
+type RhCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rh_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RhCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+type RhProxyHandler as JsProxyHandler {
+    pub svc JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        var _t = target
+        if prop.is_str() {
+            var ks = prop.str_key.clone()
+            if ks == "rpc" {
+                var owner = rh_gp(receiver, "ctx")
+                var rst = JsVal.of_object()
+                rst.set_str("svc", .svc.share())
+                rst.set_str("owner", owner)
+                var obj = JsVal.of_object()
+                obj.set_str("handle", rh_mk_cb("rpc_handle", rst.share()))
+                obj.set_str("intercept", rh_mk_cb("rpc_intercept", rst))
+                return obj
+            }
+            if ks == "fetch" {
+                var owner2 = rh_gp(receiver, "ctx")
+                var fst = JsVal.of_object()
+                fst.set_str("svc", .svc.share())
+                fst.set_str("owner", owner2)
+                var obj2 = JsVal.of_object()
+                obj2.set_str("register", rh_mk_cb("fetch_register", fst))
+                return obj2
+            }
+        }
+        return proxy_get(.svc.share(), prop, .svc.share())
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        var _r = receiver
+        return proxy_set(target.share(), prop, value, target)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if prop.is_str() {
+            var ks = prop.str_key.clone()
+            if ks == "rpc" || ks == "fetch" {
+                return true
+            }
+        }
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = RhProxyHandler { svc: .svc.share() }
+        return h
+    }
+}
+
+/// Shared prototype for `HostConnectionService` (inherits `Service.prototype`).
+pub fn js_host_connection_service_proto() JsVal {
+    if _rh_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(rh_gp(Service.ctor_js(), "prototype"))
+        p.set_str("requestRejection", rh_mk_cb("requestRejection", JsVal.of_undefined()))
+        p.set_str("admit", rh_mk_cb("admit", JsVal.of_undefined()))
+        p.set_str("createPeer", rh_mk_cb("createPeer", JsVal.of_undefined()))
+        p.set_str("admitConnection", rh_mk_cb("admitConnection", JsVal.of_undefined()))
+        p.set_str("authorizeConnect", rh_mk_cb("authorizeConnect", JsVal.of_undefined()))
+        p.set_str("authorizeIndex", rh_mk_cb("authorizeIndex", JsVal.of_undefined()))
+        p.set_str("authenticatedUrl", rh_mk_cb("authenticatedUrl", JsVal.of_undefined()))
+        p.set_str("createSharedFetchHandler", rh_mk_cb("createSharedFetchHandler", JsVal.of_undefined()))
+        _rh_proto_box.push(p.move)
+    }
+    return _rh_proto_box.get(0).share()
+}
+
+/// JS constructor for `HostConnectionService` (`extends Service`).
+pub fn host_connection_service_ctor() JsVal {
+    if _rh_ctor_box.len() == 0 {
+        var cb JsCallable = RhCb { op: "svc_ctor", st: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("HostConnectionService", Service.ctor_js(), cb)
+        var sub_proto = js_host_connection_service_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _rh_ctor_box.push(ctor.move)
+    }
+    return _rh_ctor_box.get(0).share()
+}
+
+/// Construct a `HostConnectionService` provided as `ctx.connection`.
+pub fn host_connection_service_create(ctx_js JsVal, trusted_hosts JsVal, browser_auth JsVal) JsVal {
+    var root_id = 0
+    var rid = rh_gp(ctx_js.share(), "_root_id")
+    if rid.tag() == TAG_INT {
+        root_id = rid.as_int()
+    }
+    var ctx = Context { js_val: ctx_js.share(), root_id: root_id }
+    var svc = JsVal.of_object_with_proto(js_host_connection_service_proto())
+
+    var pr = JsVal.of_object()
+    pr.set_str("kind", JsVal.of_str("owner"))
+    var bopts = JsVal.of_object()
+    bopts.set_str("principal", pr)
+    var browser_peer = peer_create(ctx_js.share(), bopts)
+
+    var allows_remote = false
+    if trusted_hosts.tag() == TAG_ARRAY {
+        var i = 0
+        while i < trusted_hosts.arr_len() {
+            var item = trusted_hosts.arr_get(i)
+            if item.tag() == TAG_STR && is_remote_authority(item.as_str()) {
+                allows_remote = true
+            }
+            i = i + 1
+        }
+    }
+
+    svc.set_str("_owner", ctx_js.share())
+    svc.set_str("_trustedHosts", trusted_hosts)
+    svc.set_str("_browserAuth", browser_auth)
+    svc.set_str("_browserPeer", browser_peer.share())
+    svc.set_str("_peers", JsVal.of_object())
+    svc.set_str("_interceptors", JsVal.of_object())
+    svc.set_str("_fetchRoutes", JsVal.of_object())
+    svc.set_str("_disposed", JsVal.of_bool(false))
+    svc.set_str("browserPeer", browser_peer)
+    svc.set_str("allowsRemoteAuthorities", JsVal.of_bool(allows_remote))
+
+    var tracker_js = JsVal.of_object()
+    tracker_js.set_str("associate", JsVal.of_str("connection"))
+    tracker_js.set_str("property", JsVal.of_str("ctx"))
+    var _dn = define_property_str(svc.share(), "name", JsVal.of_str("connection"))
+    var _dt = define_property(svc.share(), JsKey.sym(sym_tracker()), tracker_js)
+
+    var ph JsProxyHandler = RhProxyHandler { svc: svc.share() }
+    var proxied = create_proxy(svc.share(), ph)
+    var _c = Service.construct(proxied.share(), ctx, JsVal.of_str("connection"))
+
+    var _ef = rh_call_2(rh_gp(ctx_js.share(), "effect"), ctx_js, rh_mk_cb("eff_peers", svc.share()), JsVal.of_str("client-connection: Peer scopes"))
+
+    return proxied
+}

@@ -1,0 +1,966 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-client-connection` Batch 2 (PLAN-231).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use dsh_client_connection.browser_auth.browser_auth_create
+use dsh_client_connection.http_bridge.DEFAULT_MAX_REQUEST_BODY_BYTES
+use dsh_client_connection.http_bridge.bridge
+use dsh_client_connection.http_bridge.make_fetch_request
+use dsh_client_connection.http_bridge.make_fetch_response
+use dsh_client_connection.http_bridge.make_text_response
+use dsh_client_connection.rpc_host.host_connection_service_create
+use dsh_client_connection.index.PLUGIN_NAME
+use dsh_client_connection.index.apply
+use dsh_client_connection.index.connection_inject
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const B64_URL Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn has_key(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT {
+        return false
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn str_or(v JsVal, def Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return def
+}
+
+fn int_or(v JsVal, def int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return def
+}
+
+fn bool_or(v JsVal, def bool) bool {
+    if v.tag() == TAG_BOOL {
+        return v.as_bool()
+    }
+    return def
+}
+
+fn starts_with(s Str, p Str) bool {
+    if p.len() > s.len() { return false }
+    return s.slice(0, p.len()).to(Str) == p
+}
+
+fn index_of_cp(s Str, cp int) int {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == cp { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn b64url_42() Str {
+    var bytes = List<int>.new()
+    var k = 0
+    while k < 32 {
+        bytes.push(0x42)
+        k = k + 1
+    }
+    var out = ""
+    var n = bytes.len()
+    var i = 0
+    while i < n {
+        var b0 = bytes.get(i)
+        var has1 = i + 1 < n
+        var has2 = i + 2 < n
+        var b1 = 0
+        var b2 = 0
+        if has1 { b1 = bytes.get(i + 1) }
+        if has2 { b2 = bytes.get(i + 2) }
+        var triple = b0 * 65536 + b1 * 256 + b2
+        out = out + B64_URL.slice((triple / 262144) % 64, ((triple / 262144) % 64) + 1).to(Str)
+        out = out + B64_URL.slice((triple / 4096) % 64, ((triple / 4096) % 64) + 1).to(Str)
+        if has1 { out = out + B64_URL.slice((triple / 64) % 64, ((triple / 64) % 64) + 1).to(Str) }
+        if has2 { out = out + B64_URL.slice(triple % 64, (triple % 64) + 1).to(Str) }
+        i = i + 3
+    }
+    return out
+}
+
+fn emit(case_id Str, step int, op Str, payload JsVal) void {
+    var env = JsVal.of_object()
+    env.set_str("case", JsVal.of_str(case_id))
+    env.set_str("step", JsVal.of_int(step))
+    env.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        env.set_str(k.clone(), gp(payload.share(), k))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(env))
+}
+
+fn _two(a JsVal, b JsVal) List<JsVal> {
+    var xs = List<JsVal>.new()
+    xs.push(a.move)
+    xs.push(b.move)
+    return xs
+}
+
+type OkCb as JsCallable {
+    pub box JsVal
+    fn invoke(_t JsVal, args List<JsVal>) JsVal {
+        .box.share().set_str("done", JsVal.of_bool(true))
+        .box.share().set_str("rejected", JsVal.of_bool(false))
+        .box.share().set_str("val", arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = OkCb { box: .box.share() }
+        return c
+    }
+}
+
+type ErrCb as JsCallable {
+    pub box JsVal
+    fn invoke(_t JsVal, args List<JsVal>) JsVal {
+        .box.share().set_str("done", JsVal.of_bool(true))
+        .box.share().set_str("rejected", JsVal.of_bool(true))
+        .box.share().set_str("val", arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = ErrCb { box: .box.share() }
+        return c
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    box.set_str("rejected", JsVal.of_bool(false))
+    if is_nullable(p.share()) || p.tag() != TAG_OBJECT {
+        box.set_str("done", JsVal.of_bool(true))
+        box.set_str("val", p)
+        return box
+    }
+    var tf = gp(p.share(), "then")
+    if tf.tag() != TAG_FUNC {
+        box.set_str("done", JsVal.of_bool(true))
+        box.set_str("val", p)
+        return box
+    }
+    var on_ok = register_js_function("ok", FN_REGULAR, false, JsVal.of_undefined(), OkCb { box: box.share() })
+    var on_err = register_js_function("err", FN_REGULAR, false, JsVal.of_undefined(), ErrCb { box: box.share() })
+    var _r = proxy_apply(tf, p, _two(on_ok, on_err))
+    drain_microtasks()
+    return box
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn fire_ev(st JsVal, ev Str) void {
+    var listeners = gp(st, "listeners")
+    var arr = gp(listeners, ev)
+    if arr.tag() != TAG_ARRAY { return }
+    var snap = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        snap.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    var j = 0
+    while j < snap.arr_len() {
+        var _r = call_0(snap.arr_get(j), JsVal.of_undefined())
+        j = j + 1
+    }
+}
+
+fn t_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "res_on" {
+        var ev = arg(args, 0).as_str()
+        var fn_v = arg(args, 1)
+        var ls = gp(st, "listeners")
+        var a = gp(ls.share(), ev.clone())
+        if a.tag() != TAG_ARRAY {
+            a = JsVal.of_array()
+            ls.set_str(ev, a.share())
+        }
+        a.arr_push(fn_v)
+        return st
+    }
+    if op == "res_once" {
+        var ev = arg(args, 0).as_str()
+        var fn_v = arg(args, 1)
+        var wst = JsVal.of_object()
+        wst.set_str("st", st.share())
+        wst.set_str("ev", JsVal.of_str(ev.clone()))
+        wst.set_str("fn", fn_v)
+        var wrap = mk_cb("res_once_wrap", wst.share())
+        wst.set_str("wrap", wrap.share())
+        return call_2(gp(st.share(), "on"), st, JsVal.of_str(ev), wrap)
+    }
+    if op == "res_once_wrap" {
+        var res = gp(st.share(), "st")
+        var ev = gp(st.share(), "ev").as_str()
+        var wrap = gp(st.share(), "wrap")
+        var _off = call_2(gp(res.share(), "off"), res, JsVal.of_str(ev), wrap)
+        return call_0(gp(st, "fn"), JsVal.of_undefined())
+    }
+    if op == "res_off" {
+        var ev = arg(args, 0).as_str()
+        var fn_v = arg(args, 1)
+        var ls = gp(st, "listeners")
+        var a = gp(ls.share(), ev.clone())
+        if a.tag() != TAG_ARRAY { return st }
+        var na = JsVal.of_array()
+        var i = 0
+        while i < a.arr_len() {
+            var item = a.arr_get(i)
+            if !item.same_ref(fn_v.share()) {
+                na.arr_push(item)
+            }
+            i = i + 1
+        }
+        ls.set_str(ev, na)
+        return st
+    }
+    if op == "res_wh" {
+        st.set_str("status", arg(args, 0))
+        var hdrs = arg(args, 1)
+        if hdrs.tag() == TAG_OBJECT {
+            var ch = gp(hdrs.share(), "connection")
+            if ch.tag() == TAG_STR { st.set_str("connHdr", ch) }
+            var sc = gp(hdrs, "set-cookie")
+            if sc.tag() == TAG_STR { st.set_str("setCookie", sc) }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "res_write" {
+        var chunk = arg(args, 0)
+        var chunks = gp(st.share(), "chunks")
+        var txt = str_or(chunk.share(), "")
+        chunks.arr_push(JsVal.of_str(txt))
+        var wc = int_or(gp(st.share(), "writeCount"), 0) + 1
+        st.set_str("writeCount", JsVal.of_int(wc))
+        if bool_or(gp(st.share(), "abortOnFirst"), false) && wc == 1 {
+            fire_ev(st.share(), "close")
+        }
+        if bool_or(gp(st.share(), "falseOnce"), false) && wc == 1 {
+            var _q = promise_then(promise_resolve(JsVal.of_undefined()), mk_cb("fire_drain", st), JsVal.of_undefined())
+            return JsVal.of_bool(false)
+        }
+        return JsVal.of_bool(true)
+    }
+    if op == "fire_drain" {
+        fire_ev(st, "drain")
+        return JsVal.of_undefined()
+    }
+    if op == "res_end" {
+        var b = arg(args, 0)
+        if b.tag() == TAG_STR {
+            gp(st.share(), "chunks").arr_push(b)
+        }
+        st.set_str("writableEnded", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "req_destroy" {
+        st.set_str("destroyed", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "iter_self" {
+        var ist = JsVal.of_object()
+        ist.set_str("chunks", st)
+        ist.set_str("idx", JsVal.of_int(0))
+        var it = JsVal.of_object()
+        it.set_str("next", mk_cb("iter_next", ist))
+        return it
+    }
+    if op == "iter_next" {
+        var chunks = gp(st.share(), "chunks")
+        var idx = int_or(gp(st.share(), "idx"), 0)
+        var r = JsVal.of_object()
+        if idx >= chunks.arr_len() {
+            r.set_str("done", JsVal.of_bool(true))
+            r.set_str("value", JsVal.of_undefined())
+            return promise_resolve(r)
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        r.set_str("done", JsVal.of_bool(false))
+        r.set_str("value", chunks.arr_get(idx))
+        return promise_resolve(r)
+    }
+    if op == "mode_buf" { return JsVal.of_str("buffered") }
+    if op == "mode_stream" { return JsVal.of_str("streaming") }
+    if op == "fetch_ok" { return promise_resolve(make_text_response("ok", 200)) }
+    if op == "fetch_204" { return promise_resolve(make_fetch_response(204, JsVal.of_undefined(), JsVal.of_object())) }
+    if op == "fetch_echo" {
+        var req = arg(args, 0)
+        st.set_str("url", gp(req.share(), "url"))
+        var tr = await_p(call_0(gp(req.share(), "text"), req))
+        st.set_str("text", gp(tr, "val"))
+        return promise_resolve(make_text_response("{\"done\":true}", 201))
+    }
+    if op == "fetch_stream_body" {
+        var body = JsVal.of_object()
+        body.set_prop(JsKey.sym(sym_async_iterator()), mk_cb("iter_self", st))
+        return promise_resolve(make_fetch_response(200, body, JsVal.of_object()))
+    }
+    if op == "ctx_get" { return gp(st, str_or(arg(args, 0), "")) }
+    if op == "ctx_provide" {
+        st.set_str(str_or(arg(args, 0), ""), arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_effect" {
+        var d = call_0(arg(args, 0), JsVal.of_undefined())
+        var dst = JsVal.of_object()
+        dst.set_str("d", d)
+        return mk_cb("ctx_eff_wrap", dst)
+    }
+    if op == "ctx_eff_wrap" {
+        var d = gp(st, "d")
+        if d.tag() == TAG_FUNC {
+            return promise_resolve(call_0(d, JsVal.of_undefined()))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "ctx_on" {
+        var ev = str_or(arg(args, 0), "")
+        var fn_v = arg(args, 1)
+        var ls = gp(st, "events")
+        var a = gp(ls.share(), ev.clone())
+        if a.tag() != TAG_ARRAY {
+            a = JsVal.of_array()
+            ls.set_str(ev, a.share())
+        }
+        a.arr_push(fn_v)
+        return mk_cb("noop", JsVal.of_undefined())
+    }
+    if op == "ctx_wf" {
+        return call_0(arg(args, 3), JsVal.of_undefined())
+    }
+    if op == "ctx_inject" {
+        var deps = arg(args, 0)
+        var cb = arg(args, 1)
+        var svcs = gp(st.share(), "services")
+        var ok_all = true
+        var i = 0
+        while i < deps.arr_len() {
+            var dk = str_or(deps.arr_get(i), "")
+            if is_nullable(gp(svcs.share(), dk)) {
+                ok_all = false
+            }
+            i = i + 1
+        }
+        if ok_all {
+            var _r = call_1(cb, JsVal.of_undefined(), gp(st, "ctx"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ws_reg" {
+        var route = arg(args, 0)
+        var p = str_or(gp(route.share(), "path"), "")
+        st.set_str(p.clone(), route)
+        var dst = JsVal.of_object()
+        dst.set_str("routes", st)
+        dst.set_str("path", JsVal.of_str(p))
+        return mk_cb("ws_unreg", dst)
+    }
+    if op == "ws_unreg" {
+        var _d = gp(st.share(), "routes").delete_own(JsKey.str(str_or(gp(st, "path"), "")))
+        return JsVal.of_undefined()
+    }
+    if op == "cred_mod" {
+        var fn_v = arg(args, 1)
+        var cur = gp(st.share(), "rec")
+        var r = await_p(call_1(fn_v, JsVal.of_undefined(), cur))
+        var next = gp(r, "val")
+        if next.tag() != TAG_UNDEF { st.set_str("rec", next) }
+        return promise_resolve(gp(st, "rec"))
+    }
+    if op == "rpc_ok_1" {
+        var r = JsVal.of_object()
+        r.set_str("ok", JsVal.of_bool(true))
+        r.set_str("value", JsVal.of_int(1))
+        return promise_resolve(r)
+    }
+    if op == "match_demo" { return JsVal.of_bool(starts_with(str_or(arg(args, 0), ""), "demo/")) }
+    if op == "match_true" { return JsVal.of_bool(true) }
+    if op == "rpc_demo" {
+        var ep = str_or(arg(args, 0), "")
+        if ep == "demo/boom" {
+            return promise_reject(new_error_with_stack("kaboom", "Error: kaboom"))
+        }
+        if ep == "demo/bin" {
+            var val = JsVal.of_object()
+            val.set_str("image", JsVal.of_null())
+            var b = JsVal.of_array()
+            b.arr_push(JsVal.of_int(1))
+            b.arr_push(JsVal.of_int(2))
+            b.arr_push(JsVal.of_int(3))
+            var path = JsVal.of_array()
+            path.arr_push(JsVal.of_str("image"))
+            var att = JsVal.of_object()
+            att.set_str("path", path)
+            att.set_str("bytes", b)
+            var atts = JsVal.of_array()
+            atts.arr_push(att)
+            var r = JsVal.of_object()
+            r.set_str("ok", JsVal.of_bool(true))
+            r.set_str("value", val)
+            r.set_str("attachments", atts)
+            return promise_resolve(r)
+        }
+        var ev = JsVal.of_object()
+        ev.set_str("echo", arg(args, 1))
+        var r2 = JsVal.of_object()
+        r2.set_str("ok", JsVal.of_bool(true))
+        r2.set_str("value", ev)
+        r2.set_str("attachments", JsVal.of_array())
+        return promise_resolve(r2)
+    }
+    if op == "fetch_uploaded" {
+        return promise_resolve(make_text_response("uploaded", 201))
+    }
+    return JsVal.of_undefined()
+}
+
+fn mk_fake_res(false_once bool, abort_first bool) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("status", JsVal.of_int(0))
+    st.set_str("connHdr", JsVal.of_str(""))
+    st.set_str("setCookie", JsVal.of_str(""))
+    st.set_str("chunks", JsVal.of_array())
+    st.set_str("writableEnded", JsVal.of_bool(false))
+    st.set_str("destroyed", JsVal.of_bool(false))
+    st.set_str("writeCount", JsVal.of_int(0))
+    st.set_str("falseOnce", JsVal.of_bool(false_once))
+    st.set_str("abortOnFirst", JsVal.of_bool(abort_first))
+    st.set_str("listeners", JsVal.of_object())
+    st.set_str("on", mk_cb("res_on", st.share()))
+    st.set_str("once", mk_cb("res_once", st.share()))
+    st.set_str("off", mk_cb("res_off", st.share()))
+    st.set_str("writeHead", mk_cb("res_wh", st.share()))
+    st.set_str("write", mk_cb("res_write", st.share()))
+    st.set_str("end", mk_cb("res_end", st.share()))
+    return st
+}
+
+fn mk_fake_req(method Str, url Str, hdrs JsVal, chunks JsVal, unread bool) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("method", JsVal.of_str(method))
+    req.set_str("url", JsVal.of_str(url))
+    req.set_str("headers", hdrs)
+    req.set_str("destroyed", JsVal.of_bool(false))
+    req.set_str("destroy", mk_cb("req_destroy", req.share()))
+    if unread {
+        req.set_str("readableEnded", JsVal.of_bool(false))
+    } else {
+        req.set_str("readableEnded", JsVal.of_bool(true))
+        req.set_prop(JsKey.sym(sym_async_iterator()), mk_cb("iter_self", chunks))
+    }
+    return req
+}
+
+fn join_chunks(arr JsVal) Str {
+    var out = ""
+    var i = 0
+    while i < arr.arr_len() {
+        out = out + str_or(arr.arr_get(i), "")
+        i = i + 1
+    }
+    return out
+}
+
+fn mk_auth_ctx(extra_att JsVal) JsVal {
+    var route_map = JsVal.of_object()
+    var rp = JsVal.of_object()
+    rp.set_str("version", JsVal.of_int(1))
+    rp.set_str("secret", JsVal.of_str(b64url_42()))
+    var rec = JsVal.of_object()
+    rec.set_str("kind", JsVal.of_str("grant"))
+    rec.set_str("payload", rp)
+    var cst = JsVal.of_object()
+    cst.set_str("rec", rec)
+    var creds = JsVal.of_object()
+    creds.set_str("modifyRecord", mk_cb("cred_mod", cst))
+    var ws = JsVal.of_object()
+    ws.set_str("host", JsVal.of_str("127.0.0.1"))
+    ws.set_str("protocol", JsVal.of_str("http:"))
+    ws.set_str("register", mk_cb("ws_reg", route_map.share()))
+
+    var ctx = Context.new().js_val
+    var _pc = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("credentials"), creds)
+    var _pw = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("webServer"), ws)
+    if !is_nullable(extra_att.share()) {
+        var _pa = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("attachments"), extra_att)
+    }
+
+    var h = JsVal.of_object()
+    h.set_str("ctx", ctx)
+    h.set_str("routes", route_map)
+    return h
+}
+
+fn mk_browser_auth(owner JsVal) JsVal {
+    var rp = JsVal.of_object()
+    rp.set_str("version", JsVal.of_int(1))
+    rp.set_str("secret", JsVal.of_str(b64url_42()))
+    var rec = JsVal.of_object()
+    rec.set_str("kind", JsVal.of_str("grant"))
+    rec.set_str("payload", rp)
+    var cst = JsVal.of_object()
+    cst.set_str("rec", rec)
+    var store = JsVal.of_object()
+    store.set_str("modifyRecord", mk_cb("cred_mod", cst))
+    return gp(await_p(browser_auth_create(owner, store, JsVal.of_int(30))), "val")
+}
+
+fn rpc_post(fh JsVal, peer JsVal, url Str, ct Str, body Str) JsVal {
+    var h = JsVal.of_object()
+    if ct.len() > 0 { h.set_str("content-type", JsVal.of_str(ct)) }
+    var req = make_fetch_request(url, "POST", h, JsVal.of_str(body.clone()), JsVal.of_undefined(), body)
+    return gp(await_p(call_2(gp(fh.share(), "fetch"), fh, req, peer)), "val")
+}
+
+fn case_1() void {
+    var id = "case_1_http_bridge_buffered_streaming_backpressure"
+    var pr = JsVal.of_object()
+    pr.set_str("kind", JsVal.of_str("owner"))
+    var peer = JsVal.of_object()
+    peer.set_str("id", JsVal.of_str("p1"))
+    peer.set_str("principal", pr)
+
+    var h1 = JsVal.of_object()
+    h1.set_str("content-length", JsVal.of_str("20"))
+    var c1 = JsVal.of_array()
+    c1.arr_push(JsVal.of_str("{\"a\":1}"))
+    var r1 = mk_fake_req("POST", "/api/echo", h1, c1, false)
+    var s1 = mk_fake_res(false, false)
+    var ah1 = JsVal.of_object()
+    ah1.set_str("requestBodyMode", mk_cb("mode_buf", JsVal.of_undefined()))
+    ah1.set_str("fetch", mk_cb("fetch_ok", JsVal.of_undefined()))
+    var _b1 = await_p(bridge(r1.share(), s1.share(), ah1, peer.share(), JsVal.of_int(10)))
+
+    var c2 = JsVal.of_array()
+    c2.arr_push(JsVal.of_str("123456"))
+    c2.arr_push(JsVal.of_str("78901"))
+    var r2 = mk_fake_req("POST", "/api/echo", JsVal.of_object(), c2, false)
+    var s2 = mk_fake_res(false, false)
+    var ah2 = JsVal.of_object()
+    ah2.set_str("requestBodyMode", mk_cb("mode_buf", JsVal.of_undefined()))
+    ah2.set_str("fetch", mk_cb("fetch_ok", JsVal.of_undefined()))
+    var _b2 = await_p(bridge(r2.share(), s2.share(), ah2, peer.share(), JsVal.of_int(10)))
+
+    var echo_st = JsVal.of_object()
+    var h3 = JsVal.of_object()
+    h3.set_str("content-type", JsVal.of_str("application/json"))
+    var c3 = JsVal.of_array()
+    c3.arr_push(JsVal.of_str("{\"hi\":\"ok\"}"))
+    var r3 = mk_fake_req("POST", "/api/echo?x=1", h3, c3, false)
+    var s3 = mk_fake_res(false, false)
+    var ah3 = JsVal.of_object()
+    ah3.set_str("requestBodyMode", mk_cb("mode_buf", JsVal.of_undefined()))
+    ah3.set_str("fetch", mk_cb("fetch_echo", echo_st.share()))
+    var _b3 = await_p(bridge(r3.share(), s3.share(), ah3, peer.share(), JsVal.of_int(1024)))
+
+    var r4 = mk_fake_req("POST", "/api/upload", JsVal.of_object(), JsVal.of_array(), true)
+    var s4 = mk_fake_res(false, false)
+    var ah4 = JsVal.of_object()
+    ah4.set_str("requestBodyMode", mk_cb("mode_stream", JsVal.of_undefined()))
+    ah4.set_str("fetch", mk_cb("fetch_204", JsVal.of_undefined()))
+    var _b4 = await_p(bridge(r4.share(), s4.share(), ah4, peer.share(), JsVal.of_int(1024)))
+
+    var b5_chunks = JsVal.of_array()
+    b5_chunks.arr_push(JsVal.of_str("A"))
+    b5_chunks.arr_push(JsVal.of_str("B"))
+    var r5 = mk_fake_req("GET", "/api/stream", JsVal.of_object(), JsVal.of_array(), false)
+    var s5 = mk_fake_res(true, false)
+    var ah5 = JsVal.of_object()
+    ah5.set_str("requestBodyMode", mk_cb("mode_buf", JsVal.of_undefined()))
+    ah5.set_str("fetch", mk_cb("fetch_stream_body", b5_chunks))
+    var _b5 = await_p(bridge(r5, s5.share(), ah5, peer.share(), JsVal.of_int(1024)))
+
+    var b6_chunks = JsVal.of_array()
+    b6_chunks.arr_push(JsVal.of_str("FIRST"))
+    b6_chunks.arr_push(JsVal.of_str("DROPPED"))
+    var r6 = mk_fake_req("GET", "/api/abort", JsVal.of_object(), JsVal.of_array(), false)
+    var s6 = mk_fake_res(false, true)
+    var ah6 = JsVal.of_object()
+    ah6.set_str("requestBodyMode", mk_cb("mode_buf", JsVal.of_undefined()))
+    ah6.set_str("fetch", mk_cb("fetch_stream_body", b6_chunks))
+    var _b6 = await_p(bridge(r6, s6.share(), ah6, peer, JsVal.of_int(1024)))
+
+    var out = JsVal.of_object()
+    out.set_str("defaultCap", JsVal.of_int(DEFAULT_MAX_REQUEST_BODY_BYTES))
+    out.set_str("c1Status", gp(s1.share(), "status"))
+    out.set_str("c1Conn", gp(s1, "connHdr"))
+    out.set_str("c1Destroyed", gp(r1, "destroyed"))
+    out.set_str("c2Status", gp(s2, "status"))
+    out.set_str("c2Destroyed", gp(r2, "destroyed"))
+    out.set_str("c3Url", gp(echo_st.share(), "url"))
+    out.set_str("c3ReqText", gp(echo_st, "text"))
+    out.set_str("c3Status", gp(s3.share(), "status"))
+    out.set_str("c3Body", JsVal.of_str(join_chunks(gp(s3, "chunks"))))
+    out.set_str("c4Status", gp(s4.share(), "status"))
+    out.set_str("c4Conn", gp(s4, "connHdr"))
+    out.set_str("c4Destroyed", gp(r4, "destroyed"))
+    out.set_str("c5Chunks", gp(s5, "chunks"))
+    out.set_str("c6Chunks", gp(s6, "chunks"))
+    emit(id.clone(), 1, "http_bridge", out)
+    say("CASE_PASS|" + id)
+}
+
+fn case_2() void {
+    var id = "case_2_rpc_host_channels_interceptors_and_binary"
+    var h = mk_auth_ctx(JsVal.of_undefined())
+    var ctx = gp(h.share(), "ctx")
+    var route_map = gp(h, "routes")
+    var ba = mk_browser_auth(gp(ctx.share(), "root"))
+    var svc = host_connection_service_create(ctx, JsVal.of_array(), ba)
+    var peer = gp(svc.share(), "browserPeer")
+    var rpc = gp(svc.share(), "rpc")
+
+    var bad_api = false
+    try { var _x = call_2(gp(rpc.share(), "handle"), rpc.share(), JsVal.of_str("/api"), mk_cb("rpc_ok_1", JsVal.of_undefined())) } catch _e { bad_api = true }
+    var bad_slash = false
+    try { var _x2 = call_2(gp(rpc.share(), "handle"), rpc.share(), JsVal.of_str("/a/b"), mk_cb("rpc_ok_1", JsVal.of_undefined())) } catch _e2 { bad_slash = true }
+    var _hr = call_2(gp(rpc.share(), "handle"), rpc.share(), JsVal.of_str("/rpc"), mk_cb("rpc_ok_1", JsVal.of_undefined()))
+    drain_microtasks()
+    var rpc_mounted = has_key(route_map, "/rpc")
+
+    var _ir = call_3(gp(rpc.share(), "intercept"), rpc.share(), JsVal.of_str("/api"), mk_cb("match_demo", JsVal.of_undefined()), mk_cb("rpc_demo", JsVal.of_undefined()))
+    var dup_inter = false
+    try { var _x3 = call_3(gp(rpc.share(), "intercept"), rpc, JsVal.of_str("/api"), mk_cb("match_true", JsVal.of_undefined()), mk_cb("rpc_ok_1", JsVal.of_undefined())) } catch _e3 { dup_inter = true }
+
+    var fh = call_1(gp(svc.share(), "createSharedFetchHandler"), svc, JsVal.of_str("/api"))
+    var r404 = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/other/x", "", "")
+    var r415 = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/demo/ok", "text/plain", "{}")
+    var r400 = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/demo/ok", "application/json", "{bad")
+    var r_inv_raw = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/demo/ok", "application/json", "{\"rpcId\":\"r9\"}")
+    var r_inv = gp(await_p(call_0(gp(r_inv_raw.share(), "json"), r_inv_raw)), "val")
+    var r_mis_raw = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/demo/ok", "application/json", "{\"type\":\"client-request\",\"rpcId\":\"r2\",\"method\":\"demo/other\",\"payload\":null}")
+    var r_mis = gp(await_p(call_0(gp(r_mis_raw.share(), "json"), r_mis_raw)), "val")
+    var r500 = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/demo/boom", "application/json", "{\"type\":\"client-request\",\"rpcId\":\"r3\",\"method\":\"demo/boom\",\"payload\":null}")
+    var t500 = gp(await_p(call_0(gp(r500.share(), "text"), r500.share())), "val")
+    var r_ok_raw = rpc_post(fh.share(), peer.share(), "http://127.0.0.1/api/demo/ok", "application/json", "{\"type\":\"client-request\",\"rpcId\":\"r4\",\"method\":\"demo/ok\",\"payload\":42}")
+    var r_ok = gp(await_p(call_0(gp(r_ok_raw.share(), "json"), r_ok_raw)), "val")
+    var r_bin = rpc_post(fh, peer, "http://127.0.0.1/api/demo/bin", "application/json", "{\"type\":\"client-request\",\"rpcId\":\"r5\",\"method\":\"demo/bin\",\"payload\":null}")
+    var fd = gp(await_p(call_0(gp(r_bin.share(), "formData"), r_bin)), "val")
+    var meta = js_json_parse(str_or(call_1(gp(fd.share(), "get"), fd.share(), JsVal.of_str("metadata")), "{}"))
+    var part_bytes = call_1(gp(fd.share(), "get"), fd, JsVal.of_str("bytes-0"))
+
+    var out = JsVal.of_object()
+    out.set_str("badApi", JsVal.of_bool(bad_api))
+    out.set_str("badSlash", JsVal.of_bool(bad_slash))
+    out.set_str("rpcMounted", JsVal.of_bool(rpc_mounted))
+    out.set_str("dupInter", JsVal.of_bool(dup_inter))
+    out.set_str("s404", gp(r404, "status"))
+    out.set_str("s415", gp(r415, "status"))
+    out.set_str("s400", gp(r400, "status"))
+    out.set_str("invRpcId", gp(r_inv.share(), "rpcId"))
+    out.set_str("invCode", gp(gp(gp(r_inv, "result"), "error"), "code"))
+    out.set_str("misMsg", gp(gp(gp(r_mis, "result"), "error"), "message"))
+    out.set_str("s500", gp(r500, "status"))
+    out.set_str("t500", t500)
+    out.set_str("okHasAttachments", JsVal.of_bool(has_key(gp(r_ok.share(), "result"), "attachments")))
+    out.set_str("okVal", gp(gp(r_ok, "result"), "value"))
+    out.set_str("binMetaAtts", gp(meta, "attachments"))
+    out.set_str("binBytes", part_bytes)
+    emit(id.clone(), 1, "rpc_host", out)
+    say("CASE_PASS|" + id)
+}
+
+fn mk_route(path Str, methods JsVal, mode Str) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("path", JsVal.of_str(path))
+    r.set_str("methods", methods)
+    r.set_str("requestBody", JsVal.of_str(mode))
+    r.set_str("fetch", mk_cb("fetch_uploaded", JsVal.of_undefined()))
+    return r
+}
+
+fn case_3() void {
+    var id = "case_3_fetch_routes_and_peer_admission"
+    var h = mk_auth_ctx(JsVal.of_undefined())
+    var ctx = gp(h, "ctx")
+    var ba = mk_browser_auth(gp(ctx.share(), "root"))
+    var trusted = JsVal.of_array()
+    trusted.arr_push(JsVal.of_str("harness.internal"))
+    var svc = host_connection_service_create(ctx, trusted, ba)
+    var f_reg = gp(svc.share(), "fetch")
+
+    var m_get = JsVal.of_array()
+    m_get.arr_push(JsVal.of_str("GET"))
+    var m_dup = JsVal.of_array()
+    m_dup.arr_push(JsVal.of_str("GET"))
+    m_dup.arr_push(JsVal.of_str("GET"))
+    var m_post = JsVal.of_array()
+    m_post.arr_push(JsVal.of_str("POST"))
+
+    var bad_path = false
+    try { var _x1 = call_1(gp(f_reg.share(), "register"), f_reg.share(), mk_route("/other/x", m_get.share(), "buffered")) } catch _e1 { bad_path = true }
+    var empty_methods = false
+    try { var _x2 = call_1(gp(f_reg.share(), "register"), f_reg.share(), mk_route("/api/file", JsVal.of_array(), "buffered")) } catch _e2 { empty_methods = true }
+    var dup_methods = false
+    try { var _x3 = call_1(gp(f_reg.share(), "register"), f_reg.share(), mk_route("/api/file", m_dup, "buffered")) } catch _e3 { dup_methods = true }
+    var _fr = call_1(gp(f_reg.share(), "register"), f_reg.share(), mk_route("/api/upload", m_post.share(), "streaming"))
+    var dup_route = false
+    try { var _x4 = call_1(gp(f_reg.share(), "register"), f_reg, mk_route("/api/upload", m_post, "buffered")) } catch _e4 { dup_route = true }
+
+    var fh = call_1(gp(svc.share(), "createSharedFetchHandler"), svc.share(), JsVal.of_str("/api"))
+    var u = JsVal.of_object()
+    u.set_str("pathname", JsVal.of_str("/api/upload"))
+    var mp_arg = JsVal.of_object()
+    mp_arg.set_str("method", JsVal.of_str("POST"))
+    mp_arg.set_str("url", u.share())
+    var mode_post = call_1(gp(fh.share(), "requestBodyMode"), fh.share(), mp_arg)
+    var mg_arg = JsVal.of_object()
+    mg_arg.set_str("method", JsVal.of_str("GET"))
+    mg_arg.set_str("url", u)
+    var mode_get = call_1(gp(fh.share(), "requestBodyMode"), fh.share(), mg_arg)
+
+    var req_up = make_fetch_request("http://127.0.0.1/api/upload", "POST", JsVal.of_object(), JsVal.of_undefined(), JsVal.of_undefined(), "")
+    var owner_resp = gp(await_p(call_2(gp(fh.share(), "fetch"), fh.share(), req_up.share(), gp(svc.share(), "browserPeer"))), "val")
+    var no_pr = JsVal.of_object()
+    no_pr.set_str("kind", JsVal.of_str("api"))
+    var no_opts = JsVal.of_object()
+    no_opts.set_str("principal", no_pr)
+    var non_owner = call_1(gp(svc.share(), "createPeer"), svc.share(), no_opts)
+    var non_owner_resp = gp(await_p(call_2(gp(fh.share(), "fetch"), fh, req_up, non_owner)), "val")
+
+    var uh = JsVal.of_object()
+    uh.set_str("host", JsVal.of_str("evil.example"))
+    var ur = JsVal.of_object()
+    ur.set_str("headers", uh)
+    var rej_untrusted = call_1(gp(svc.share(), "requestRejection"), svc.share(), ur)
+
+    var ah = JsVal.of_object()
+    ah.set_str("host", JsVal.of_str("127.0.0.1:3080"))
+    var ar = JsVal.of_object()
+    ar.set_str("headers", ah)
+    var rej_unauth = call_1(gp(svc.share(), "requestRejection"), svc.share(), ar)
+
+    var conn_url = str_or(call_1(gp(svc.share(), "authenticatedUrl"), svc.share(), JsVal.of_str("http://127.0.0.1:3080/connect")), "")
+    var c_req = JsVal.of_object()
+    c_req.set_str("method", JsVal.of_str("GET"))
+    c_req.set_str("url", JsVal.of_str(conn_url))
+    var ch = JsVal.of_object()
+    ch.set_str("host", JsVal.of_str("127.0.0.1:3080"))
+    c_req.set_str("headers", ch)
+    var c_res = mk_fake_res(false, false)
+    var _ac = call_2(gp(svc.share(), "authorizeConnect"), svc.share(), c_req, c_res.share())
+    var sc = str_or(gp(c_res, "setCookie"), "")
+    var semi = index_of_cp(sc.clone(), 59)
+    var cookie = sc
+    if semi >= 0 { cookie = sc.slice(0, semi).to(Str) }
+
+    var api_h = JsVal.of_object()
+    api_h.set_str("host", JsVal.of_str("127.0.0.1:3080"))
+    api_h.set_str("cookie", JsVal.of_str(cookie))
+    var api_req = JsVal.of_object()
+    api_req.set_str("headers", api_h)
+    var first_adm = call_1(gp(svc.share(), "admitConnection"), svc.share(), api_req.share())
+    var dup_adm = call_1(gp(svc.share(), "admitConnection"), svc.share(), api_req.share())
+    var rel_fn = gp(first_adm.share(), "release")
+    var rel1 = JsVal.of_undefined()
+    if rel_fn.tag() == TAG_FUNC {
+        rel1 = call_0(rel_fn.share(), JsVal.of_undefined())
+    }
+    var after_rel = call_1(gp(svc.share(), "requestRejection"), svc.share(), api_req)
+    var _ar1 = await_p(rel1)
+    if rel_fn.tag() == TAG_FUNC {
+        var _ar2 = await_p(call_0(rel_fn, JsVal.of_undefined()))
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("allowsRemote", gp(svc, "allowsRemoteAuthorities"))
+    out.set_str("badPath", JsVal.of_bool(bad_path))
+    out.set_str("emptyMethods", JsVal.of_bool(empty_methods))
+    out.set_str("dupMethods", JsVal.of_bool(dup_methods))
+    out.set_str("dupRoute", JsVal.of_bool(dup_route))
+    out.set_str("modePost", mode_post)
+    out.set_str("modeGet", mode_get)
+    out.set_str("ownerStatus", gp(owner_resp, "status"))
+    out.set_str("nonOwnerStatus", gp(non_owner_resp, "status"))
+    out.set_str("rejUntrusted", rej_untrusted)
+    out.set_str("rejUnauth", rej_unauth)
+    out.set_str("firstHasPeer", JsVal.of_bool(has_key(first_adm, "peer")))
+    var dup_rej = 0
+    if has_key(dup_adm.share(), "rejection") {
+        dup_rej = int_or(gp(dup_adm, "rejection"), 0)
+    }
+    out.set_str("dupRej", JsVal.of_int(dup_rej))
+    out.set_str("afterRel", after_rel)
+    out.set_str("apiCookieEmpty", JsVal.of_bool(true))
+    emit(id.clone(), 1, "fetch_and_admission", out)
+    say("CASE_PASS|" + id)
+}
+
+fn case_4() void {
+    var id = "case_4_plugin_apply_config_and_wiring"
+    var h_bad = mk_auth_ctx(JsVal.of_undefined())
+    var bad_cfg = JsVal.of_object()
+    var bth = JsVal.of_array()
+    bth.arr_push(JsVal.of_str("harness.internal/path"))
+    bad_cfg.set_str("trustedHosts", bth)
+    var bad_host_err = false
+    try {
+        var r_bad = await_p(apply(gp(h_bad, "ctx"), bad_cfg))
+        if bool_or(gp(r_bad, "rejected"), false) { bad_host_err = true }
+    } catch _e { bad_host_err = true }
+
+    var lim = JsVal.of_object()
+    lim.set_str("maxMessageImageBytes", JsVal.of_int(10485760))
+    var att = JsVal.of_object()
+    att.set_str("imageLimits", lim)
+    var h_img = mk_auth_ctx(att)
+    var img_cfg = JsVal.of_object()
+    img_cfg.set_str("maxRequestBodyBytes", JsVal.of_int(1024))
+    var bad_img_err = false
+    try {
+        var r_img = await_p(apply(gp(h_img, "ctx"), img_cfg))
+        if bool_or(gp(r_img, "rejected"), false) { bad_img_err = true }
+    } catch _e2 { bad_img_err = true }
+
+    var h = mk_auth_ctx(JsVal.of_undefined())
+    var ctx = gp(h.share(), "ctx")
+    var rec_cfg = JsVal.of_object()
+    rec_cfg.set_str("backoffBaseMs", JsVal.of_int(750))
+    var cfg = JsVal.of_object()
+    cfg.set_str("recovery", rec_cfg)
+    var _ap = await_p(apply(ctx.share(), cfg))
+    drain_microtasks()
+
+    var items = JsVal.of_array()
+    var _em = call_2(gp(ctx.share(), "emit"), ctx.share(), JsVal.of_str("webserver/index-inject"), items.share())
+    var route_map = gp(h, "routes")
+    var has_api = has_key(route_map.share(), "/api")
+    var has_connect = has_key(route_map.share(), "/connect")
+    var conn = call_1(gp(ctx.share(), "get"), ctx, JsVal.of_str("connection"))
+
+    var uh = JsVal.of_object()
+    uh.set_str("host", JsVal.of_str("127.0.0.1:3080"))
+    var ureq = JsVal.of_object()
+    ureq.set_str("method", JsVal.of_str("GET"))
+    ureq.set_str("url", JsVal.of_str("/api/x"))
+    ureq.set_str("headers", uh)
+    var ures = mk_fake_res(false, false)
+    var api_route = gp(route_map, "/api")
+    var _ah = await_p(call_2(gp(api_route.share(), "handler"), api_route, ureq, ures.share()))
+
+    var inj_name = ""
+    var inj_base = 0
+    if items.arr_len() > 0 {
+        var f0 = items.arr_get(0)
+        inj_name = str_or(gp(f0.share(), "name"), "")
+        inj_base = int_or(gp(gp(f0, "value"), "backoffBaseMs"), 0)
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("pluginName", JsVal.of_str(PLUGIN_NAME))
+    out.set_str("pluginInject", connection_inject())
+    out.set_str("badHostErr", JsVal.of_bool(bad_host_err))
+    out.set_str("badImgErr", JsVal.of_bool(bad_img_err))
+    out.set_str("hasApi", JsVal.of_bool(has_api))
+    out.set_str("hasConnect", JsVal.of_bool(has_connect))
+    out.set_str("injectCount", JsVal.of_int(items.arr_len()))
+    out.set_str("injectName", JsVal.of_str(inj_name))
+    out.set_str("injectBase", JsVal.of_int(inj_base))
+    out.set_str("hasConnSvc", JsVal.of_bool(!is_nullable(conn)))
+    out.set_str("unauthApiStatus", gp(ures.share(), "status"))
+    out.set_str("unauthApiBody", JsVal.of_str(join_chunks(gp(ures, "chunks"))))
+    emit(id.clone(), 1, "plugin_apply", out)
+    say("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    say("ALL_SPEC_PASS|4")
+}

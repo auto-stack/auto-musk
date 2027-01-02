@@ -1,0 +1,353 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection` Host plugin entry mirrored from
+// `packages/client/connection/src/index.ts`
+// (blob d563cd40e83f6048dd993f297650f821f6921d62) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Remaining 6 `src/client/*.ts` files are deferred in `scc_deferred_sources` (PLAN-232).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_natural
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use api_request_trust.assert_trusted_authority
+use browser_auth.browser_auth_create
+use http_bridge.DEFAULT_MAX_REQUEST_BODY_BYTES
+use http_bridge.bridge
+use recovery_config.connection_recovery_config_schema
+use recovery_config.resolve_connection_config
+
+pub use api_path.API_PATH
+pub use connect_protocol.CONNECT_PATH
+pub use connect_protocol.ConnectionInteractions
+pub use rpc.rpc_id
+pub use rpc.transport_error
+pub use peer.peer_ctor
+pub use peer.peer_create
+pub use peer.PeerOptions
+pub use rpc_schema.client_request_schema
+pub use rpc_schema.rpc_error_schema
+pub use rpc_schema.rpc_id_schema
+pub use rpc_schema.rpc_message_schema
+pub use rpc_schema.rpc_result_schema
+pub use rpc_schema.server_response_schema
+pub use rpc_host.host_connection_service_ctor
+pub use rpc_host.host_connection_service_create
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Stable Cordis plugin name (`name`).
+pub const PLUGIN_NAME Str = "client-connection"
+
+/// Headroom for RPC JSON fields around aggregate base64 image payloads (1 MiB).
+const REQUEST_ENVELOPE_HEADROOM_BYTES f64 = 1048576.0d
+
+fn ix_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ix_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ix_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn ix_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ix_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ix_call_4(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ix_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT {
+        return false
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ix_to_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if v.tag() == TAG_FLOAT {
+        return v.as_f64()
+    }
+    return 0.0d
+}
+
+fn ix_ceil(x f64) f64 {
+    var tr i64 = x.to(i64)
+    var tf = tr.to(f64)
+    if tf < x {
+        return (tr + 1i64).to(f64)
+    }
+    return tf
+}
+
+/// Services required before providing Connection (`inject`).
+pub fn connection_inject() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("credentials"))
+    return arr
+}
+
+/// Configuration schema (`Config`).
+pub fn config_schema() Schema {
+    var fields = JsVal.of_object()
+    fields.set_str("recovery", connection_recovery_config_schema().default_val(JsVal.of_object()).raw)
+    fields.set_str("trustedHosts", schema_array(schema_string().raw).default_val(JsVal.of_array()).raw)
+    fields.set_str("cookieMaxAgeDays", schema_natural().min(JsVal.of_int(1)).default_val(JsVal.of_int(30)).raw)
+    fields.set_str("maxRequestBodyBytes", schema_natural().min(JsVal.of_int(1)).default_val(JsVal.of_int(DEFAULT_MAX_REQUEST_BODY_BYTES)).raw)
+    return schema_object(fields)
+}
+
+/// Verify `maxRequestBodyBytes` fits the configured aggregate base64 image limit.
+pub fn assert_image_body_capacity(ctx_js JsVal, max_request_body_bytes f64) void {
+    var get_fn = ix_gp(ctx_js.share(), "get")
+    if get_fn.tag() != TAG_FUNC {
+        return
+    }
+    var attachments = ix_call_1(get_fn, ctx_js, JsVal.of_str("attachments"))
+    if is_nullable(attachments.share()) {
+        return
+    }
+    var lim = ix_gp(attachments, "imageLimits")
+    var max_img = ix_to_f64(ix_gp(lim, "maxMessageImageBytes"))
+    var required = ix_ceil(max_img * 4.0d / 3.0d) + REQUEST_ENVELOPE_HEADROOM_BYTES
+    if max_request_body_bytes < required {
+        var req_i64 i64 = required.to(i64)
+        var got_i64 i64 = max_request_body_bytes.to(i64)
+        var msg = "client-connection maxRequestBodyBytes (" + got_i64.to(Str) + ") must be at least " + req_i64.to(Str) + " for the configured aggregate image limit"
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+}
+
+fn ix_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), IxCb { op: op, st: st })
+}
+
+fn ix_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "index_inject" {
+        var table = ix_arg(args, 0)
+        var item = JsVal.of_object()
+        item.set_str("kind", JsVal.of_str("global"))
+        item.set_str("name", JsVal.of_str("__DSH_CONNECTION_RECOVERY__"))
+        item.set_str("value", ix_gp(st, "recovery"))
+        table.arr_push(item)
+        return JsVal.of_undefined()
+    }
+    if op == "api_delegate" {
+        return bridge(ix_gp(st.share(), "req"), ix_gp(st.share(), "res"), ix_gp(st.share(), "fetchHandler"), ix_gp(st.share(), "peer"), ix_gp(st, "maxBytes"))
+    }
+    if op == "api_route_handler" {
+        var req = ix_arg(args, 0)
+        var res = ix_arg(args, 1)
+        var conn = ix_gp(st.share(), "connection")
+        var adm = ix_call_1(ix_gp(conn.share(), "admit"), conn, req.share())
+        if ix_has_own(adm.share(), "rejection") {
+            var code = ix_gp(adm, "rejection").as_int()
+            var _wh = ix_call_1(ix_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(code))
+            var body = "forbidden"
+            if code == 401 { body = "unauthorized" }
+            var _e = ix_call_1(ix_gp(res.share(), "end"), res, JsVal.of_str(body))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var web_ctx = ix_gp(st.share(), "webCtx")
+        var dst = JsVal.of_object()
+        dst.set_str("req", req.share())
+        dst.set_str("res", res.share())
+        dst.set_str("fetchHandler", ix_gp(st.share(), "fetchHandler"))
+        dst.set_str("peer", ix_gp(adm, "peer"))
+        dst.set_str("maxBytes", ix_gp(st, "maxBytes"))
+        return ix_call_4(ix_gp(web_ctx.share(), "waterfall"), web_ctx, JsVal.of_str("connection/request"), req, res, ix_mk_cb("api_delegate", dst))
+    }
+    if op == "connect_route_handler" {
+        var conn = ix_gp(st, "connection")
+        var _r = ix_call_2(ix_gp(conn.share(), "authorizeConnect"), conn, ix_arg(args, 0), ix_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "eff_reg_api" {
+        var ws = ix_gp(st.share(), "webServer")
+        return ix_call_1(ix_gp(ws.share(), "register"), ws, ix_gp(st, "route"))
+    }
+    if op == "eff_reg_connect" {
+        var ws = ix_gp(st.share(), "webServer")
+        return ix_call_1(ix_gp(ws.share(), "register"), ws, ix_gp(st, "route"))
+    }
+    if op == "inject_web" {
+        var web_ctx = ix_arg(args, 0)
+        var max_bytes = ix_to_f64(ix_gp(st.share(), "maxBytes"))
+        assert_image_body_capacity(web_ctx.share(), max_bytes)
+
+        var inj_st = JsVal.of_object()
+        inj_st.set_str("recovery", ix_gp(st.share(), "recovery"))
+        var _on = ix_call_2(ix_gp(web_ctx.share(), "on"), web_ctx.share(), JsVal.of_str("webserver/index-inject"), ix_mk_cb("index_inject", inj_st))
+
+        var conn = ix_gp(st.share(), "connection")
+        var fetch_handler = ix_call_1(ix_gp(conn.share(), "createSharedFetchHandler"), conn.share(), JsVal.of_str(API_PATH))
+
+        var hst = JsVal.of_object()
+        hst.set_str("connection", conn.share())
+        hst.set_str("webCtx", web_ctx.share())
+        hst.set_str("fetchHandler", fetch_handler)
+        hst.set_str("maxBytes", ix_gp(st, "maxBytes"))
+        var api_route = JsVal.of_object()
+        api_route.set_str("kind", JsVal.of_str("prefix"))
+        api_route.set_str("path", JsVal.of_str(API_PATH))
+        api_route.set_str("handler", ix_mk_cb("api_route_handler", hst))
+
+        var ws = ix_gp(web_ctx.share(), "webServer")
+        var est1 = JsVal.of_object()
+        est1.set_str("webServer", ws.share())
+        est1.set_str("route", api_route)
+        var _e1 = ix_call_2(ix_gp(web_ctx.share(), "effect"), web_ctx.share(), ix_mk_cb("eff_reg_api", est1), JsVal.of_str("client-connection: /api route"))
+
+        var cst = JsVal.of_object()
+        cst.set_str("connection", conn)
+        var conn_route = JsVal.of_object()
+        conn_route.set_str("kind", JsVal.of_str("exact"))
+        conn_route.set_str("path", JsVal.of_str(CONNECT_PATH))
+        conn_route.set_str("handler", ix_mk_cb("connect_route_handler", cst))
+        var est2 = JsVal.of_object()
+        est2.set_str("webServer", ws)
+        est2.set_str("route", conn_route)
+        var _e2 = ix_call_2(ix_gp(web_ctx.share(), "effect"), web_ctx, ix_mk_cb("eff_reg_connect", est2), JsVal.of_str("client-connection: /connect route"))
+        return JsVal.of_undefined()
+    }
+    if op == "inject_att" {
+        assert_image_body_capacity(ix_arg(args, 0), ix_to_f64(ix_gp(st, "maxBytes")))
+        return JsVal.of_undefined()
+    }
+    if op == "apply_after_auth" {
+        var ba = ix_arg(args, 0)
+        var ctx_js = ix_gp(st.share(), "ctx")
+        var trusted = ix_gp(st.share(), "trustedHosts")
+        var max_bytes = ix_gp(st.share(), "maxBytes")
+        var recovery = ix_gp(st, "recovery")
+        var conn = host_connection_service_create(ctx_js.share(), trusted, ba)
+
+        var wst = JsVal.of_object()
+        wst.set_str("connection", conn)
+        wst.set_str("recovery", recovery)
+        wst.set_str("maxBytes", max_bytes.share())
+        var wdeps = JsVal.of_array()
+        wdeps.arr_push(JsVal.of_str("webServer"))
+        var _iw = ix_call_2(ix_gp(ctx_js.share(), "inject"), ctx_js.share(), wdeps, ix_mk_cb("inject_web", wst))
+
+        var ast = JsVal.of_object()
+        ast.set_str("maxBytes", max_bytes)
+        var adeps = JsVal.of_array()
+        adeps.arr_push(JsVal.of_str("attachments"))
+        var _ia = ix_call_2(ix_gp(ctx_js.share(), "inject"), ctx_js, adeps, ix_mk_cb("inject_att", ast))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type IxCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ix_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IxCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Host plugin body providing carrier-neutral RPC/Fetch registries and mounting `/api` + `/connect`.
+pub fn apply(ctx_js JsVal, config JsVal) JsVal {
+    var rec_in = JsVal.of_undefined()
+    var trusted = JsVal.of_array()
+    var cookie_days = JsVal.of_int(30)
+    var max_bytes = JsVal.of_int(DEFAULT_MAX_REQUEST_BODY_BYTES)
+    if !is_nullable(config.share()) {
+        rec_in = ix_gp(config.share(), "recovery")
+        var th = ix_gp(config.share(), "trustedHosts")
+        if th.tag() == TAG_ARRAY {
+            trusted = th
+        }
+        var cd = ix_gp(config.share(), "cookieMaxAgeDays")
+        if cd.tag() != TAG_UNDEF {
+            cookie_days = cd
+        }
+        var mb = ix_gp(config, "maxRequestBodyBytes")
+        if mb.tag() != TAG_UNDEF {
+            max_bytes = mb
+        }
+    }
+    var recovery = resolve_connection_config(rec_in)
+    var i = 0
+    while i < trusted.arr_len() {
+        var entry = trusted.arr_get(i)
+        if entry.tag() == TAG_STR {
+            assert_trusted_authority(entry.as_str())
+        }
+        i = i + 1
+    }
+    assert_image_body_capacity(ctx_js.share(), ix_to_f64(max_bytes.share()))
+    var root = ix_gp(ctx_js.share(), "root")
+    if is_nullable(root.share()) {
+        root = ctx_js.share()
+    }
+    var creds = ix_gp(ctx_js.share(), "credentials")
+    var auth_p = browser_auth_create(root, creds, cookie_days)
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("trustedHosts", trusted)
+    st.set_str("maxBytes", max_bytes)
+    st.set_str("recovery", recovery)
+    return promise_then(auth_p, ix_mk_cb("apply_after_auth", st), JsVal.of_undefined())
+}

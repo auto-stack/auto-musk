@@ -1,0 +1,756 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/http-bridge` mirrored from
+// `packages/client/connection/src/http-bridge.ts`
+// (blob 61d89c01276d0d2f83c62fa07f347382efe6218b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:http` IncomingMessage/ServerResponse and `node:stream` Readable.toWeb
+// are bridged via Fetch-shaped JS Request/Response objects and async-iterable
+// body protocols (`[Symbol.asyncIterator]()`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use dsh_timeout.index.create_abort_controller
+use api_request_trust.parse_http_url
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default carrier cap for all HTTP RPC bodies (300 MiB).
+pub const DEFAULT_MAX_REQUEST_BODY_BYTES int = 314572800
+
+fn hb_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hb_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn hb_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn hb_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hb_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn hb_to_lower(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hb_starts_with_ci(s Str, prefix Str) bool {
+    var pn = prefix.len()
+    if s.len() < pn {
+        return false
+    }
+    var i = 0
+    while i < pn {
+        var c1 = s.char_at(i).to_codepoint()
+        var c2 = prefix.char_at(i).to_codepoint()
+        if c1 >= 65 && c1 <= 90 { c1 = c1 + 32 }
+        if c2 >= 65 && c2 <= 90 { c2 = c2 + 32 }
+        if c1 != c2 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn hb_trim_ws(s Str) Str {
+    var start = 0
+    var stop = s.len()
+    while start < stop && s.char_at(start).to_codepoint() <= 32 {
+        start = start + 1
+    }
+    while stop > start && s.char_at(stop - 1).to_codepoint() <= 32 {
+        stop = stop - 1
+    }
+    return s.slice(start, stop).to(Str)
+}
+
+fn hb_resolve_url(raw Str, base Str) JsVal {
+    var trimmed = hb_trim_ws(raw)
+    if trimmed.len() == 0 {
+        return parse_http_url(base + "/")
+    }
+    if hb_starts_with_ci(trimmed.clone(), "http://") || hb_starts_with_ci(trimmed.clone(), "https://") {
+        return parse_http_url(trimmed)
+    }
+    if hb_starts_with_ci(trimmed.clone(), "//") {
+        return parse_http_url("http:" + trimmed)
+    }
+    if trimmed.char_at(0).to_codepoint() == 47 {
+        return parse_http_url(base + trimmed)
+    }
+    return parse_http_url(base + "/" + trimmed)
+}
+
+fn hb_parse_content_length(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if v.tag() == TAG_FLOAT {
+        return v.as_f64()
+    }
+    if v.tag() != TAG_STR {
+        return -1.0d
+    }
+    var s = hb_trim_ws(v.as_str())
+    if s.len() == 0 {
+        return -1.0d
+    }
+    var acc = 0.0d
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            return -1.0d
+        }
+        acc = acc * 10.0d + (cp - 48).to(f64)
+        i = i + 1
+    }
+    return acc
+}
+
+fn hb_chunk_len(chunk JsVal) int {
+    if chunk.tag() == TAG_STR {
+        var s = chunk.as_str()
+        var cnt = 0
+        var i = 0
+        while i < s.len() {
+            var cp = s.char_at(i).to_codepoint()
+            if cp < 128 { cnt = cnt + 1 }
+            else if cp < 2048 { cnt = cnt + 2 }
+            else if cp < 65536 { cnt = cnt + 3 }
+            else { cnt = cnt + 4 }
+            i = i + 1
+        }
+        return cnt
+    }
+    if chunk.tag() == TAG_ARRAY {
+        return chunk.arr_len()
+    }
+    var bl = hb_gp(chunk.share(), "byteLength")
+    if bl.tag() == TAG_INT {
+        return bl.as_int()
+    }
+    var ln = hb_gp(chunk, "length")
+    if ln.tag() == TAG_INT {
+        return ln.as_int()
+    }
+    return 0
+}
+
+fn hb_chunk_to_text(chunk JsVal) Str {
+    if chunk.tag() == TAG_STR {
+        return chunk.as_str()
+    }
+    if chunk.tag() == TAG_ARRAY {
+        var out = ""
+        var i = 0
+        var n = chunk.arr_len()
+        while i < n {
+            var b0 = chunk.arr_get(i).as_int()
+            if b0 < 128 {
+                out = out + char.from_codepoint(b0).to(Str)
+                i = i + 1
+            } else if b0 >= 192 && b0 < 224 && i + 1 < n {
+                var cp = ((b0 - 192) * 64) + (chunk.arr_get(i + 1).as_int() % 64)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+            } else if b0 >= 224 && b0 < 240 && i + 2 < n {
+                var cp2 = ((b0 - 224) * 4096) + ((chunk.arr_get(i + 1).as_int() % 64) * 64) + (chunk.arr_get(i + 2).as_int() % 64)
+                out = out + char.from_codepoint(cp2).to(Str)
+                i = i + 3
+            } else if b0 >= 240 && i + 3 < n {
+                var cp3 = ((b0 - 240) * 262144) + ((chunk.arr_get(i + 1).as_int() % 64) * 4096) + ((chunk.arr_get(i + 2).as_int() % 64) * 64) + (chunk.arr_get(i + 3).as_int() % 64)
+                out = out + char.from_codepoint(cp3).to(Str)
+                i = i + 4
+            } else {
+                out = out + char.from_codepoint(65533).to(Str)
+                i = i + 1
+            }
+        }
+        return out
+    }
+    return ""
+}
+
+fn hb_headers_to_obj(headers JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(headers.share()) {
+        return out
+    }
+    var ent_fn = hb_gp(headers.share(), "entries")
+    if ent_fn.tag() == TAG_FUNC {
+        var it = hb_call_0(ent_fn, headers)
+        if !is_nullable(it.share()) {
+            var next_fn = hb_gp(it.share(), "next")
+            if next_fn.tag() == TAG_FUNC {
+                var keep = true
+                while keep {
+                    var step = hb_call_0(next_fn.share(), it.share())
+                    var done = hb_gp(step.share(), "done")
+                    if done.tag() == TAG_BOOL && done.as_bool() {
+                        keep = false
+                    } else {
+                        var pair = hb_gp(step, "value")
+                        if pair.tag() == TAG_ARRAY && pair.arr_len() >= 2 {
+                            var k = pair.arr_get(0)
+                            var v = pair.arr_get(1)
+                            if k.tag() == TAG_STR && v.tag() == TAG_STR {
+                                out.set_str(hb_to_lower(k.as_str()), v)
+                            }
+                        }
+                    }
+                }
+                return out
+            }
+        }
+        return out
+    }
+    if headers.tag() == TAG_OBJECT {
+        var keys = headers.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var v = hb_gp(headers.share(), k.clone())
+            if v.tag() == TAG_STR {
+                out.set_str(hb_to_lower(k), v)
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn hb_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), HbCb { op: op, st: st })
+}
+
+/// Build a pure-Auto Fetch-shaped `Headers` object with case-insensitive `.get()` and `.entries()`.
+pub fn make_fetch_headers(raw_obj JsVal) JsVal {
+    var map = JsVal.of_object()
+    if !is_nullable(raw_obj.share()) && raw_obj.tag() == TAG_OBJECT {
+        var keys = raw_obj.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var v = hb_gp(raw_obj.share(), k.clone())
+            if v.tag() == TAG_STR {
+                map.set_str(hb_to_lower(k), v)
+            }
+            i = i + 1
+        }
+    }
+    var h = JsVal.of_object()
+    h.set_str("_map", map.share())
+    h.set_str("get", hb_mk_cb("hdr_get", map.share()))
+    h.set_str("entries", hb_mk_cb("hdr_entries", map))
+    return h
+}
+
+/// Build a pure-Auto Fetch-shaped `Request`.
+pub fn make_fetch_request(url_str Str, method Str, headers_obj JsVal, body_val JsVal, signal JsVal, text_body Str) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("url", JsVal.of_str(url_str))
+    req.set_str("method", JsVal.of_str(method))
+    req.set_str("headers", make_fetch_headers(headers_obj))
+    req.set_str("body", body_val)
+    req.set_str("signal", signal)
+    var bst = JsVal.of_object()
+    bst.set_str("text", JsVal.of_str(text_body))
+    req.set_str("text", hb_mk_cb("req_text", bst.share()))
+    req.set_str("json", hb_mk_cb("req_json", bst))
+    return req
+}
+
+/// Build a pure-Auto Fetch-shaped `Response`.
+pub fn make_fetch_response(status int, body JsVal, headers_raw JsVal) JsVal {
+    var resp = JsVal.of_object()
+    resp.set_str("status", JsVal.of_int(status))
+    resp.set_str("ok", JsVal.of_bool(status >= 200 && status < 300))
+    resp.set_str("headers", make_fetch_headers(headers_raw))
+    resp.set_str("body", body.share())
+    var rst = JsVal.of_object()
+    rst.set_str("body", body)
+    resp.set_str("text", hb_mk_cb("resp_text", rst.share()))
+    resp.set_str("json", hb_mk_cb("resp_json", rst.share()))
+    resp.set_str("formData", hb_mk_cb("resp_form_data", rst))
+    return resp
+}
+
+/// Build a JSON Fetch-shaped `Response`.
+pub fn make_json_response(value JsVal, status int) JsVal {
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("content-type", JsVal.of_str("application/json"))
+    var text = js_json_stringify(value)
+    var resp = make_fetch_response(status, JsVal.of_str(text.clone()), hdrs)
+    resp.set_str("_jsonText", JsVal.of_str(text))
+    return resp
+}
+
+/// Build a text Fetch-shaped `Response`.
+pub fn make_text_response(text Str, status int) JsVal {
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("content-type", JsVal.of_str("text/plain;charset=UTF-8"))
+    var body_v = JsVal.of_str(text.clone())
+    var resp = make_fetch_response(status, body_v, hdrs)
+    resp.set_str("_jsonText", JsVal.of_str(text))
+    return resp
+}
+
+fn hb_get_async_iter(src JsVal) JsVal {
+    if is_nullable(src.share()) {
+        return JsVal.of_undefined()
+    }
+    var sym = sym_async_iterator()
+    var fn_v = proxy_get(src.share(), JsKey.sym(sym), src.share())
+    if fn_v.tag() == TAG_FUNC {
+        return hb_call_0(fn_v, src)
+    }
+    return JsVal.of_undefined()
+}
+
+fn hb_finish_response(st JsVal) JsVal {
+    var res = hb_gp(st.share(), "res")
+    var req = hb_gp(st.share(), "req")
+    var body_mode = hb_gp(st.share(), "bodyMode").as_str()
+    var abort_ctrl = hb_gp(st.share(), "abort")
+    var response = hb_gp(st.share(), "response")
+    var req_ended = hb_gp(req.share(), "readableEnded")
+    var request_unread = (body_mode == "streaming") && !(req_ended.tag() == TAG_BOOL && req_ended.as_bool())
+
+    var resp_hdrs = hb_headers_to_obj(hb_gp(response.share(), "headers"))
+    if request_unread {
+        resp_hdrs.set_str("connection", JsVal.of_str("close"))
+    }
+    var status = hb_gp(response.share(), "status")
+    var _wh = hb_call_2(hb_gp(res.share(), "writeHead"), res.share(), status, resp_hdrs)
+
+    var resp_body = hb_gp(response, "body")
+    if is_nullable(resp_body.share()) {
+        var _e = hb_call_0(hb_gp(res.share(), "end"), res)
+        if request_unread {
+            var dfn = hb_gp(req.share(), "destroy")
+            if dfn.tag() == TAG_FUNC {
+                var _d = hb_call_0(dfn, req)
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    var it = hb_get_async_iter(resp_body.share())
+    if is_nullable(it.share()) {
+        // String or non-iterable body: write directly as one chunk if not aborted.
+        var sig = hb_gp(abort_ctrl, "signal")
+        var ab = hb_gp(sig, "aborted")
+        if !(ab.tag() == TAG_BOOL && ab.as_bool()) {
+            var _w = hb_call_1(hb_gp(res.share(), "write"), res.share(), resp_body)
+        }
+        var _e2 = hb_call_0(hb_gp(res.share(), "end"), res)
+        if request_unread {
+            var dfn2 = hb_gp(req.share(), "destroy")
+            if dfn2.tag() == TAG_FUNC {
+                var _d2 = hb_call_0(dfn2, req)
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    var wst = JsVal.of_object()
+    wst.set_str("res", res)
+    wst.set_str("req", req)
+    wst.set_str("it", it)
+    wst.set_str("abort", abort_ctrl)
+    wst.set_str("requestUnread", JsVal.of_bool(request_unread))
+    return hb_pump_resp_next(wst)
+}
+
+fn hb_pump_resp_next(wst JsVal) JsVal {
+    var it = hb_gp(wst.share(), "it")
+    var next_p = hb_call_0(hb_gp(it.share(), "next"), it)
+    return promise_then(promise_resolve(next_p), hb_mk_cb("resp_step", wst), JsVal.of_undefined())
+}
+
+fn hb_wait_drain_or_close(res JsVal) JsVal {
+    var pr = promise_with_resolvers()
+    var resolve_fn = hb_gp(pr.share(), "resolve")
+    var dst = JsVal.of_object()
+    dst.set_str("res", res.share())
+    dst.set_str("resolve", resolve_fn)
+    var done_cb = hb_mk_cb("drain_done", dst.share())
+    dst.set_str("doneCb", done_cb.share())
+    var _o1 = hb_call_2(hb_gp(res.share(), "once"), res.share(), JsVal.of_str("drain"), done_cb.share())
+    var _o2 = hb_call_2(hb_gp(res.share(), "once"), res, JsVal.of_str("close"), done_cb)
+    return hb_gp(pr, "promise")
+}
+
+fn hb_send_413(req JsVal, res JsVal) JsVal {
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("connection", JsVal.of_str("close"))
+    var _wh = hb_call_2(hb_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(413), hdrs)
+    var _e = hb_call_0(hb_gp(res.share(), "end"), res)
+    var dfn = hb_gp(req.share(), "destroy")
+    if dfn.tag() == TAG_FUNC {
+        var _d = hb_call_0(dfn, req)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn hb_dispatch_request(st JsVal, req_obj JsVal) JsVal {
+    var api_handler = hb_gp(st.share(), "apiHandler")
+    var peer = hb_gp(st.share(), "peer")
+    var fp = hb_call_2(hb_gp(api_handler.share(), "fetch"), api_handler, req_obj, peer)
+    return promise_then(promise_resolve(fp), hb_mk_cb("got_response", st), JsVal.of_undefined())
+}
+
+fn hb_pump_req_next(st JsVal) JsVal {
+    var it = hb_gp(st.share(), "reqIt")
+    var next_p = hb_call_0(hb_gp(it.share(), "next"), it)
+    return promise_then(promise_resolve(next_p), hb_mk_cb("req_step", st), JsVal.of_undefined())
+}
+
+fn hb_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "hdr_get" {
+        var k = hb_arg(args, 0)
+        if k.tag() != TAG_STR {
+            return JsVal.of_null()
+        }
+        var v = hb_gp(st, hb_to_lower(k.as_str()))
+        if v.tag() == TAG_STR {
+            return v
+        }
+        return JsVal.of_null()
+    }
+    if op == "hdr_entries" {
+        var keys = st.own_enumerable_string_keys()
+        var arr = JsVal.of_array()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var pair = JsVal.of_array()
+            pair.arr_push(JsVal.of_str(k.clone()))
+            pair.arr_push(hb_gp(st.share(), k))
+            arr.arr_push(pair)
+            i = i + 1
+        }
+        var ist = JsVal.of_object()
+        ist.set_str("arr", arr)
+        ist.set_str("idx", JsVal.of_int(0))
+        var it = JsVal.of_object()
+        it.set_str("next", hb_mk_cb("arr_iter_next", ist))
+        return it
+    }
+    if op == "arr_iter_next" {
+        var arr = hb_gp(st.share(), "arr")
+        var idx = hb_gp(st.share(), "idx").as_int()
+        var r = JsVal.of_object()
+        if idx >= arr.arr_len() {
+            r.set_str("done", JsVal.of_bool(true))
+            r.set_str("value", JsVal.of_undefined())
+            return r
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        r.set_str("done", JsVal.of_bool(false))
+        r.set_str("value", arr.arr_get(idx))
+        return r
+    }
+    if op == "req_text" {
+        return promise_resolve(hb_gp(st, "text"))
+    }
+    if op == "req_json" {
+        var txt = hb_gp(st, "text").as_str()
+        var parsed = JsVal.of_undefined()
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            parsed = js_json_parse(txt)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_v)
+        }
+        return promise_resolve(parsed)
+    }
+    if op == "resp_text" {
+        var jt = hb_gp(this_arg, "_jsonText")
+        if jt.tag() == TAG_STR {
+            return promise_resolve(jt)
+        }
+        var b = hb_gp(st, "body")
+        if is_nullable(b.share()) {
+            return promise_resolve(JsVal.of_str(""))
+        }
+        if b.tag() == TAG_STR {
+            return promise_resolve(b)
+        }
+        return promise_resolve(JsVal.of_str(""))
+    }
+    if op == "resp_json" {
+        var jt = hb_gp(this_arg, "_jsonText")
+        var txt = ""
+        if jt.tag() == TAG_STR {
+            txt = jt.as_str()
+        } else {
+            var b = hb_gp(st, "body")
+            if b.tag() == TAG_STR {
+                txt = b.as_str()
+            }
+        }
+        var parsed = JsVal.of_undefined()
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            parsed = js_json_parse(txt)
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_v)
+        }
+        return promise_resolve(parsed)
+    }
+    if op == "resp_form_data" {
+        var fd = hb_gp(this_arg, "_formData")
+        if !is_nullable(fd.share()) {
+            return promise_resolve(fd)
+        }
+        return promise_reject(new_error_with_stack("not multipart", "TypeError: not multipart"))
+    }
+    if op == "on_res_close" {
+        var res = hb_gp(st.share(), "res")
+        var ended = hb_gp(res, "writableEnded")
+        if !(ended.tag() == TAG_BOOL && ended.as_bool()) {
+            var ac = hb_gp(st, "abort")
+            var _ab = hb_call_0(hb_gp(ac.share(), "abort"), ac)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "req_step" {
+        var step = hb_arg(args, 0)
+        var done = hb_gp(step.share(), "done")
+        if done.tag() == TAG_BOOL && done.as_bool() {
+            var text = hb_gp(st.share(), "accText").as_str()
+            var url_s = hb_gp(st.share(), "urlStr").as_str()
+            var method = hb_gp(st.share(), "method").as_str()
+            var hdrs = hb_gp(st.share(), "headers")
+            var ac = hb_gp(st.share(), "abort")
+            var body_v = JsVal.of_undefined()
+            if hb_gp(st.share(), "received").as_f64() > 0.0d {
+                body_v = JsVal.of_str(text.clone())
+            }
+            var req_obj = make_fetch_request(url_s, method, hdrs, body_v, hb_gp(ac, "signal"), text)
+            return hb_dispatch_request(st, req_obj)
+        }
+        var chunk = hb_gp(step, "value")
+        var clen = hb_chunk_len(chunk.share())
+        var recv = hb_gp(st.share(), "received").as_f64() + clen.to(f64)
+        var max_b = hb_gp(st.share(), "maxBytes").as_f64()
+        if recv > max_b {
+            return hb_send_413(hb_gp(st.share(), "req"), hb_gp(st, "res"))
+        }
+        st.set_str("received", JsVal.of_float(recv))
+        var prev = hb_gp(st.share(), "accText").as_str()
+        st.set_str("accText", JsVal.of_str(prev + hb_chunk_to_text(chunk)))
+        return hb_pump_req_next(st)
+    }
+    if op == "got_response" {
+        st.set_str("response", hb_arg(args, 0))
+        return hb_finish_response(st)
+    }
+    if op == "drain_done" {
+        var res = hb_gp(st.share(), "res")
+        var cb = hb_gp(st.share(), "doneCb")
+        var _f1 = hb_call_2(hb_gp(res.share(), "off"), res.share(), JsVal.of_str("drain"), cb.share())
+        var _f2 = hb_call_2(hb_gp(res.share(), "off"), res, JsVal.of_str("close"), cb)
+        var rf = hb_gp(st, "resolve")
+        var _r = hb_call_0(rf, JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "resp_step" {
+        var step = hb_arg(args, 0)
+        var done = hb_gp(step.share(), "done")
+        var res = hb_gp(st.share(), "res")
+        var req = hb_gp(st.share(), "req")
+        if done.tag() == TAG_BOOL && done.as_bool() {
+            var _e = hb_call_0(hb_gp(res.share(), "end"), res)
+            var ru = hb_gp(st, "requestUnread")
+            if ru.tag() == TAG_BOOL && ru.as_bool() {
+                var dfn = hb_gp(req.share(), "destroy")
+                if dfn.tag() == TAG_FUNC {
+                    var _d = hb_call_0(dfn, req)
+                }
+            }
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var ac = hb_gp(st.share(), "abort")
+        var ab = hb_gp(hb_gp(ac, "signal"), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            return hb_pump_resp_next(st)
+        }
+        var chunk = hb_gp(step, "value")
+        var ok_w = hb_call_1(hb_gp(res.share(), "write"), res.share(), chunk)
+        var destr = hb_gp(res.share(), "destroyed")
+        var is_destr = destr.tag() == TAG_BOOL && destr.as_bool()
+        if ok_w.tag() == TAG_BOOL && !ok_w.as_bool() && !is_destr {
+            var dp = hb_wait_drain_or_close(res)
+            return promise_then(dp, hb_mk_cb("after_drain", st), JsVal.of_undefined())
+        }
+        return hb_pump_resp_next(st)
+    }
+    if op == "after_drain" {
+        return hb_pump_resp_next(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type HbCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return hb_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HbCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Bridge one HTTP request to the fetch-shaped API handler (`bridge`).
+pub fn bridge(req JsVal, res JsVal, api_handler JsVal, peer JsVal, max_request_body_bytes JsVal) JsVal {
+    var max_bytes = DEFAULT_MAX_REQUEST_BODY_BYTES.to(f64)
+    if max_request_body_bytes.tag() == TAG_INT {
+        max_bytes = max_request_body_bytes.as_int().to(f64)
+    } else if max_request_body_bytes.tag() == TAG_FLOAT {
+        max_bytes = max_request_body_bytes.as_f64()
+    }
+    var abort = create_abort_controller()
+    var close_st = JsVal.of_object()
+    close_st.set_str("res", res.share())
+    close_st.set_str("abort", abort.share())
+    var _on = hb_call_2(hb_gp(res.share(), "on"), res.share(), JsVal.of_str("close"), hb_mk_cb("on_res_close", close_st))
+
+    var raw_url = hb_gp(req.share(), "url")
+    var url_s = "/"
+    if raw_url.tag() == TAG_STR {
+        url_s = raw_url.as_str()
+    }
+    var url = hb_resolve_url(url_s, "http://dsh.internal")
+    var url_href = hb_gp(url.share(), "origin").as_str() + hb_gp(url.share(), "pathname").as_str() + hb_gp(url.share(), "search").as_str()
+    url.set_str("href", JsVal.of_str(url_href.clone()))
+
+    var raw_m = hb_gp(req.share(), "method")
+    var method = "GET"
+    if raw_m.tag() == TAG_STR {
+        method = raw_m.as_str()
+    }
+    var raw_hdrs = hb_gp(req.share(), "headers")
+    var hdrs = JsVal.of_object()
+    if !is_nullable(raw_hdrs.share()) && raw_hdrs.tag() == TAG_OBJECT {
+        var keys = raw_hdrs.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var v = hb_gp(raw_hdrs.share(), k.clone())
+            if v.tag() == TAG_STR {
+                hdrs.set_str(k, v)
+            }
+            i = i + 1
+        }
+    }
+
+    var mode_arg = JsVal.of_object()
+    mode_arg.set_str("method", JsVal.of_str(method.clone()))
+    mode_arg.set_str("url", url)
+    var mode_v = hb_call_1(hb_gp(api_handler.share(), "requestBodyMode"), api_handler.share(), mode_arg)
+    var body_mode = "buffered"
+    if mode_v.tag() == TAG_STR {
+        body_mode = mode_v.as_str()
+    }
+
+    var st = JsVal.of_object()
+    st.set_str("req", req.share())
+    st.set_str("res", res.share())
+    st.set_str("apiHandler", api_handler)
+    st.set_str("peer", peer)
+    st.set_str("abort", abort.share())
+    st.set_str("bodyMode", JsVal.of_str(body_mode.clone()))
+    st.set_str("maxBytes", JsVal.of_float(max_bytes))
+    st.set_str("urlStr", JsVal.of_str(url_href.clone()))
+    st.set_str("method", JsVal.of_str(method.clone()))
+    st.set_str("headers", hdrs.share())
+    st.set_str("received", JsVal.of_float(0.0d))
+    st.set_str("accText", JsVal.of_str(""))
+
+    if body_mode == "buffered" {
+        var cl = hb_parse_content_length(hb_gp(hdrs.share(), "content-length"))
+        if cl >= 0.0d && cl > max_bytes {
+            return hb_send_413(req, res)
+        }
+        var req_it = hb_get_async_iter(req.share())
+        if !is_nullable(req_it.share()) {
+            st.set_str("reqIt", req_it)
+            return hb_pump_req_next(st)
+        }
+        var req_obj = make_fetch_request(url_href, method, hdrs, JsVal.of_undefined(), hb_gp(abort, "signal"), "")
+        return hb_dispatch_request(st, req_obj)
+    }
+
+    var stream_req = make_fetch_request(url_href, method, hdrs, req, hb_gp(abort, "signal"), "")
+    stream_req.set_str("duplex", JsVal.of_str("half"))
+    return hb_dispatch_request(st, stream_req)
+}
