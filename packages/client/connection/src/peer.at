@@ -1,0 +1,224 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/peer` mirrored from
+// `packages/client/connection/src/peer.ts`
+// (blob 397839980e0c8086465176babb65958a061c7a0f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:crypto.randomUUID()` is exposed via `set_peer_uuid_provider` /
+// `reset_peer_uuid_provider` with a deterministic RFC-4122 v4 fallback.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_scope.core.create_scope_js
+use dsh_timeout.index.create_abort_controller
+
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const FN_CLASS int = 5
+const HEX_L Str = "0123456789abcdef"
+
+var _peer_uuid_hook List<JsVal> = List<JsVal>.new()
+var _peer_counter List<int> = List<int>.new()
+var _peer_proto_box List<JsVal> = List<JsVal>.new()
+var _peer_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Optional host seam override for `node:crypto.randomUUID()`.
+pub fn set_peer_uuid_provider(fn_val JsVal) void {
+    if _peer_uuid_hook.len() == 0 {
+        _peer_uuid_hook.push(fn_val.move)
+    } else {
+        _peer_uuid_hook.set(0, fn_val.move)
+    }
+}
+
+/// Reset the optional Peer UUID hook.
+pub fn reset_peer_uuid_provider() void {
+    if _peer_uuid_hook.len() > 0 {
+        _peer_uuid_hook.set(0, JsVal.of_undefined())
+    }
+}
+
+fn pr_hex8(n int) Str {
+    var out = ""
+    var v = n
+    if v < 0 {
+        v = 0
+    }
+    var i = 7
+    while i >= 0 {
+        var shift = 1
+        var j = 0
+        while j < i {
+            shift = shift * 16
+            j = j + 1
+        }
+        var d = (v / shift) % 16
+        out = out + HEX_L.slice(d, d + 1).to(Str)
+        i = i - 1
+    }
+    return out
+}
+
+fn pr_next_uuid() Str {
+    if _peer_uuid_hook.len() > 0 {
+        var h = _peer_uuid_hook.get(0).share()
+        if h.tag() == TAG_FUNC {
+            var r = proxy_apply(h, JsVal.of_undefined(), List<JsVal>.new())
+            if r.tag() == TAG_STR {
+                return r.as_str()
+            }
+        }
+    }
+    if _peer_counter.len() == 0 {
+        _peer_counter.push(1)
+    }
+    var c = _peer_counter.get(0)
+    _peer_counter.set(0, c + 1)
+    var tail = pr_hex8(c)
+    return "00000000-0000-4000-8000-0000" + tail
+}
+
+fn pr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pr_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pr_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn pr_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn pr_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+/// Type marker for `PeerOptions`.
+pub type PeerOptions {
+    pub raw JsVal
+}
+
+/// Type marker for `Peer`.
+pub type Peer {
+    pub js_val JsVal
+}
+
+fn pr_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        return peer_init(this_arg, pr_arg(args, 0), pr_arg(args, 1))
+    }
+    if op == "dispose" {
+        var scope = pr_gp(this_arg, "_scope")
+        return pr_call_0(pr_gp(scope.share(), "dispose"), scope)
+    }
+    if op == "effect_setup" {
+        return register_js_function("peer_abort", FN_REGULAR, false, JsVal.of_undefined(), PrCb { op: "effect_abort", st: st })
+    }
+    if op == "effect_abort" {
+        var life = pr_gp(st.share(), "lifetime")
+        var pid = pr_gp(st, "id").as_str()
+        var msg = "Peer " + pid + " was disposed"
+        var err = new_error_with_stack(msg.clone(), "Error: " + msg)
+        var _r = pr_call_1(pr_gp(life.share(), "abort"), life, err)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type PrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PrCb { op: op, st: st })
+}
+
+fn peer_proto() JsVal {
+    if _peer_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("dispose", pr_mk_cb("dispose", JsVal.of_undefined()))
+        _peer_proto_box.push(p.move)
+    }
+    return _peer_proto_box.get(0).share()
+}
+
+fn peer_init(instance JsVal, owner JsVal, options JsVal) JsVal {
+    var peer = instance
+    if is_nullable(peer.share()) {
+        peer = JsVal.of_object_with_proto(peer_proto())
+    }
+    var id = pr_next_uuid()
+    var principal = pr_gp(options.share(), "principal")
+    var inter = pr_gp(options, "interactions")
+    if is_nullable(inter.share()) {
+        inter = JsVal.of_str("answer")
+    }
+    var scope = create_scope_js(owner, peer.share(), JsVal.of_undefined())
+    var ctx = pr_gp(scope.share(), "ctx")
+    var lifetime = create_abort_controller()
+    var signal = pr_gp(lifetime.share(), "signal")
+
+    peer.set_str("id", JsVal.of_str(id.clone()))
+    peer.set_str("ctx", ctx.share())
+    peer.set_str("principal", principal)
+    peer.set_str("interactions", inter)
+    peer.set_str("signal", signal)
+    peer.set_str("_scope", scope)
+
+    var est = JsVal.of_object()
+    est.set_str("lifetime", lifetime)
+    est.set_str("id", JsVal.of_str(id))
+    var _r = pr_call_2(pr_gp(ctx.share(), "effect"), ctx, pr_mk_cb("effect_setup", est), JsVal.of_str("client-connection: Peer lifetime"))
+    return peer
+}
+
+/// JS constructor for `Peer`.
+pub fn peer_ctor() JsVal {
+    if _peer_ctor_box.len() == 0 {
+        var cb JsCallable = PrCb { op: "ctor", st: JsVal.of_undefined() }
+        var ctor = register_js_function("Peer", FN_CLASS, false, JsVal.of_undefined(), cb)
+        var proto = peer_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), proto.share(), false, false, false)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _peer_ctor_box.push(ctor.move)
+    }
+    return _peer_ctor_box.get(0).share()
+}
+
+/// Create a new `Peer` scoped under `owner`.
+pub fn peer_create(owner JsVal, options JsVal) JsVal {
+    var peer = JsVal.of_object_with_proto(peer_proto())
+    return peer_init(peer, owner, options)
+}

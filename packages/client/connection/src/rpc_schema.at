@@ -1,0 +1,324 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/rpc-schema` mirrored from
+// `packages/client/connection/src/rpc-schema.ts`
+// (blob dc919a8187f45670abcdbfefed4342faf5b9036a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn rs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rs_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_ARRAY {
+        return false
+    }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn rs_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rs_ok(data JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("success", JsVal.of_bool(true))
+    r.set_str("data", data)
+    return r
+}
+
+fn rs_fail(msg Str) JsVal {
+    var err = new_error_with_stack(msg.clone(), "ZodError: " + msg)
+    err.set_str("name", JsVal.of_str("ZodError"))
+    var r = JsVal.of_object()
+    r.set_str("success", JsVal.of_bool(false))
+    r.set_str("error", err)
+    return r
+}
+
+fn rs_is_plain_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn rs_parse_string(v JsVal) JsVal {
+    if v.tag() != TAG_STR {
+        return rs_fail("expected string")
+    }
+    return rs_ok(v)
+}
+
+fn rs_parse_error_obj(v JsVal) JsVal {
+    if !rs_is_plain_record(v.share()) {
+        return rs_fail("expected rpc error object")
+    }
+    var code = rs_gp(v.share(), "code")
+    if code.tag() != TAG_STR {
+        return rs_fail("rpcError.code must be a string")
+    }
+    var message = rs_gp(v.share(), "message")
+    if message.tag() != TAG_STR {
+        return rs_fail("rpcError.message must be a string")
+    }
+    var details = rs_gp(v.share(), "details")
+    if !rs_is_plain_record(details.share()) {
+        return rs_fail("rpcError.details must be a plain record")
+    }
+    var out = JsVal.of_object()
+    out.set_str("code", code)
+    out.set_str("message", message)
+    out.set_str("details", details)
+    return rs_ok(out)
+}
+
+fn rs_invoke_value_schema(value_schema JsVal, val JsVal) JsVal {
+    if value_schema.tag() == TAG_UNDEF {
+        return rs_ok(val)
+    }
+    var sp = rs_gp(value_schema.share(), "safeParse")
+    if sp.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(val.move)
+        var r = proxy_apply(sp, value_schema, a)
+        var succ = rs_gp(r.share(), "success")
+        if succ.tag() == TAG_BOOL && succ.as_bool() {
+            return rs_ok(rs_gp(r, "data"))
+        }
+        var err = rs_gp(r, "error")
+        var f = JsVal.of_object()
+        f.set_str("success", JsVal.of_bool(false))
+        f.set_str("error", err)
+        return f
+    }
+    var p = rs_gp(value_schema.share(), "parse")
+    if p.tag() == TAG_FUNC {
+        var threw = false
+        var parsed = JsVal.of_undefined()
+        var err_val = JsVal.of_undefined()
+        try {
+            var a2 = List<JsVal>.new()
+            a2.push(val.move)
+            parsed = proxy_apply(p, value_schema, a2)
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            var f2 = JsVal.of_object()
+            f2.set_str("success", JsVal.of_bool(false))
+            f2.set_str("error", err_val)
+            return f2
+        }
+        return rs_ok(parsed)
+    }
+    return rs_fail("invalid value schema")
+}
+
+fn rs_parse_result(v JsVal, value_schema JsVal) JsVal {
+    if !rs_is_plain_record(v.share()) {
+        return rs_fail("expected rpc result object")
+    }
+    var ok_v = rs_gp(v.share(), "ok")
+    if ok_v.tag() != TAG_BOOL {
+        return rs_fail("result.ok must be boolean")
+    }
+    if ok_v.as_bool() {
+        var val = rs_gp(v, "value")
+        var vr = rs_invoke_value_schema(value_schema, val)
+        var vs = rs_gp(vr.share(), "success")
+        if !(vs.tag() == TAG_BOOL && vs.as_bool()) {
+            return vr
+        }
+        var out = JsVal.of_object()
+        out.set_str("ok", JsVal.of_bool(true))
+        out.set_str("value", rs_gp(vr, "data"))
+        return rs_ok(out)
+    }
+    var er = rs_parse_error_obj(rs_gp(v, "error"))
+    var es = rs_gp(er.share(), "success")
+    if !(es.tag() == TAG_BOOL && es.as_bool()) {
+        return er
+    }
+    var out2 = JsVal.of_object()
+    out2.set_str("ok", JsVal.of_bool(false))
+    out2.set_str("error", rs_gp(er, "data"))
+    return rs_ok(out2)
+}
+
+fn rs_parse_client_request(v JsVal) JsVal {
+    if !rs_is_plain_record(v.share()) {
+        return rs_fail("expected client-request object")
+    }
+    var t = rs_gp(v.share(), "type")
+    if t.tag() != TAG_STR || t.as_str() != "client-request" {
+        return rs_fail("expected type client-request")
+    }
+    var rpc_id = rs_gp(v.share(), "rpcId")
+    if rpc_id.tag() != TAG_STR {
+        return rs_fail("clientRequest.rpcId must be a string")
+    }
+    var method = rs_gp(v.share(), "method")
+    if method.tag() != TAG_STR {
+        return rs_fail("clientRequest.method must be a string")
+    }
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("client-request"))
+    out.set_str("rpcId", rpc_id)
+    out.set_str("method", method)
+    out.set_str("payload", rs_gp(v, "payload"))
+    return rs_ok(out)
+}
+
+fn rs_parse_server_response(v JsVal) JsVal {
+    if !rs_is_plain_record(v.share()) {
+        return rs_fail("expected server-response object")
+    }
+    var t = rs_gp(v.share(), "type")
+    if t.tag() != TAG_STR || t.as_str() != "server-response" {
+        return rs_fail("expected type server-response")
+    }
+    var rpc_id = rs_gp(v.share(), "rpcId")
+    if rpc_id.tag() != TAG_STR {
+        return rs_fail("serverResponse.rpcId must be a string")
+    }
+    var res = rs_parse_result(rs_gp(v, "result"), JsVal.of_undefined())
+    var rs = rs_gp(res.share(), "success")
+    if !(rs.tag() == TAG_BOOL && rs.as_bool()) {
+        return res
+    }
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("server-response"))
+    out.set_str("rpcId", rpc_id)
+    out.set_str("result", rs_gp(res, "data"))
+    return rs_ok(out)
+}
+
+fn rs_parse_message(v JsVal) JsVal {
+    if !rs_is_plain_record(v.share()) {
+        return rs_fail("expected rpc message object")
+    }
+    var t = rs_gp(v.share(), "type")
+    if t.tag() == TAG_STR {
+        if t.as_str() == "client-request" {
+            return rs_parse_client_request(v)
+        }
+        if t.as_str() == "server-response" {
+            return rs_parse_server_response(v)
+        }
+    }
+    return rs_fail("invalid rpc message type discriminator")
+}
+
+fn rs_eval(kind Str, extra JsVal, v JsVal) JsVal {
+    if kind == "id" {
+        return rs_parse_string(v)
+    }
+    if kind == "error" {
+        return rs_parse_error_obj(v)
+    }
+    if kind == "result" {
+        return rs_parse_result(v, extra)
+    }
+    if kind == "client_request" {
+        return rs_parse_client_request(v)
+    }
+    if kind == "server_response" {
+        return rs_parse_server_response(v)
+    }
+    if kind == "message" {
+        return rs_parse_message(v)
+    }
+    return rs_fail("unknown rpc schema kind")
+}
+
+type RsCb as JsCallable {
+    pub op Str
+    pub kind Str
+    pub extra JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var r = rs_eval(.kind.clone(), .extra.share(), rs_arg(args, 0))
+        if .op == "safeParse" {
+            return r
+        }
+        var ok = rs_gp(r.share(), "success")
+        if ok.tag() == TAG_BOOL && ok.as_bool() {
+            return rs_gp(r, "data")
+        }
+        throw_js_val(rs_gp(r, "error"))
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RsCb { op: .op.clone(), kind: .kind.clone(), extra: .extra.share() }
+        return c
+    }
+}
+
+fn rs_mk_schema(kind Str, extra JsVal) JsVal {
+    var obj = JsVal.of_object()
+    var sp = register_js_function("safeParse", FN_REGULAR, false, JsVal.of_undefined(), RsCb { op: "safeParse", kind: kind.clone(), extra: extra.share() })
+    var p = register_js_function("parse", FN_REGULAR, false, JsVal.of_undefined(), RsCb { op: "parse", kind: kind, extra: extra })
+    obj.set_str("safeParse", sp)
+    obj.set_str("parse", p)
+    return obj
+}
+
+/// Correlation id after wire validation (`rpcIdSchema`).
+pub fn rpc_id_schema() JsVal {
+    return rs_mk_schema("id", JsVal.of_undefined())
+}
+
+/// Generic endpoint failure carried in a response envelope (`rpcErrorSchema`).
+pub fn rpc_error_schema() JsVal {
+    return rs_mk_schema("error", JsVal.of_undefined())
+}
+
+/// Build the result parser for one endpoint value parser (`rpcResultSchema`).
+pub fn rpc_result_schema(value_schema JsVal) JsVal {
+    return rs_mk_schema("result", value_schema)
+}
+
+/// Client request envelope schema (`clientRequestSchema`).
+pub fn client_request_schema() JsVal {
+    return rs_mk_schema("client_request", JsVal.of_undefined())
+}
+
+/// Server response envelope schema (`serverResponseSchema`).
+pub fn server_response_schema() JsVal {
+    return rs_mk_schema("server_response", JsVal.of_undefined())
+}
+
+/// Either Connection RPC envelope direction (`rpcMessageSchema`).
+pub fn rpc_message_schema() JsVal {
+    return rs_mk_schema("message", JsVal.of_undefined())
+}

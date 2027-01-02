@@ -1,0 +1,861 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/api-request-trust` mirrored from
+// `packages/client/connection/src/api-request-trust.ts`
+// (blob a2fb78ec6cf56bf56a3b0ae8e39e066b7fb69578) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto WHATWG special-scheme URL / authority parser (`http:` / `https:`)
+// shared with `browser_auth.at`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use loopback_hostname.is_loopback_hostname
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const HEX_LOWER Str = "0123456789abcdef"
+
+fn art_is_digit(cp int) bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn art_is_hex(cp int) bool {
+    return art_is_digit(cp) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)
+}
+
+fn art_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 65 && cp <= 70 { return cp - 55 }
+    if cp >= 97 && cp <= 102 { return cp - 87 }
+    return -1
+}
+
+fn art_to_lower(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn art_trim_c0_space(s Str) Str {
+    var start = 0
+    var stop = s.len()
+    while start < stop && s.char_at(start).to_codepoint() <= 32 {
+        start = start + 1
+    }
+    while stop > start && s.char_at(stop - 1).to_codepoint() <= 32 {
+        stop = stop - 1
+    }
+    return s.slice(start, stop).to(Str)
+}
+
+fn art_strip_tab_nl(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp != 9 && cp != 10 && cp != 13 {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn art_split_char(s Str, sep_cp int) List<Str> {
+    var out = List<Str>.new()
+    var start = 0
+    var n = s.len()
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == sep_cp {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+fn art_index_of(s Str, target_cp int, start int) int {
+    var i = start
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn art_last_index_of(s Str, target_cp int) int {
+    var i = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn art_is_forbidden_host_cp(cp int) bool {
+    if cp == 0 || cp == 9 || cp == 10 || cp == 13 || cp == 32 {
+        return true
+    }
+    if cp == 35 || cp == 47 || cp == 58 || cp == 60 || cp == 62 {
+        return true
+    }
+    if cp == 63 || cp == 64 || cp == 91 || cp == 92 || cp == 93 {
+        return true
+    }
+    return cp == 94 || cp == 124
+}
+
+fn art_percent_decode_ascii(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 37 && i + 2 < n {
+            var h1 = art_hex_val(s.char_at(i + 1).to_codepoint())
+            var h2 = art_hex_val(s.char_at(i + 2).to_codepoint())
+            if h1 >= 0 && h2 >= 0 {
+                var byte_val = h1 * 16 + h2
+                out = out + char.from_codepoint(byte_val).to(Str)
+                i = i + 3
+            } else {
+                out = out + "%"
+                i = i + 1
+            }
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// Parse one WHATWG IPv4 number part (`decimal`, `0x` hex, `0` octal). Returns -1 on error.
+fn art_parse_ipv4_number(part Str) i64 {
+    var n = part.len()
+    if n == 0 {
+        return -1i64
+    }
+    var r i64 = 10i64
+    var start = 0
+    if n >= 2 && part.char_at(0).to_codepoint() == 48 {
+        var c1 = part.char_at(1).to_codepoint()
+        if c1 == 120 || c1 == 88 {
+            r = 16i64
+            start = 2
+            if start == n {
+                return 0i64
+            }
+        } else {
+            r = 8i64
+            start = 1
+        }
+    }
+    var acc i64 = 0i64
+    var i = start
+    while i < n {
+        var cp = part.char_at(i).to_codepoint()
+        var d = -1
+        if r == 16i64 {
+            d = art_hex_val(cp)
+        } else if r == 8i64 {
+            if cp >= 48 && cp <= 55 {
+                d = cp - 48
+            }
+        } else {
+            if cp >= 48 && cp <= 57 {
+                d = cp - 48
+            }
+        }
+        if d < 0 {
+            return -1i64
+        }
+        acc = acc * r + d.to(i64)
+        if acc > 4294967295i64 {
+            return -1i64
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+// Returns -1 if not ending in a number, 0 if invalid IPv4, 1 if valid IPv4 (writes canonical into out[0]).
+fn art_try_parse_ipv4(host Str, out List<Str>) int {
+    var parts = art_split_char(host, 46)
+    var plen = parts.len()
+    if plen > 0 && parts.get(plen - 1) == "" {
+        if plen > 1 {
+            plen = plen - 1
+        }
+    }
+    if plen == 0 {
+        return -1
+    }
+    var last = parts.get(plen - 1).clone()
+    var last_is_digits = last.len() > 0
+    var li = 0
+    while li < last.len() {
+        if !art_is_digit(last.char_at(li).to_codepoint()) {
+            last_is_digits = false
+        }
+        li = li + 1
+    }
+    var last_is_num = last_is_digits
+    if !last_is_num {
+        if last.len() >= 2 && last.char_at(0).to_codepoint() == 48 && (last.char_at(1).to_codepoint() == 120 || last.char_at(1).to_codepoint() == 88) {
+            var ok_hex = true
+            var hi = 2
+            while hi < last.len() {
+                if !art_is_hex(last.char_at(hi).to_codepoint()) {
+                    ok_hex = false
+                }
+                hi = hi + 1
+            }
+            if ok_hex {
+                last_is_num = true
+            }
+        }
+    }
+    if !last_is_num {
+        return -1
+    }
+    if plen > 4 {
+        return 0
+    }
+    var nums = List<i64>.new()
+    var i = 0
+    while i < plen {
+        var v = art_parse_ipv4_number(parts.get(i).clone())
+        if v < 0i64 {
+            return 0
+        }
+        nums.push(v)
+        i = i + 1
+    }
+    var j = 0
+    while j < plen - 1 {
+        if nums.get(j) > 255i64 {
+            return 0
+        }
+        j = j + 1
+    }
+    var limit i64 = 1i64
+    var shift_count = 5 - plen
+    var sc = 0
+    while sc < shift_count {
+        limit = limit * 256i64
+        sc = sc + 1
+    }
+    var ipv4 i64 = nums.get(plen - 1)
+    if ipv4 >= limit {
+        return 0
+    }
+    var k = 0
+    while k < plen - 1 {
+        var mult i64 = 1i64
+        var mc = 3 - k
+        var mm = 0
+        while mm < mc {
+            mult = mult * 256i64
+            mm = mm + 1
+        }
+        ipv4 = ipv4 + nums.get(k) * mult
+        k = k + 1
+    }
+    var b0 = ((ipv4 / 16777216i64) % 256i64).to(int)
+    var b1 = ((ipv4 / 65536i64) % 256i64).to(int)
+    var b2 = ((ipv4 / 256i64) % 256i64).to(int)
+    var b3 = (ipv4 % 256i64).to(int)
+    out.push(b0.to(Str) + "." + b1.to(Str) + "." + b2.to(Str) + "." + b3.to(Str))
+    return 1
+}
+
+fn art_hex_u16(val int) Str {
+    if val == 0 {
+        return "0"
+    }
+    var v = val
+    var rev = ""
+    while v > 0 {
+        var d = v % 16
+        rev = rev + HEX_LOWER.slice(d, d + 1).to(Str)
+        v = v / 16
+    }
+    var out = ""
+    var i = rev.len() - 1
+    while i >= 0 {
+        out = out + rev.slice(i, i + 1).to(Str)
+        i = i - 1
+    }
+    return out
+}
+
+// Parse bracket-stripped IPv6 literal per WHATWG URL standard. Returns "" on failure.
+fn art_parse_ipv6(input Str) Str {
+    var pieces = List<int>.new()
+    var pi = 0
+    while pi < 8 {
+        pieces.push(0)
+        pi = pi + 1
+    }
+    var piece_idx = 0
+    var compress = -1
+    var ptr = 0
+    var n = input.len()
+    if n == 0 {
+        return ""
+    }
+    if input.char_at(0).to_codepoint() == 58 {
+        if n < 2 || input.char_at(1).to_codepoint() != 58 {
+            return ""
+        }
+        ptr = 2
+        piece_idx = 1
+        compress = 1
+    }
+    while ptr < n {
+        if piece_idx == 8 {
+            return ""
+        }
+        if input.char_at(ptr).to_codepoint() == 58 {
+            if compress >= 0 {
+                return ""
+            }
+            ptr = ptr + 1
+            piece_idx = piece_idx + 1
+            compress = piece_idx
+        } else {
+            var val = 0
+            var len = 0
+            while len < 4 && ptr < n && art_is_hex(input.char_at(ptr).to_codepoint()) {
+                val = val * 16 + art_hex_val(input.char_at(ptr).to_codepoint())
+                ptr = ptr + 1
+                len = len + 1
+            }
+            if ptr < n && input.char_at(ptr).to_codepoint() == 46 {
+                if len == 0 {
+                    return ""
+                }
+                ptr = ptr - len
+                if piece_idx > 6 {
+                    return ""
+                }
+                var numbers_seen = 0
+                while ptr < n {
+                    var ipv4_piece = -1
+                    if numbers_seen > 0 {
+                        if input.char_at(ptr).to_codepoint() == 46 && numbers_seen < 4 {
+                            ptr = ptr + 1
+                        } else {
+                            return ""
+                        }
+                    }
+                    if ptr >= n || !art_is_digit(input.char_at(ptr).to_codepoint()) {
+                        return ""
+                    }
+                    while ptr < n && art_is_digit(input.char_at(ptr).to_codepoint()) {
+                        var num = input.char_at(ptr).to_codepoint() - 48
+                        if ipv4_piece < 0 {
+                            ipv4_piece = num
+                        } else if ipv4_piece == 0 {
+                            return ""
+                        } else {
+                            ipv4_piece = ipv4_piece * 10 + num
+                        }
+                        if ipv4_piece > 255 {
+                            return ""
+                        }
+                        ptr = ptr + 1
+                    }
+                    pieces.set(piece_idx, pieces.get(piece_idx) * 256 + ipv4_piece)
+                    numbers_seen = numbers_seen + 1
+                    if numbers_seen == 2 || numbers_seen == 4 {
+                        piece_idx = piece_idx + 1
+                    }
+                }
+                if numbers_seen != 4 {
+                    return ""
+                }
+            } else if ptr < n && input.char_at(ptr).to_codepoint() == 58 {
+                ptr = ptr + 1
+                if ptr >= n {
+                    return ""
+                }
+                pieces.set(piece_idx, val)
+                piece_idx = piece_idx + 1
+            } else if ptr < n {
+                return ""
+            } else {
+                pieces.set(piece_idx, val)
+                piece_idx = piece_idx + 1
+            }
+        }
+    }
+    if compress >= 0 {
+        var swaps = piece_idx - compress
+        piece_idx = 7
+        while piece_idx > 0 && swaps > 0 {
+            var tmp = pieces.get(piece_idx)
+            var src_idx = compress + swaps - 1
+            pieces.set(piece_idx, pieces.get(src_idx))
+            pieces.set(src_idx, tmp)
+            piece_idx = piece_idx - 1
+            swaps = swaps - 1
+        }
+    } else if piece_idx != 8 {
+        return ""
+    }
+
+    // Find longest consecutive run of zero pieces (length >= 2).
+    var best_start = -1
+    var best_len = 1
+    var cur_start = -1
+    var cur_len = 0
+    var i = 0
+    while i < 8 {
+        if pieces.get(i) == 0 {
+            if cur_start < 0 {
+                cur_start = i
+                cur_len = 1
+            } else {
+                cur_len = cur_len + 1
+            }
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_start = -1
+            cur_len = 0
+        }
+        i = i + 1
+    }
+
+    var out = "["
+    var ignore0 = false
+    var k = 0
+    while k < 8 {
+        if ignore0 && pieces.get(k) == 0 {
+            k = k + 1
+        } else {
+            ignore0 = false
+            if best_start == k {
+                if k == 0 {
+                    out = out + "::"
+                } else {
+                    out = out + ":"
+                }
+                ignore0 = true
+                k = k + 1
+            } else {
+                out = out + art_hex_u16(pieces.get(k))
+                if k != 7 {
+                    out = out + ":"
+                }
+                k = k + 1
+            }
+        }
+    }
+    out = out + "]"
+    return out
+}
+
+fn art_parse_host(raw Str) Str {
+    if raw.len() == 0 {
+        return ""
+    }
+    if raw.char_at(0).to_codepoint() == 91 {
+        if raw.char_at(raw.len() - 1).to_codepoint() != 93 {
+            return ""
+        }
+        return art_parse_ipv6(raw.slice(1, raw.len() - 1).to(Str))
+    }
+    var decoded = art_percent_decode_ascii(raw)
+    var i = 0
+    var n = decoded.len()
+    while i < n {
+        if art_is_forbidden_host_cp(decoded.char_at(i).to_codepoint()) {
+            return ""
+        }
+        i = i + 1
+    }
+    var lower = art_to_lower(decoded)
+    var v4 = List<Str>.new()
+    var st = art_try_parse_ipv4(lower.clone(), v4)
+    if st == 0 {
+        return ""
+    }
+    if st == 1 {
+        return v4.get(0).clone()
+    }
+    return lower
+}
+
+fn art_parse_port(port_str Str, scheme Str) List<Str> {
+    // Returns [ok_flag ("1"|"0"), normalized_port]
+    var out = List<Str>.new()
+    if port_str.len() == 0 {
+        out.push("1")
+        out.push("")
+        return out
+    }
+    var i = 0
+    var n = port_str.len()
+    var val = 0
+    while i < n {
+        var cp = port_str.char_at(i).to_codepoint()
+        if !art_is_digit(cp) {
+            out.push("0")
+            out.push("")
+            return out
+        }
+        val = val * 10 + (cp - 48)
+        if val > 65535 {
+            out.push("0")
+            out.push("")
+            return out
+        }
+        i = i + 1
+    }
+    var p = val.to(Str)
+    if (scheme == "http:" && p == "80") || (scheme == "https:" && p == "443") {
+        p = ""
+    }
+    out.push("1")
+    out.push(p.move)
+    return out
+}
+
+/// Pure Auto header reader accepting Fetch `Headers`-like objects or plain record objects.
+pub fn art_header(headers JsVal, name Str) JsVal {
+    if is_nullable(headers.share()) {
+        return JsVal.of_undefined()
+    }
+    var get_fn = proxy_get(headers.share(), JsKey.str("get"), headers.share())
+    if get_fn.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(name))
+        var v = proxy_apply(get_fn, headers, a)
+        if v.tag() == TAG_NULL || v.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        return v
+    }
+    var v2 = proxy_get(headers.share(), JsKey.str(name), headers)
+    if v2.tag() == TAG_STR {
+        return v2
+    }
+    return JsVal.of_undefined()
+}
+
+/// Pure Auto WHATWG special-scheme URL parser for `http:` / `https:` URLs.
+/// Returns `{ protocol, hostname, port, host, origin, pathname, search }` or `undefined`.
+pub fn parse_http_url(raw Str) JsVal {
+    var cleaned = art_strip_tab_nl(art_trim_c0_space(raw))
+    var colon = art_index_of(cleaned.clone(), 58, 0)
+    if colon <= 0 {
+        return JsVal.of_undefined()
+    }
+    var scheme = art_to_lower(cleaned.slice(0, colon + 1).to(Str))
+    if scheme != "http:" && scheme != "https:" {
+        return JsVal.of_undefined()
+    }
+    var pos = colon + 1
+    var n = cleaned.len()
+    // Special schemes accept any combination of `/` and `\` after `:`, requiring at least 2.
+    var slash_count = 0
+    while pos < n && (cleaned.char_at(pos).to_codepoint() == 47 || cleaned.char_at(pos).to_codepoint() == 92) {
+        pos = pos + 1
+        slash_count = slash_count + 1
+    }
+    if slash_count < 2 {
+        return JsVal.of_undefined()
+    }
+    // Find end of authority (`/`, `\`, `?`, `#`).
+    var auth_end = pos
+    while auth_end < n {
+        var cp = cleaned.char_at(auth_end).to_codepoint()
+        if cp == 47 || cp == 92 || cp == 63 || cp == 35 {
+            break
+        }
+        auth_end = auth_end + 1
+    }
+    var auth_part = cleaned.slice(pos, auth_end).to(Str)
+    var at = art_last_index_of(auth_part.clone(), 64)
+    var hostport = auth_part
+    if at >= 0 {
+        hostport = auth_part.slice(at + 1, auth_part.len()).to(Str)
+    }
+    if hostport.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    var host_raw = ""
+    var port_raw = ""
+    if hostport.char_at(0).to_codepoint() == 91 {
+        var rb = art_index_of(hostport.clone(), 93, 0)
+        if rb < 0 {
+            return JsVal.of_undefined()
+        }
+        host_raw = hostport.slice(0, rb + 1).to(Str)
+        if rb + 1 < hostport.len() {
+            if hostport.char_at(rb + 1).to_codepoint() != 58 {
+                return JsVal.of_undefined()
+            }
+            port_raw = hostport.slice(rb + 2, hostport.len()).to(Str)
+        }
+    } else {
+        var pc = art_index_of(hostport.clone(), 58, 0)
+        if pc >= 0 {
+            host_raw = hostport.slice(0, pc).to(Str)
+            port_raw = hostport.slice(pc + 1, hostport.len()).to(Str)
+        } else {
+            host_raw = hostport
+        }
+    }
+    var hostname = art_parse_host(host_raw)
+    if hostname.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    var port_res = art_parse_port(port_raw, scheme.clone())
+    if port_res.get(0) != "1" {
+        return JsVal.of_undefined()
+    }
+    var port = port_res.get(1).clone()
+    var host = hostname.clone()
+    if port.len() > 0 {
+        host = host + ":" + port
+    }
+    var origin = scheme.clone() + "//" + host
+
+    // Parse pathname and search (strip #fragment).
+    var rest = cleaned.slice(auth_end, n).to(Str)
+    var hash_at = art_index_of(rest.clone(), 35, 0)
+    if hash_at >= 0 {
+        rest = rest.slice(0, hash_at).to(Str)
+    }
+    var q_at = art_index_of(rest.clone(), 63, 0)
+    var pathname = ""
+    var search = ""
+    if q_at >= 0 {
+        pathname = rest.slice(0, q_at).to(Str)
+        search = rest.slice(q_at, rest.len()).to(Str)
+        if search == "?" {
+            search = ""
+        }
+    } else {
+        pathname = rest
+    }
+    if pathname.len() == 0 {
+        pathname = "/"
+    } else {
+        // Normalize backslashes to forward slashes in path for special schemes.
+        var np = ""
+        var pi = 0
+        while pi < pathname.len() {
+            var pcp = pathname.char_at(pi).to_codepoint()
+            if pcp == 92 {
+                np = np + "/"
+            } else {
+                np = np + pathname.slice(pi, pi + 1).to(Str)
+            }
+            pi = pi + 1
+        }
+        pathname = np
+    }
+
+    var obj = JsVal.of_object()
+    obj.set_str("protocol", JsVal.of_str(scheme))
+    obj.set_str("hostname", JsVal.of_str(hostname))
+    obj.set_str("port", JsVal.of_str(port))
+    obj.set_str("host", JsVal.of_str(host))
+    obj.set_str("origin", JsVal.of_str(origin))
+    obj.set_str("pathname", JsVal.of_str(pathname))
+    obj.set_str("search", JsVal.of_str(search))
+    return obj
+}
+
+/// Normalized URL of a bare authority under `scheme` (`"http:"` or `"https:"`), or `undefined`.
+pub fn parse_authority(authority Str, scheme Str) JsVal {
+    return parse_http_url(scheme + "//" + authority)
+}
+
+fn art_url_str(url JsVal, key Str) Str {
+    var v = proxy_get(url.share(), JsKey.str(key), url)
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn art_canonical_authority(entry Str, entry_url JsVal) Str {
+    var port = art_url_str(entry_url.share(), "port")
+    if port.len() == 0 {
+        var proto = art_url_str(entry_url.share(), "protocol")
+        var alt_scheme = "https:"
+        if proto != "http:" {
+            alt_scheme = "http:"
+        }
+        var alt_url = parse_authority(entry, alt_scheme)
+        if !is_nullable(alt_url.share()) {
+            port = art_url_str(alt_url, "port")
+        }
+    }
+    var hostname = art_url_str(entry_url, "hostname")
+    if port.len() == 0 {
+        return hostname
+    }
+    return hostname + ":" + port
+}
+
+/// Assert one configured `trustedHosts` entry is a canonical bare `host[:port]` authority.
+pub fn assert_trusted_authority(entry Str) void {
+    var entry_url = parse_authority(entry.clone(), "http:")
+    if !is_nullable(entry_url.share()) {
+        if art_canonical_authority(entry.clone(), entry_url) == art_to_lower(entry.clone()) {
+            return
+        }
+    }
+    var quoted = js_json_stringify(JsVal.of_str(entry))
+    var msg = "client-connection: trustedHosts entry " + quoted + " is not a bare host[:port] authority"
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+fn art_is_trusted_authority(host_url JsVal, trusted_hosts JsVal, protocol Str) bool {
+    if trusted_hosts.tag() != TAG_ARRAY {
+        return false
+    }
+    var h_name = art_url_str(host_url.share(), "hostname")
+    var h_host = art_url_str(host_url, "host")
+    var n = trusted_hosts.arr_len()
+    var i = 0
+    while i < n {
+        var item = trusted_hosts.arr_get(i)
+        if item.tag() == TAG_STR {
+            var entry = item.as_str()
+            var entry_url = parse_authority(entry.clone(), protocol.clone())
+            if !is_nullable(entry_url.share()) {
+                var e_name = art_url_str(entry_url.share(), "hostname")
+                var e_host = art_url_str(entry_url.share(), "host")
+                if art_canonical_authority(entry, entry_url) == e_name {
+                    if e_name == h_name {
+                        return true
+                    }
+                } else {
+                    if e_host == h_host {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Classify an authority already accepted by `assert_trusted_authority`.
+pub fn is_remote_authority(entry Str) bool {
+    var url = parse_authority(entry, "http:")
+    if is_nullable(url.share()) {
+        return true
+    }
+    return !is_loopback_hostname(art_url_str(url, "hostname"))
+}
+
+fn art_is_bind_address_authority(host_url JsVal, bind_host JsVal) bool {
+    if bind_host.tag() != TAG_STR {
+        return false
+    }
+    var bh = bind_host.as_str()
+    var zone_at = art_index_of(bh.clone(), 37, 0)
+    var address = bh
+    if zone_at >= 0 {
+        address = bh.slice(0, zone_at).to(Str)
+    }
+    var expr = address.clone()
+    if art_index_of(address, 58, 0) >= 0 {
+        expr = "[" + expr + "]"
+    }
+    var bind_url = parse_authority(expr, "http:")
+    if is_nullable(bind_url.share()) {
+        return false
+    }
+    return art_url_str(bind_url, "hostname") == art_url_str(host_url, "hostname")
+}
+
+fn art_is_same_authority_origin(origin Str, host Str) bool {
+    var origin_url = parse_http_url(origin)
+    if is_nullable(origin_url.share()) {
+        return false
+    }
+    var scheme = art_url_str(origin_url.share(), "protocol")
+    if scheme != "http:" && scheme != "https:" {
+        return false
+    }
+    var host_url = parse_authority(host, scheme)
+    if is_nullable(host_url.share()) {
+        return false
+    }
+    return art_url_str(origin_url, "host") == art_url_str(host_url, "host")
+}
+
+/// Decide whether one `/api` request may reach the RPC bridge.
+pub fn is_trusted_api_request(request JsVal, trusted_hosts JsVal, bind_host JsVal, protocol JsVal) bool {
+    var proto = "http:"
+    if protocol.tag() == TAG_STR {
+        proto = protocol.as_str()
+    }
+    var headers = JsVal.of_undefined()
+    if !is_nullable(request.share()) {
+        headers = proxy_get(request.share(), JsKey.str("headers"), request)
+    }
+    var host_v = art_header(headers.share(), "host")
+    if host_v.tag() != TAG_STR {
+        return false
+    }
+    var host = host_v.as_str()
+    var host_url = parse_authority(host.clone(), proto.clone())
+    if is_nullable(host_url.share()) {
+        return false
+    }
+    var h_name = art_url_str(host_url.share(), "hostname")
+    if !is_loopback_hostname(h_name) && !art_is_trusted_authority(host_url.share(), trusted_hosts, proto) && !art_is_bind_address_authority(host_url, bind_host) {
+        return false
+    }
+    var sfs = art_header(headers.share(), "sec-fetch-site")
+    if sfs.tag() == TAG_STR && sfs.as_str() == "cross-site" {
+        return false
+    }
+    var origin_v = art_header(headers, "origin")
+    if origin_v.tag() != TAG_STR {
+        return true
+    }
+    return art_is_same_authority_origin(origin_v.as_str(), host)
+}

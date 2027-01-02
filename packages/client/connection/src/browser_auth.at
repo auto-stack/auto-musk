@@ -1,0 +1,1502 @@
+// Pure Auto `@deepseek-ai/dsh-client-connection/browser-auth` mirrored from
+// `packages/client/connection/src/browser-auth.ts`
+// (blob 5c8594df6f6c8269dfef5db1faebe4da3f9e9f26) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto FIPS 180-4 SHA-256 (raw 32-byte digest), HMAC-SHA256, constant-time
+// comparison, strict canonical Base64URL, and RFC-7231 `toUTCString()`.
+// `node:crypto.randomBytes(32)` and `Date.now()` are exposed via injectable host
+// seams (`set_auth_random_bytes_provider`, `set_auth_clock_provider`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use dsh_credentials.index.credential_key
+use api_request_trust.art_header
+use api_request_trust.parse_authority
+use api_request_trust.parse_http_url
+use connect_protocol.CONNECT_PATH
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+const DAY_MS_I64 i64 = 86400000i64
+const SECRET_BYTES int = 32
+const TOKEN_QUERY Str = "token"
+const COOKIE_PREFIX Str = "dsh-auth-"
+const COOKIE_PAYLOAD_VERSION int = 1
+const STORED_SECRET_VERSION int = 1
+const B64_STD Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const B64_URL Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+var _ba_clock_hook List<JsVal> = List<JsVal>.new()
+var _ba_rng_hook List<JsVal> = List<JsVal>.new()
+var _ba_rng_counter List<int> = List<int>.new()
+var _ba_token_owners List<JsVal> = List<JsVal>.new()
+var _ba_token_values List<Str> = List<Str>.new()
+var _ba_ctor_box List<JsVal> = List<JsVal>.new()
+var _ba_proto_box List<JsVal> = List<JsVal>.new()
+
+/// Optional host seam override for `Date.now()`.
+pub fn set_auth_clock_provider(fn_val JsVal) void {
+    if _ba_clock_hook.len() == 0 {
+        _ba_clock_hook.push(fn_val.move)
+    } else {
+        _ba_clock_hook.set(0, fn_val.move)
+    }
+}
+
+/// Reset the optional clock hook.
+pub fn reset_auth_clock_provider() void {
+    if _ba_clock_hook.len() > 0 {
+        _ba_clock_hook.set(0, JsVal.of_undefined())
+    }
+}
+
+/// Optional host seam override for `node:crypto.randomBytes(n)` (returns number array).
+pub fn set_auth_random_bytes_provider(fn_val JsVal) void {
+    if _ba_rng_hook.len() == 0 {
+        _ba_rng_hook.push(fn_val.move)
+    } else {
+        _ba_rng_hook.set(0, fn_val.move)
+    }
+}
+
+/// Reset the optional random-bytes hook.
+pub fn reset_auth_random_bytes_provider() void {
+    if _ba_rng_hook.len() > 0 {
+        _ba_rng_hook.set(0, JsVal.of_undefined())
+    }
+}
+
+/// Clear process launch token table (for test isolation).
+pub fn reset_process_launch_tokens() void {
+    _ba_token_owners = List<JsVal>.new()
+    _ba_token_values = List<Str>.new()
+}
+
+fn ba_now_i64() i64 {
+    if _ba_clock_hook.len() > 0 {
+        var h = _ba_clock_hook.get(0).share()
+        if h.tag() == TAG_FUNC {
+            var v = proxy_apply(h, JsVal.of_undefined(), List<JsVal>.new())
+            if v.tag() == TAG_INT {
+                return v.as_int().to(i64)
+            }
+            if v.tag() == TAG_FLOAT {
+                return v.as_f64().to(i64)
+            }
+        }
+    }
+    return 1787529600000i64
+}
+
+fn ba_random_bytes(count int) List<int> {
+    if _ba_rng_hook.len() > 0 {
+        var h = _ba_rng_hook.get(0).share()
+        if h.tag() == TAG_FUNC {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_int(count))
+            var res = proxy_apply(h, JsVal.of_undefined(), a)
+            if res.tag() == TAG_ARRAY && res.arr_len() == count {
+                var out = List<int>.new()
+                var i = 0
+                while i < count {
+                    var el = res.arr_get(i)
+                    if el.tag() == TAG_INT {
+                        out.push(((el.as_int() % 256) + 256) % 256)
+                    } else {
+                        out.push(0)
+                    }
+                    i = i + 1
+                }
+                return out
+            }
+        }
+    }
+    if _ba_rng_counter.len() == 0 {
+        _ba_rng_counter.push(1)
+    }
+    var seed = _ba_rng_counter.get(0)
+    _ba_rng_counter.set(0, seed + 1)
+    var out2 = List<int>.new()
+    var j = 0
+    while j < count {
+        out2.push(((seed * 37) + (j * 13) + 7) % 256)
+        j = j + 1
+    }
+    return out2
+}
+
+// --- Pure Auto 16-bit pair arithmetic for FIPS 180-4 SHA-256 ---
+
+fn ba_pow2(n int) int {
+    var r = 1
+    var i = 0
+    while i < n {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn ba_u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn ba_u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn ba_u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn ba_u32_rotr_hi(hi int, lo int, n int) int {
+    if n == 0 { return hi }
+    if n == 16 { return lo }
+    if n < 16 {
+        var p = ba_pow2(n)
+        var q = ba_pow2(16 - n)
+        return (hi / p) + ((lo % p) * q)
+    }
+    var m = n - 16
+    var p2 = ba_pow2(m)
+    var q2 = ba_pow2(16 - m)
+    return (lo / p2) + ((hi % p2) * q2)
+}
+
+fn ba_u32_rotr_lo(hi int, lo int, n int) int {
+    if n == 0 { return lo }
+    if n == 16 { return hi }
+    if n < 16 {
+        var p = ba_pow2(n)
+        var q = ba_pow2(16 - n)
+        return (lo / p) + ((hi % p) * q)
+    }
+    var m = n - 16
+    var p2 = ba_pow2(m)
+    var q2 = ba_pow2(16 - m)
+    return (hi / p2) + ((lo % p2) * q2)
+}
+
+fn ba_u32_shr_hi(hi int, n int) int {
+    if n >= 16 { return 0 }
+    return hi / ba_pow2(n)
+}
+
+fn ba_u32_shr_lo(hi int, lo int, n int) int {
+    if n >= 16 {
+        return hi / ba_pow2(n - 16)
+    }
+    var p = ba_pow2(n)
+    var q = ba_pow2(16 - n)
+    return (lo / p) + ((hi % p) * q)
+}
+
+fn ba_u32_add_hi(a_hi int, a_lo int, b_hi int, b_lo int) int {
+    var carry = (a_lo + b_lo) / 65536
+    return (a_hi + b_hi + carry) % 65536
+}
+
+fn ba_u32_add_lo(a_lo int, b_lo int) int {
+    return (a_lo + b_lo) % 65536
+}
+
+fn ba_push_pair(hi List<int>, lo List<int>, h int, l int) void {
+    hi.push(h)
+    lo.push(l)
+}
+
+fn ba_utf8_bytes(s Str) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 128 {
+            out.push(cp)
+        } else if cp < 2048 {
+            out.push(192 + (cp / 64))
+            out.push(128 + (cp % 64))
+        } else if cp < 65536 {
+            out.push(224 + (cp / 4096))
+            out.push(128 + ((cp / 64) % 64))
+            out.push(128 + (cp % 64))
+        } else {
+            out.push(240 + (cp / 262144))
+            out.push(128 + ((cp / 4096) % 64))
+            out.push(128 + ((cp / 64) % 64))
+            out.push(128 + (cp % 64))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ba_bytes_to_utf8(bytes List<int>) Str {
+    var out = ""
+    var i = 0
+    var n = bytes.len()
+    while i < n {
+        var b0 = bytes.get(i)
+        if b0 < 128 {
+            out = out + char.from_codepoint(b0).to(Str)
+            i = i + 1
+        } else if b0 >= 192 && b0 < 224 && i + 1 < n {
+            var cp = ((b0 - 192) * 64) + (bytes.get(i + 1) % 64)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 2
+        } else if b0 >= 224 && b0 < 240 && i + 2 < n {
+            var cp2 = ((b0 - 224) * 4096) + ((bytes.get(i + 1) % 64) * 64) + (bytes.get(i + 2) % 64)
+            out = out + char.from_codepoint(cp2).to(Str)
+            i = i + 3
+        } else if b0 >= 240 && i + 3 < n {
+            var cp3 = ((b0 - 240) * 262144) + ((bytes.get(i + 1) % 64) * 4096) + ((bytes.get(i + 2) % 64) * 64) + (bytes.get(i + 3) % 64)
+            out = out + char.from_codepoint(cp3).to(Str)
+            i = i + 4
+        } else {
+            out = out + char.from_codepoint(65533).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Pure Auto FIPS 180-4 SHA-256 returning 32 raw bytes (`0..255`).
+pub fn ba_sha256_bytes(input List<int>) List<int> {
+    var bytes = List<int>.new()
+    var orig_bytes = input.len()
+    var bi = 0
+    while bi < orig_bytes {
+        bytes.push(input.get(bi))
+        bi = bi + 1
+    }
+    bytes.push(128)
+    while (bytes.len() % 64) != 56 {
+        bytes.push(0)
+    }
+    var bit_len_hi = orig_bytes / 536870912
+    var bit_len_lo_hi = ((orig_bytes % 536870912) * 8) / 65536
+    var bit_len_lo_lo = ((orig_bytes % 536870912) * 8) % 65536
+    bytes.push((bit_len_hi / 16777216) % 256)
+    bytes.push((bit_len_hi / 65536) % 256)
+    bytes.push((bit_len_hi / 256) % 256)
+    bytes.push(bit_len_hi % 256)
+    bytes.push((bit_len_lo_hi / 256) % 256)
+    bytes.push(bit_len_lo_hi % 256)
+    bytes.push((bit_len_lo_lo / 256) % 256)
+    bytes.push(bit_len_lo_lo % 256)
+
+    var khi = List<int>.new()
+    var klo = List<int>.new()
+    ba_push_pair(khi, klo, 0x428a, 0x2f98)
+    ba_push_pair(khi, klo, 0x7137, 0x4491)
+    ba_push_pair(khi, klo, 0xb5c0, 0xfbcf)
+    ba_push_pair(khi, klo, 0xe9b5, 0xdba5)
+    ba_push_pair(khi, klo, 0x3956, 0xc25b)
+    ba_push_pair(khi, klo, 0x59f1, 0x11f1)
+    ba_push_pair(khi, klo, 0x923f, 0x82a4)
+    ba_push_pair(khi, klo, 0xab1c, 0x5ed5)
+    ba_push_pair(khi, klo, 0xd807, 0xaa98)
+    ba_push_pair(khi, klo, 0x1283, 0x5b01)
+    ba_push_pair(khi, klo, 0x2431, 0x85be)
+    ba_push_pair(khi, klo, 0x550c, 0x7dc3)
+    ba_push_pair(khi, klo, 0x72be, 0x5d74)
+    ba_push_pair(khi, klo, 0x80de, 0xb1fe)
+    ba_push_pair(khi, klo, 0x9bdc, 0x06a7)
+    ba_push_pair(khi, klo, 0xc19b, 0xf174)
+    ba_push_pair(khi, klo, 0xe49b, 0x69c1)
+    ba_push_pair(khi, klo, 0xefbe, 0x4786)
+    ba_push_pair(khi, klo, 0x0fc1, 0x9dc6)
+    ba_push_pair(khi, klo, 0x240c, 0xa1cc)
+    ba_push_pair(khi, klo, 0x2de9, 0x2c6f)
+    ba_push_pair(khi, klo, 0x4a74, 0x84aa)
+    ba_push_pair(khi, klo, 0x5cb0, 0xa9dc)
+    ba_push_pair(khi, klo, 0x76f9, 0x88da)
+    ba_push_pair(khi, klo, 0x983e, 0x5152)
+    ba_push_pair(khi, klo, 0xa831, 0xc66d)
+    ba_push_pair(khi, klo, 0xb003, 0x27c8)
+    ba_push_pair(khi, klo, 0xbf59, 0x7fc7)
+    ba_push_pair(khi, klo, 0xc6e0, 0x0bf3)
+    ba_push_pair(khi, klo, 0xd5a7, 0x9147)
+    ba_push_pair(khi, klo, 0x06ca, 0x6351)
+    ba_push_pair(khi, klo, 0x1429, 0x2967)
+    ba_push_pair(khi, klo, 0x27b7, 0x0a85)
+    ba_push_pair(khi, klo, 0x2e1b, 0x2138)
+    ba_push_pair(khi, klo, 0x4d2c, 0x6dfc)
+    ba_push_pair(khi, klo, 0x5338, 0x0d13)
+    ba_push_pair(khi, klo, 0x650a, 0x7354)
+    ba_push_pair(khi, klo, 0x766a, 0x0abb)
+    ba_push_pair(khi, klo, 0x81c2, 0xc92e)
+    ba_push_pair(khi, klo, 0x9272, 0x2c85)
+    ba_push_pair(khi, klo, 0xa2bf, 0xe8a1)
+    ba_push_pair(khi, klo, 0xa81a, 0x664b)
+    ba_push_pair(khi, klo, 0xc24b, 0x8b70)
+    ba_push_pair(khi, klo, 0xc76c, 0x51a3)
+    ba_push_pair(khi, klo, 0xd192, 0xe819)
+    ba_push_pair(khi, klo, 0xd699, 0x0624)
+    ba_push_pair(khi, klo, 0xf40e, 0x3585)
+    ba_push_pair(khi, klo, 0x106a, 0xa070)
+    ba_push_pair(khi, klo, 0x19a4, 0xc116)
+    ba_push_pair(khi, klo, 0x1e37, 0x6c08)
+    ba_push_pair(khi, klo, 0x2748, 0x774c)
+    ba_push_pair(khi, klo, 0x34b0, 0xbcb5)
+    ba_push_pair(khi, klo, 0x391c, 0x0cb3)
+    ba_push_pair(khi, klo, 0x4ed8, 0xaa4a)
+    ba_push_pair(khi, klo, 0x5b9c, 0xca4f)
+    ba_push_pair(khi, klo, 0x682e, 0x6ff3)
+    ba_push_pair(khi, klo, 0x748f, 0x82ee)
+    ba_push_pair(khi, klo, 0x78a5, 0x636f)
+    ba_push_pair(khi, klo, 0x84c8, 0x7814)
+    ba_push_pair(khi, klo, 0x8cc7, 0x0208)
+    ba_push_pair(khi, klo, 0x90be, 0xfffa)
+    ba_push_pair(khi, klo, 0xa450, 0x6ceb)
+    ba_push_pair(khi, klo, 0xbef9, 0xa3f7)
+    ba_push_pair(khi, klo, 0xc671, 0x78f2)
+
+    var hhi = List<int>.new()
+    var hlo = List<int>.new()
+    ba_push_pair(hhi, hlo, 0x6a09, 0xe667)
+    ba_push_pair(hhi, hlo, 0xbb67, 0xae85)
+    ba_push_pair(hhi, hlo, 0x3c6e, 0xf372)
+    ba_push_pair(hhi, hlo, 0xa54f, 0xf53a)
+    ba_push_pair(hhi, hlo, 0x510e, 0x527f)
+    ba_push_pair(hhi, hlo, 0x9b05, 0x688c)
+    ba_push_pair(hhi, hlo, 0x1f83, 0xd9ab)
+    ba_push_pair(hhi, hlo, 0x5be0, 0xcd19)
+
+    var off = 0
+    while off < bytes.len() {
+        var whi = List<int>.new()
+        var wlo = List<int>.new()
+        var i = 0
+        while i < 16 {
+            var base_b = off + (i * 4)
+            whi.push((bytes.get(base_b) * 256) + bytes.get(base_b + 1))
+            wlo.push((bytes.get(base_b + 2) * 256) + bytes.get(base_b + 3))
+            i = i + 1
+        }
+        while i < 64 {
+            var x1_hi = whi.get(i - 15)
+            var x1_lo = wlo.get(i - 15)
+            var s0_hi = ba_u16_xor(ba_u16_xor(ba_u32_rotr_hi(x1_hi, x1_lo, 7), ba_u32_rotr_hi(x1_hi, x1_lo, 18)), ba_u32_shr_hi(x1_hi, 3))
+            var s0_lo = ba_u16_xor(ba_u16_xor(ba_u32_rotr_lo(x1_hi, x1_lo, 7), ba_u32_rotr_lo(x1_hi, x1_lo, 18)), ba_u32_shr_lo(x1_hi, x1_lo, 3))
+            var x2_hi = whi.get(i - 2)
+            var x2_lo = wlo.get(i - 2)
+            var s1_hi = ba_u16_xor(ba_u16_xor(ba_u32_rotr_hi(x2_hi, x2_lo, 17), ba_u32_rotr_hi(x2_hi, x2_lo, 19)), ba_u32_shr_hi(x2_hi, 10))
+            var s1_lo = ba_u16_xor(ba_u16_xor(ba_u32_rotr_lo(x2_hi, x2_lo, 17), ba_u32_rotr_lo(x2_hi, x2_lo, 19)), ba_u32_shr_lo(x2_hi, x2_lo, 10))
+            var w16_hi = whi.get(i - 16)
+            var w16_lo = wlo.get(i - 16)
+            var w7_hi = whi.get(i - 7)
+            var w7_lo = wlo.get(i - 7)
+            var t1_hi = ba_u32_add_hi(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t1_lo = ba_u32_add_lo(w16_lo, s0_lo)
+            var t2_hi = ba_u32_add_hi(t1_hi, t1_lo, w7_hi, w7_lo)
+            var t2_lo = ba_u32_add_lo(t1_lo, w7_lo)
+            whi.push(ba_u32_add_hi(t2_hi, t2_lo, s1_hi, s1_lo))
+            wlo.push(ba_u32_add_lo(t2_lo, s1_lo))
+            i = i + 1
+        }
+        var a_hi = hhi.get(0)
+        var a_lo = hlo.get(0)
+        var b_hi = hhi.get(1)
+        var b_lo = hlo.get(1)
+        var c_hi = hhi.get(2)
+        var c_lo = hlo.get(2)
+        var d_hi = hhi.get(3)
+        var d_lo = hlo.get(3)
+        var e_hi = hhi.get(4)
+        var e_lo = hlo.get(4)
+        var f_hi = hhi.get(5)
+        var f_lo = hlo.get(5)
+        var g_hi = hhi.get(6)
+        var g_lo = hlo.get(6)
+        var h_hi = hhi.get(7)
+        var h_lo = hlo.get(7)
+        var r = 0
+        while r < 64 {
+            var S1_hi = ba_u16_xor(ba_u16_xor(ba_u32_rotr_hi(e_hi, e_lo, 6), ba_u32_rotr_hi(e_hi, e_lo, 11)), ba_u32_rotr_hi(e_hi, e_lo, 25))
+            var S1_lo = ba_u16_xor(ba_u16_xor(ba_u32_rotr_lo(e_hi, e_lo, 6), ba_u32_rotr_lo(e_hi, e_lo, 11)), ba_u32_rotr_lo(e_hi, e_lo, 25))
+            var ch_hi = ba_u16_xor(ba_u16_and(e_hi, f_hi), ba_u16_and(ba_u16_not(e_hi), g_hi))
+            var ch_lo = ba_u16_xor(ba_u16_and(e_lo, f_lo), ba_u16_and(ba_u16_not(e_lo), g_lo))
+            var u1_hi = ba_u32_add_hi(h_hi, h_lo, S1_hi, S1_lo)
+            var u1_lo = ba_u32_add_lo(h_lo, S1_lo)
+            var u2_hi = ba_u32_add_hi(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u2_lo = ba_u32_add_lo(u1_lo, ch_lo)
+            var u3_hi = ba_u32_add_hi(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var u3_lo = ba_u32_add_lo(u2_lo, klo.get(r))
+            var temp1_hi = ba_u32_add_hi(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+            var temp1_lo = ba_u32_add_lo(u3_lo, wlo.get(r))
+            var S0_hi = ba_u16_xor(ba_u16_xor(ba_u32_rotr_hi(a_hi, a_lo, 2), ba_u32_rotr_hi(a_hi, a_lo, 13)), ba_u32_rotr_hi(a_hi, a_lo, 22))
+            var S0_lo = ba_u16_xor(ba_u16_xor(ba_u32_rotr_lo(a_hi, a_lo, 2), ba_u32_rotr_lo(a_hi, a_lo, 13)), ba_u32_rotr_lo(a_hi, a_lo, 22))
+            var maj_hi = ba_u16_xor(ba_u16_xor(ba_u16_and(a_hi, b_hi), ba_u16_and(a_hi, c_hi)), ba_u16_and(b_hi, c_hi))
+            var maj_lo = ba_u16_xor(ba_u16_xor(ba_u16_and(a_lo, b_lo), ba_u16_and(a_lo, c_lo)), ba_u16_and(b_lo, c_lo))
+            var temp2_hi = ba_u32_add_hi(S0_hi, S0_lo, maj_hi, maj_lo)
+            var temp2_lo = ba_u32_add_lo(S0_lo, maj_lo)
+            h_hi = g_hi
+            h_lo = g_lo
+            g_hi = f_hi
+            g_lo = f_lo
+            f_hi = e_hi
+            f_lo = e_lo
+            e_hi = ba_u32_add_hi(d_hi, d_lo, temp1_hi, temp1_lo)
+            e_lo = ba_u32_add_lo(d_lo, temp1_lo)
+            d_hi = c_hi
+            d_lo = c_lo
+            c_hi = b_hi
+            c_lo = b_lo
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = ba_u32_add_hi(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            a_lo = ba_u32_add_lo(temp1_lo, temp2_lo)
+            r = r + 1
+        }
+        var nh0 = ba_u32_add_hi(hhi.get(0), hlo.get(0), a_hi, a_lo)
+        var nl0 = ba_u32_add_lo(hlo.get(0), a_lo)
+        hhi.set(0, nh0)
+        hlo.set(0, nl0)
+        var nh1 = ba_u32_add_hi(hhi.get(1), hlo.get(1), b_hi, b_lo)
+        var nl1 = ba_u32_add_lo(hlo.get(1), b_lo)
+        hhi.set(1, nh1)
+        hlo.set(1, nl1)
+        var nh2 = ba_u32_add_hi(hhi.get(2), hlo.get(2), c_hi, c_lo)
+        var nl2 = ba_u32_add_lo(hlo.get(2), c_lo)
+        hhi.set(2, nh2)
+        hlo.set(2, nl2)
+        var nh3 = ba_u32_add_hi(hhi.get(3), hlo.get(3), d_hi, d_lo)
+        var nl3 = ba_u32_add_lo(hlo.get(3), d_lo)
+        hhi.set(3, nh3)
+        hlo.set(3, nl3)
+        var nh4 = ba_u32_add_hi(hhi.get(4), hlo.get(4), e_hi, e_lo)
+        var nl4 = ba_u32_add_lo(hlo.get(4), e_lo)
+        hhi.set(4, nh4)
+        hlo.set(4, nl4)
+        var nh5 = ba_u32_add_hi(hhi.get(5), hlo.get(5), f_hi, f_lo)
+        var nl5 = ba_u32_add_lo(hlo.get(5), f_lo)
+        hhi.set(5, nh5)
+        hlo.set(5, nl5)
+        var nh6 = ba_u32_add_hi(hhi.get(6), hlo.get(6), g_hi, g_lo)
+        var nl6 = ba_u32_add_lo(hlo.get(6), g_lo)
+        hhi.set(6, nh6)
+        hlo.set(6, nl6)
+        var nh7 = ba_u32_add_hi(hhi.get(7), hlo.get(7), h_hi, h_lo)
+        var nl7 = ba_u32_add_lo(hlo.get(7), h_lo)
+        hhi.set(7, nh7)
+        hlo.set(7, nl7)
+        off = off + 64
+    }
+
+    var digest = List<int>.new()
+    var wi = 0
+    while wi < 8 {
+        var wh = hhi.get(wi)
+        var wl = hlo.get(wi)
+        digest.push((wh / 256) % 256)
+        digest.push(wh % 256)
+        digest.push((wl / 256) % 256)
+        digest.push(wl % 256)
+        wi = wi + 1
+    }
+    return digest
+}
+
+/// Pure Auto HMAC-SHA256 returning 32 raw bytes (`0..255`).
+pub fn ba_hmac_sha256_bytes(key List<int>, msg List<int>) List<int> {
+    var k = key
+    if k.len() > 64 {
+        k = ba_sha256_bytes(k)
+    }
+    var inner = List<int>.new()
+    var i = 0
+    while i < 64 {
+        var kb = 0
+        if i < k.len() {
+            kb = k.get(i)
+        }
+        inner.push(ba_u16_xor(kb, 0x36))
+        i = i + 1
+    }
+    var m = 0
+    while m < msg.len() {
+        inner.push(msg.get(m))
+        m = m + 1
+    }
+    var inner_hash = ba_sha256_bytes(inner)
+    var outer = List<int>.new()
+    var j = 0
+    while j < 64 {
+        var kb2 = 0
+        if j < k.len() {
+            kb2 = k.get(j)
+        }
+        outer.push(ba_u16_xor(kb2, 0x5c))
+        j = j + 1
+    }
+    var h = 0
+    while h < inner_hash.len() {
+        outer.push(inner_hash.get(h))
+        h = h + 1
+    }
+    return ba_sha256_bytes(outer)
+}
+
+fn ba_timing_safe_equal(a List<int>, b List<int>) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    var diff = 0
+    var i = 0
+    while i < a.len() {
+        diff = diff + ba_u16_xor(a.get(i), b.get(i))
+        i = i + 1
+    }
+    return diff == 0
+}
+
+fn ba_encode_base64url(bytes List<int>) Str {
+    var out = ""
+    var n = bytes.len()
+    var i = 0
+    while i < n {
+        var b0 = bytes.get(i)
+        var has1 = i + 1 < n
+        var has2 = i + 2 < n
+        var b1 = 0
+        var b2 = 0
+        if has1 {
+            b1 = bytes.get(i + 1)
+        }
+        if has2 {
+            b2 = bytes.get(i + 2)
+        }
+        var triple = b0 * 65536 + b1 * 256 + b2
+        var c0 = (triple / 262144) % 64
+        var c1 = (triple / 4096) % 64
+        var c2 = (triple / 64) % 64
+        var c3 = triple % 64
+        out = out + B64_URL.slice(c0, c0 + 1).to(Str)
+        out = out + B64_URL.slice(c1, c1 + 1).to(Str)
+        if has1 {
+            out = out + B64_URL.slice(c2, c2 + 1).to(Str)
+        }
+        if has2 {
+            out = out + B64_URL.slice(c3, c3 + 1).to(Str)
+        }
+        i = i + 3
+    }
+    return out
+}
+
+fn ba_b64url_val(cp int) int {
+    if cp >= 65 && cp <= 90 { return cp - 65 }
+    if cp >= 97 && cp <= 122 { return cp - 71 }
+    if cp >= 48 && cp <= 57 { return cp + 4 }
+    if cp == 45 { return 62 }
+    if cp == 95 { return 63 }
+    return -1
+}
+
+fn ba_decode_base64url(value Str, out List<int>) bool {
+    var n = value.len()
+    if n % 4 == 1 {
+        return false
+    }
+    var i = 0
+    while i < n {
+        var v = ba_b64url_val(value.char_at(i).to_codepoint())
+        if v < 0 {
+            return false
+        }
+        i = i + 1
+    }
+    var pad = (4 - (n % 4)) % 4
+    var total_quads = (n + pad) / 4
+    var qi = 0
+    while qi < total_quads {
+        var base = qi * 4
+        var a = ba_b64url_val(value.char_at(base).to_codepoint())
+        var b = ba_b64url_val(value.char_at(base + 1).to_codepoint())
+        var has_c = base + 2 < n
+        var has_d = base + 3 < n
+        var c = 0
+        var d = 0
+        if has_c {
+            c = ba_b64url_val(value.char_at(base + 2).to_codepoint())
+        }
+        if has_d {
+            d = ba_b64url_val(value.char_at(base + 3).to_codepoint())
+        }
+        var triple = a * 262144 + b * 4096 + c * 64 + d
+        out.push((triple / 65536) % 256)
+        if has_c {
+            out.push((triple / 256) % 256)
+        }
+        if has_d {
+            out.push(triple % 256)
+        }
+        qi = qi + 1
+    }
+    return ba_encode_base64url(out) == value
+}
+
+// --- Pure Auto RFC-7231 `Date.toUTCString()` ---
+
+fn ba_floor_div_i64(a i64, b i64) i64 {
+    var q i64 = a / b
+    var r i64 = a % b
+    if r != 0i64 && ((a < 0i64) != (b < 0i64)) {
+        q = q - 1i64
+    }
+    return q
+}
+
+fn ba_pad2(n int) Str {
+    if n < 10 { return "0" + n.to(Str) }
+    return n.to(Str)
+}
+
+fn ba_pad4(n int) Str {
+    if n < 10 { return "000" + n.to(Str) }
+    if n < 100 { return "00" + n.to(Str) }
+    if n < 1000 { return "0" + n.to(Str) }
+    return n.to(Str)
+}
+
+fn ba_day_name(dow int) Str {
+    if dow == 0 { return "Sun" }
+    if dow == 1 { return "Mon" }
+    if dow == 2 { return "Tue" }
+    if dow == 3 { return "Wed" }
+    if dow == 4 { return "Thu" }
+    if dow == 5 { return "Fri" }
+    return "Sat"
+}
+
+fn ba_month_name(m int) Str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    return "Dec"
+}
+
+/// Format epoch milliseconds as JS `Date.prototype.toUTCString()`.
+pub fn ba_to_utc_string(epoch_ms i64) Str {
+    var days i64 = ba_floor_div_i64(epoch_ms, DAY_MS_I64)
+    var rem i64 = epoch_ms - days * DAY_MS_I64
+    var sec_total = (rem / 1000i64).to(int)
+    var hour = sec_total / 3600
+    var min = (sec_total % 3600) / 60
+    var sec = sec_total % 60
+    var dow = (((days + 4i64) % 7i64 + 7i64) % 7i64).to(int)
+    // Howard Hinnant civil_from_days
+    var z i64 = days + 719468i64
+    var era i64 = ba_floor_div_i64(z, 146097i64)
+    var doe i64 = z - era * 146097i64
+    var yoe i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    var y i64 = yoe + era * 400i64
+    var doy i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    var mp i64 = (5i64 * doy + 2i64) / 153i64
+    var d = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to(int)
+    var m = (mp + 3i64).to(int)
+    if mp >= 10i64 {
+        m = (mp - 9i64).to(int)
+    }
+    if m <= 2 {
+        y = y + 1i64
+    }
+    var year = y.to(int)
+    return ba_day_name(dow) + ", " + ba_pad2(d) + " " + ba_month_name(m) + " " + ba_pad4(year) + " " + ba_pad2(hour) + ":" + ba_pad2(min) + ":" + ba_pad2(sec) + " GMT"
+}
+
+// --- Helpers ---
+
+fn ba_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ba_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ba_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ba_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn ba_make_error(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg)
+}
+
+fn ba_is_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn ba_is_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO {
+        return true
+    }
+    if t != TAG_FLOAT {
+        return false
+    }
+    var f = v.as_f64()
+    if f != f {
+        return false
+    }
+    if f > 9007199254740991.0d || f < -9007199254740991.0d {
+        return false
+    }
+    var tr i64 = f.to(i64)
+    return tr.to(f64) == f
+}
+
+fn ba_to_i64(v JsVal) i64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(i64)
+    }
+    if v.tag() == TAG_FLOAT {
+        return v.as_f64().to(i64)
+    }
+    return 0i64
+}
+
+fn ba_trim_ws(s Str) Str {
+    var start = 0
+    var stop = s.len()
+    while start < stop && s.char_at(start).to_codepoint() <= 32 {
+        start = start + 1
+    }
+    while stop > start && s.char_at(stop - 1).to_codepoint() <= 32 {
+        stop = stop - 1
+    }
+    return s.slice(start, stop).to(Str)
+}
+
+fn ba_index_of(s Str, target_cp int) int {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ba_split_char(s Str, sep_cp int) List<Str> {
+    var out = List<Str>.new()
+    var start = 0
+    var n = s.len()
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == sep_cp {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+fn ba_process_launch_token(owner JsVal) Str {
+    var i = 0
+    while i < _ba_token_owners.len() {
+        if _ba_token_owners.get(i).same_ref(owner.share()) {
+            return _ba_token_values.get(i).clone()
+        }
+        i = i + 1
+    }
+    var created = ba_encode_base64url(ba_random_bytes(SECRET_BYTES))
+    _ba_token_owners.push(owner.move)
+    _ba_token_values.push(created.clone())
+    return created
+}
+
+fn ba_request_audience(headers JsVal, secure bool) Str {
+    var hv = art_header(headers, "host")
+    if hv.tag() != TAG_STR {
+        return ""
+    }
+    var scheme = "http:"
+    if secure {
+        scheme = "https:"
+    }
+    var url = parse_authority(hv.as_str(), scheme)
+    if is_nullable(url.share()) {
+        return ""
+    }
+    var key = "host"
+    if secure {
+        key = "origin"
+    }
+    var out = ba_gp(url, key)
+    if out.tag() == TAG_STR {
+        return out.as_str()
+    }
+    return ""
+}
+
+fn ba_canonical_secret(value JsVal, out List<int>) bool {
+    if value.tag() != TAG_STR {
+        return false
+    }
+    var ok = ba_decode_base64url(value.as_str(), out)
+    return ok && out.len() == SECRET_BYTES
+}
+
+fn ba_stored_secret(record JsVal, out List<int>) bool {
+    if record.tag() == TAG_UNDEF {
+        return false
+    }
+    var kind = ba_gp(record.share(), "kind")
+    var payload = ba_gp(record, "payload")
+    var version = ba_gp(payload.share(), "version")
+    if kind.tag() != TAG_STR || kind.as_str() != "grant" || !ba_is_record(payload.share()) || version.tag() != TAG_INT || version.as_int() != STORED_SECRET_VERSION {
+        throw_js_val(ba_make_error("client-connection: browser-session credential record has an unsupported format"))
+    }
+    var sec = ba_gp(payload, "secret")
+    if !ba_canonical_secret(sec, out) {
+        throw_js_val(ba_make_error("client-connection: browser-session credential record has an invalid secret"))
+    }
+    return true
+}
+
+fn ba_token_matches(actual Str, expected Str) bool {
+    return ba_timing_safe_equal(ba_utf8_bytes(actual), ba_utf8_bytes(expected))
+}
+
+fn ba_cookie_name(authority Str) Str {
+    return COOKIE_PREFIX + ba_encode_base64url(ba_sha256_bytes(ba_utf8_bytes(authority)))
+}
+
+fn ba_cookie_value(header_val Str, name Str) Str {
+    var segs = ba_split_char(header_val, 59)
+    var i = 0
+    while i < segs.len() {
+        var seg = segs.get(i).clone()
+        var at = ba_index_of(seg.clone(), 61)
+        if at != -1 {
+            var k = ba_trim_ws(seg.slice(0, at).to(Str))
+            if k == name {
+                return ba_trim_ws(seg.slice(at + 1, seg.len()).to(Str))
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn ba_session_cookie(name Str, value Str, expires_at i64, max_age_seconds i64, secure bool) Str {
+    var attrs = name + "=" + value + "; Max-Age=" + max_age_seconds.to(Str) + "; Path=/; Expires=" + ba_to_utc_string(expires_at) + "; HttpOnly; SameSite=Strict"
+    if secure {
+        return attrs + "; Secure"
+    }
+    return attrs
+}
+
+fn ba_encode_cookie(payload JsVal, secret List<int>) Str {
+    var ver = ba_gp(payload.share(), "version").as_int()
+    var json_str = js_json_stringify(payload)
+    var body = ba_encode_base64url(ba_utf8_bytes(json_str))
+    var sig = ba_hmac_sha256_bytes(secret, ba_utf8_bytes(body.clone()))
+    return "v" + ver.to(Str) + "." + body + "." + ba_encode_base64url(sig)
+}
+
+fn ba_decode_cookie(value Str, secret List<int>) JsVal {
+    var parts = ba_split_char(value, 46)
+    if parts.len() != 3 {
+        return JsVal.of_undefined()
+    }
+    var version = parts.get(0).clone()
+    var body = parts.get(1).clone()
+    var enc_sig = parts.get(2).clone()
+    if version != "v1" && version != "v2" {
+        return JsVal.of_undefined()
+    }
+    var actual_sig = List<int>.new()
+    if !ba_decode_base64url(enc_sig, actual_sig) {
+        return JsVal.of_undefined()
+    }
+    var expected_sig = ba_hmac_sha256_bytes(secret, ba_utf8_bytes(body.clone()))
+    if !ba_timing_safe_equal(actual_sig, expected_sig) {
+        return JsVal.of_undefined()
+    }
+    var body_bytes = List<int>.new()
+    if !ba_decode_base64url(body, body_bytes) {
+        return JsVal.of_undefined()
+    }
+    var body_str = ba_bytes_to_utf8(body_bytes)
+    var decoded = JsVal.of_undefined()
+    try {
+        decoded = js_json_parse(body_str)
+    } catch _e {
+        return JsVal.of_undefined()
+    }
+    if !ba_is_record(decoded.share()) {
+        return JsVal.of_undefined()
+    }
+    var dv = ba_gp(decoded.share(), "version")
+    if dv.tag() != TAG_INT || (dv.as_int() != 1 && dv.as_int() != 2) {
+        return JsVal.of_undefined()
+    }
+    var vi = dv.as_int()
+    if version != "v" + vi.to(Str) {
+        return JsVal.of_undefined()
+    }
+    var auth_v = ba_gp(decoded.share(), "authority")
+    var iat_v = ba_gp(decoded.share(), "issuedAt")
+    var exp_v = ba_gp(decoded.share(), "expiresAt")
+    if auth_v.tag() != TAG_STR || !ba_is_safe_int(iat_v.share()) || !ba_is_safe_int(exp_v.share()) {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("version", JsVal.of_int(vi))
+    out.set_str("authority", auth_v)
+    out.set_str("issuedAt", iat_v)
+    out.set_str("expiresAt", exp_v)
+    if vi == 2 {
+        var id_v = ba_gp(decoded, "id")
+        if id_v.tag() != TAG_STR || id_v.as_str().len() == 0 {
+            return JsVal.of_undefined()
+        }
+        out.set_str("id", id_v)
+    }
+    return out
+}
+
+fn ba_bytes_to_js_arr(bytes List<int>) JsVal {
+    var a = JsVal.of_array()
+    var i = 0
+    while i < bytes.len() {
+        a.arr_push(JsVal.of_int(bytes.get(i)))
+        i = i + 1
+    }
+    return a
+}
+
+fn ba_js_arr_to_bytes(arr JsVal) List<int> {
+    var out = List<int>.new()
+    if arr.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        out.push(arr.arr_get(i).as_int())
+        i = i + 1
+    }
+    return out
+}
+
+fn ba_query_all(search Str, key Str) List<Str> {
+    var out = List<Str>.new()
+    if search.len() == 0 {
+        return out
+    }
+    var s = search
+    if s.char_at(0).to_codepoint() == 63 {
+        s = s.slice(1, s.len()).to(Str)
+    }
+    if s.len() == 0 {
+        return out
+    }
+    var pairs = ba_split_char(s, 38)
+    var i = 0
+    while i < pairs.len() {
+        var p = pairs.get(i).clone()
+        if p.len() > 0 {
+            var eq = ba_index_of(p.clone(), 61)
+            var k = p
+            var v = ""
+            if eq >= 0 {
+                k = p.slice(0, eq).to(Str)
+                v = p.slice(eq + 1, p.len()).to(Str)
+            }
+            if k == key {
+                out.push(v.move)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ba_query_set(search Str, key Str, val Str) Str {
+    var parts = List<Str>.new()
+    var replaced = false
+    if search.len() > 0 {
+        var s = search
+        if s.char_at(0).to_codepoint() == 63 {
+            s = s.slice(1, s.len()).to(Str)
+        }
+        var pairs = ba_split_char(s, 38)
+        var i = 0
+        while i < pairs.len() {
+            var p = pairs.get(i).clone()
+            if p.len() > 0 {
+                var eq = ba_index_of(p.clone(), 61)
+                var k = p
+                if eq >= 0 {
+                    k = p.slice(0, eq).to(Str)
+                }
+                if k == key {
+                    if !replaced {
+                        parts.push(key + "=" + val)
+                        replaced = true
+                    }
+                } else {
+                    parts.push(p.move)
+                }
+            }
+            i = i + 1
+        }
+    }
+    if !replaced {
+        parts.push(key + "=" + val)
+    }
+    var out = "?"
+    var j = 0
+    while j < parts.len() {
+        if j > 0 {
+            out = out + "&"
+        }
+        out = out + parts.get(j).clone()
+        j = j + 1
+    }
+    return out
+}
+
+fn ba_write_unauthorized(req JsVal, res JsVal) void {
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("cache-control", JsVal.of_str("no-store"))
+    hdrs.set_str("content-type", JsVal.of_str("text/plain; charset=utf-8"))
+    var _w = ba_call_2(ba_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(401), hdrs)
+    var m = ba_gp(req, "method")
+    var body = JsVal.of_str("dsh web authentication required; reopen the URL printed by dsh web.\n")
+    if m.tag() == TAG_STR && m.as_str() == "HEAD" {
+        body = JsVal.of_undefined()
+    }
+    var end_fn = ba_gp(res.share(), "end")
+    var a = List<JsVal>.new()
+    a.push(body.move)
+    var _e = proxy_apply(end_fn, res, a)
+}
+
+fn ba_authenticate(inst JsVal, request JsVal, secure bool) JsVal {
+    var headers = ba_gp(request, "headers")
+    var authority = ba_request_audience(headers.share(), secure)
+    var raw_cookie = art_header(headers, "cookie")
+    if authority.len() == 0 || raw_cookie.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var cname = ba_cookie_name(authority.clone())
+    var cval = ba_cookie_value(raw_cookie.as_str(), cname)
+    if cval.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    var secret = ba_js_arr_to_bytes(ba_gp(inst.share(), "_secret"))
+    var payload = ba_decode_cookie(cval, secret)
+    if payload.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var pauth = ba_gp(payload.share(), "authority")
+    if pauth.tag() != TAG_STR || pauth.as_str() != authority {
+        return JsVal.of_undefined()
+    }
+    var now = ba_now_i64()
+    var iat = ba_to_i64(ba_gp(payload.share(), "issuedAt"))
+    var exp = ba_to_i64(ba_gp(payload.share(), "expiresAt"))
+    var max_age = ba_to_i64(ba_gp(inst, "_maxAgeMs"))
+    if iat > now || exp <= now || exp <= iat || (exp - iat) > max_age {
+        return JsVal.of_undefined()
+    }
+    return payload
+}
+
+fn ba_build_instance(owner JsVal, secret List<int>, max_age_days JsVal) JsVal {
+    if !ba_is_safe_int(max_age_days.share()) {
+        throw_js_val(ba_make_error("client-connection: cookieMaxAgeDays exceeds the safe timestamp range"))
+    }
+    var days_i64 i64 = ba_to_i64(max_age_days)
+    var max_days_i64 i64 = 9007199254740991i64 / DAY_MS_I64
+    if days_i64 < 0i64 || days_i64 > max_days_i64 {
+        throw_js_val(ba_make_error("client-connection: cookieMaxAgeDays exceeds the safe timestamp range"))
+    }
+    var max_age_ms_i64 i64 = days_i64 * DAY_MS_I64
+    var now_i64 = ba_now_i64()
+    if (now_i64 + max_age_ms_i64) > 9007199254740991i64 {
+        throw_js_val(ba_make_error("client-connection: cookieMaxAgeDays exceeds the safe timestamp range"))
+    }
+    var inst = JsVal.of_object_with_proto(browser_auth_proto())
+    inst.set_str("_launchToken", JsVal.of_str(ba_process_launch_token(owner)))
+    inst.set_str("_secret", ba_bytes_to_js_arr(secret))
+    inst.set_str("_maxAgeMs", JsVal.of_float(max_age_ms_i64.to(f64)))
+    return inst
+}
+
+fn ba_starts_with_ci(s Str, prefix Str) bool {
+    var pn = prefix.len()
+    if s.len() < pn {
+        return false
+    }
+    var i = 0
+    while i < pn {
+        var c1 = s.char_at(i).to_codepoint()
+        var c2 = prefix.char_at(i).to_codepoint()
+        if c1 >= 65 && c1 <= 90 {
+            c1 = c1 + 32
+        }
+        if c2 >= 65 && c2 <= 90 {
+            c2 = c2 + 32
+        }
+        if c1 != c2 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ba_resolve_req_url(raw Str) JsVal {
+    var trimmed = ba_trim_ws(raw)
+    if trimmed.len() == 0 {
+        return parse_http_url("http://dsh.invalid/")
+    }
+    var parsed = JsVal.of_undefined()
+    if ba_starts_with_ci(trimmed.clone(), "http://") || ba_starts_with_ci(trimmed.clone(), "https://") {
+        parsed = parse_http_url(trimmed)
+    } else if ba_starts_with_ci(trimmed.clone(), "//") {
+        parsed = parse_http_url("http:" + trimmed)
+    } else if trimmed.char_at(0).to_codepoint() == 47 {
+        parsed = parse_http_url("http://dsh.invalid" + trimmed)
+    } else {
+        parsed = parse_http_url("http://dsh.invalid/" + trimmed)
+    }
+    if is_nullable(parsed.share()) {
+        var fallback = JsVal.of_object()
+        fallback.set_str("pathname", JsVal.of_str(""))
+        fallback.set_str("search", JsVal.of_str(""))
+        return fallback
+    }
+    return parsed
+}
+
+fn ba_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "modify_cb" {
+        var current = ba_arg(args, 0)
+        if current.tag() != TAG_UNDEF {
+            var tmp = List<int>.new()
+            var _ok = ba_stored_secret(current, tmp)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return promise_resolve(ba_gp(st, "grant"))
+    }
+    if op == "finish_create" {
+        var rec = ba_arg(args, 0)
+        var secret = List<int>.new()
+        var has_secret = ba_stored_secret(rec, secret)
+        if !has_secret {
+            throw_js_val(ba_make_error("client-connection: browser-session credential record was not created"))
+        }
+        return ba_build_instance(ba_gp(st.share(), "owner"), secret, ba_gp(st, "maxAgeDays"))
+    }
+    if op == "create_static" {
+        return browser_auth_create(ba_arg(args, 0), ba_arg(args, 1), ba_arg(args, 2))
+    }
+    if op == "authenticatedUrl" {
+        var base_url = ba_arg(args, 0).as_str()
+        var parsed = parse_http_url(base_url)
+        var origin = ba_gp(parsed.share(), "origin").as_str()
+        var pathname = ba_gp(parsed.share(), "pathname").as_str()
+        var search = ba_gp(parsed, "search").as_str()
+        var token = ba_gp(this_arg, "_launchToken").as_str()
+        return JsVal.of_str(origin + pathname + ba_query_set(search, TOKEN_QUERY, token))
+    }
+    if op == "authorizeIndex" {
+        var req = ba_arg(args, 0)
+        var res = ba_arg(args, 1)
+        var sec_v = ba_arg(args, 2)
+        var secure = sec_v.tag() == TAG_BOOL && sec_v.as_bool()
+        var url_v = ba_gp(req.share(), "url")
+        var url_s = "/"
+        if url_v.tag() == TAG_STR {
+            url_s = url_v.as_str()
+        }
+        var url = ba_resolve_req_url(url_s)
+        var tokens = ba_query_all(ba_gp(url.share(), "search").as_str(), TOKEN_QUERY)
+        var method_v = ba_gp(req.share(), "method")
+        var method = ""
+        if method_v.tag() == TAG_STR {
+            method = method_v.as_str()
+        }
+        var pathname = ba_gp(url, "pathname").as_str()
+        var launch = ba_gp(this_arg.share(), "_launchToken").as_str()
+        if tokens.len() > 0 {
+            var authority = ba_request_audience(ba_gp(req.share(), "headers"), secure)
+            if method == "GET" && pathname == "/" && tokens.len() == 1 && authority.len() > 0 && ba_token_matches(tokens.get(0).clone(), launch) {
+                var iat = ba_now_i64()
+                var max_age = ba_to_i64(ba_gp(this_arg.share(), "_maxAgeMs"))
+                var exp = iat + max_age
+                var payload = JsVal.of_object()
+                payload.set_str("version", JsVal.of_int(COOKIE_PAYLOAD_VERSION))
+                payload.set_str("authority", JsVal.of_str(authority.clone()))
+                payload.set_str("issuedAt", JsVal.of_float(iat.to(f64)))
+                payload.set_str("expiresAt", JsVal.of_float(exp.to(f64)))
+                var secret = ba_js_arr_to_bytes(ba_gp(this_arg, "_secret"))
+                var val = ba_encode_cookie(payload, secret)
+                var hdrs = JsVal.of_object()
+                hdrs.set_str("cache-control", JsVal.of_str("no-store"))
+                hdrs.set_str("location", JsVal.of_str("./"))
+                hdrs.set_str("referrer-policy", JsVal.of_str("no-referrer"))
+                hdrs.set_str("set-cookie", JsVal.of_str(ba_session_cookie(ba_cookie_name(authority), val, exp, max_age / 1000i64, secure)))
+                var _w = ba_call_2(ba_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(303), hdrs)
+                var _e = proxy_apply(ba_gp(res.share(), "end"), res, List<JsVal>.new())
+                return JsVal.of_bool(false)
+            }
+            if method == "GET" && pathname == "/" {
+                var p = ba_authenticate(this_arg, req.share(), secure)
+                if p.tag() != TAG_UNDEF && ba_gp(p, "version").as_int() == COOKIE_PAYLOAD_VERSION {
+                    var hdrs2 = JsVal.of_object()
+                    hdrs2.set_str("cache-control", JsVal.of_str("no-store"))
+                    hdrs2.set_str("location", JsVal.of_str("./"))
+                    hdrs2.set_str("referrer-policy", JsVal.of_str("no-referrer"))
+                    var _w2 = ba_call_2(ba_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(303), hdrs2)
+                    var _e2 = proxy_apply(ba_gp(res.share(), "end"), res, List<JsVal>.new())
+                    return JsVal.of_bool(false)
+                }
+            }
+            ba_write_unauthorized(req, res)
+            return JsVal.of_bool(false)
+        }
+        var p2 = ba_authenticate(this_arg, req.share(), secure)
+        if p2.tag() != TAG_UNDEF && ba_gp(p2, "version").as_int() == COOKIE_PAYLOAD_VERSION {
+            return JsVal.of_bool(true)
+        }
+        ba_write_unauthorized(req, res)
+        return JsVal.of_bool(false)
+    }
+    if op == "authorizeConnect" {
+        var req = ba_arg(args, 0)
+        var res = ba_arg(args, 1)
+        var sec_v = ba_arg(args, 2)
+        var publish = ba_arg(args, 3)
+        var secure = sec_v.tag() == TAG_BOOL && sec_v.as_bool()
+        var url_v = ba_gp(req.share(), "url")
+        var url_s = "/"
+        if url_v.tag() == TAG_STR {
+            url_s = url_v.as_str()
+        }
+        var url = ba_resolve_req_url(url_s)
+        var search = ba_gp(url.share(), "search").as_str()
+        var decls = ba_query_all(search.clone(), "interactions")
+        var interactions = "none"
+        if decls.len() > 0 {
+            interactions = decls.get(0).clone()
+        }
+        if decls.len() > 1 || (interactions != "answer" && interactions != "none") {
+            var hdrs = JsVal.of_object()
+            hdrs.set_str("cache-control", JsVal.of_str("no-store"))
+            hdrs.set_str("content-type", JsVal.of_str("text/plain; charset=utf-8"))
+            var _w = ba_call_2(ba_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(400), hdrs)
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str("interactions must be declared once as answer or none\n"))
+            var _e = proxy_apply(ba_gp(res.share(), "end"), res, a)
+            return JsVal.of_undefined()
+        }
+        var tokens = ba_query_all(search, TOKEN_QUERY)
+        var authority = ba_request_audience(ba_gp(req.share(), "headers"), secure)
+        var method_v = ba_gp(req.share(), "method")
+        var method = ""
+        if method_v.tag() == TAG_STR {
+            method = method_v.as_str()
+        }
+        var pathname = ba_gp(url, "pathname").as_str()
+        var launch = ba_gp(this_arg.share(), "_launchToken").as_str()
+        if method != "GET" || pathname != CONNECT_PATH || tokens.len() != 1 || authority.len() == 0 || !ba_token_matches(tokens.get(0).clone(), launch) {
+            ba_write_unauthorized(req, res)
+            return JsVal.of_undefined()
+        }
+        var iat = ba_now_i64()
+        var max_age = ba_to_i64(ba_gp(this_arg.share(), "_maxAgeMs"))
+        var exp = iat + max_age
+        var pub_args = List<JsVal>.new()
+        pub_args.push(JsVal.of_str(interactions))
+        var id = proxy_apply(publish, JsVal.of_undefined(), pub_args)
+        var payload = JsVal.of_object()
+        payload.set_str("version", JsVal.of_int(2))
+        payload.set_str("authority", JsVal.of_str(authority.clone()))
+        payload.set_str("id", id)
+        payload.set_str("issuedAt", JsVal.of_float(iat.to(f64)))
+        payload.set_str("expiresAt", JsVal.of_float(exp.to(f64)))
+        var secret = ba_js_arr_to_bytes(ba_gp(this_arg, "_secret"))
+        var val = ba_encode_cookie(payload, secret)
+        var hdrs2 = JsVal.of_object()
+        hdrs2.set_str("cache-control", JsVal.of_str("no-store"))
+        hdrs2.set_str("location", JsVal.of_str("./api/remote.mux"))
+        hdrs2.set_str("referrer-policy", JsVal.of_str("no-referrer"))
+        hdrs2.set_str("set-cookie", JsVal.of_str(ba_session_cookie(ba_cookie_name(authority), val, exp, max_age / 1000i64, secure)))
+        var _w2 = ba_call_2(ba_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(302), hdrs2)
+        var _e2 = proxy_apply(ba_gp(res.share(), "end"), res, List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+    if op == "isAuthenticated" {
+        var req = ba_arg(args, 0)
+        var sec_v = ba_arg(args, 1)
+        var secure = sec_v.tag() == TAG_BOOL && sec_v.as_bool()
+        var p = ba_authenticate(this_arg, req, secure)
+        return JsVal.of_bool(p.tag() != TAG_UNDEF && ba_gp(p, "version").as_int() == COOKIE_PAYLOAD_VERSION)
+    }
+    if op == "authenticateApi" {
+        var req = ba_arg(args, 0)
+        var sec_v = ba_arg(args, 1)
+        var secure = sec_v.tag() == TAG_BOOL && sec_v.as_bool()
+        var p = ba_authenticate(this_arg, req, secure)
+        if p.tag() != TAG_UNDEF && ba_gp(p, "version").as_int() == 2 {
+            return ba_gp(p, "id")
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type BaCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ba_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BaCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ba_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), BaCb { op: op, st: st })
+}
+
+fn browser_auth_proto() JsVal {
+    if _ba_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("authenticatedUrl", ba_mk_cb("authenticatedUrl", JsVal.of_undefined()))
+        p.set_str("authorizeIndex", ba_mk_cb("authorizeIndex", JsVal.of_undefined()))
+        p.set_str("authorizeConnect", ba_mk_cb("authorizeConnect", JsVal.of_undefined()))
+        p.set_str("isAuthenticated", ba_mk_cb("isAuthenticated", JsVal.of_undefined()))
+        p.set_str("authenticateApi", ba_mk_cb("authenticateApi", JsVal.of_undefined()))
+        _ba_proto_box.push(p.move)
+    }
+    return _ba_proto_box.get(0).share()
+}
+
+/// Type marker for `BrowserAuth`.
+pub type BrowserAuth {
+    pub js_val JsVal
+}
+
+/// Initialize `BrowserAuth` and create its durable signing secret if missing.
+pub fn browser_auth_create(process_owner JsVal, credentials JsVal, max_age_days JsVal) JsVal {
+    var payload = JsVal.of_object()
+    payload.set_str("version", JsVal.of_int(STORED_SECRET_VERSION))
+    payload.set_str("secret", JsVal.of_str(ba_encode_base64url(ba_random_bytes(SECRET_BYTES))))
+    var grant = JsVal.of_object()
+    grant.set_str("kind", JsVal.of_str("grant"))
+    grant.set_str("payload", payload)
+
+    var m_st = JsVal.of_object()
+    m_st.set_str("grant", grant)
+    var key = credential_key("client-connection", "browser-session")
+    var modify_fn = ba_mk_cb("modify_cb", m_st)
+    var mod_p = ba_call_2(ba_gp(credentials.share(), "modifyRecord"), credentials, JsVal.of_str(key), modify_fn)
+
+    var f_st = JsVal.of_object()
+    f_st.set_str("owner", process_owner)
+    f_st.set_str("maxAgeDays", max_age_days)
+    return promise_then(promise_resolve(mod_p), ba_mk_cb("finish_create", f_st), JsVal.of_undefined())
+}
+
+/// JS constructor/namespace for `BrowserAuth` exposing static `.create(...)`.
+pub fn browser_auth_ctor() JsVal {
+    if _ba_ctor_box.len() == 0 {
+        var ctor = JsVal.of_object()
+        ctor.set_str("create", ba_mk_cb("create_static", JsVal.of_undefined()))
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), browser_auth_proto(), false, false, false)
+        _ba_ctor_box.push(ctor.move)
+    }
+    return _ba_ctor_box.get(0).share()
+}
