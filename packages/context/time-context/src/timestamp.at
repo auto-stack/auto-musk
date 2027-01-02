@@ -1,0 +1,174 @@
+// Pure Auto `@deepseek-ai/dsh-time-context` (`timestamp`) mirrored from
+// `packages/context/time-context/src/timestamp.ts`
+// (blob 3744e3a4537eb65bb9f05e6f472ad3f652971c87) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_util_time.index.canonicalize_time_zone
+
+const TAG_STR int = 4
+const TAG_INT int = 3
+const TAG_FLOAT int = 13
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn ts_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ts_pad2(n i64) Str {
+    if n < 10i64 { return "0" + n.to(Str) }
+    return n.to(Str)
+}
+
+fn ts_pad4(n i64) Str {
+    if n < 10i64 { return "000" + n.to(Str) }
+    if n < 100i64 { return "00" + n.to(Str) }
+    if n < 1000i64 { return "0" + n.to(Str) }
+    return n.to(Str)
+}
+
+fn ts_floor_div(a i64, b i64) i64 {
+    var q = a / b
+    var r = a % b
+    if r < 0i64 { return q - 1i64 }
+    return q
+}
+
+/// Convert epoch milliseconds to UTC calendar parts using Howard Hinnant's civil-from-days algorithm.
+fn ts_utc_parts(epoch_ms i64) JsVal {
+    var total_sec = ts_floor_div(epoch_ms, 1000i64)
+    var day_sec = total_sec - ts_floor_div(total_sec, 86400i64) * 86400i64
+    var z = ts_floor_div(total_sec, 86400i64) + 719468i64
+    var era = ts_floor_div(z, 146097i64)
+    var doe = z - era * 146097i64
+    var yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    var y = yoe + era * 400i64
+    var doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    var mp = (5i64 * doy + 2i64) / 153i64
+    var d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    var m = mp + 3i64
+    if mp >= 10i64 { m = mp - 9i64 }
+    if m <= 2i64 { y = y + 1i64 }
+    var hh = day_sec / 3600i64
+    var mm = (day_sec % 3600i64) / 60i64
+    var ss = day_sec % 60i64
+
+    var out = JsVal.of_object()
+    out.set_str("year", JsVal.of_str(ts_pad4(y)))
+    out.set_str("month", JsVal.of_str(ts_pad2(m)))
+    out.set_str("day", JsVal.of_str(ts_pad2(d)))
+    out.set_str("hour", JsVal.of_str(ts_pad2(hh)))
+    out.set_str("minute", JsVal.of_str(ts_pad2(mm)))
+    out.set_str("second", JsVal.of_str(ts_pad2(ss)))
+    out.set_str("timeZoneName", JsVal.of_str("GMT"))
+    return out
+}
+
+fn ts_parts_arr(parts JsVal) JsVal {
+    var keys = List<Str>.new()
+    keys.push("year")
+    keys.push("month")
+    keys.push("day")
+    keys.push("hour")
+    keys.push("minute")
+    keys.push("second")
+    keys.push("timeZoneName")
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var p = JsVal.of_object()
+        p.set_str("type", JsVal.of_str(k.clone()))
+        p.set_str("value", parts.get_str(k))
+        arr.arr_push(p)
+        i = i + 1
+    }
+    return arr
+}
+
+fn ts_dispatch(op Str, tz Str, args List<JsVal>) JsVal {
+    if op == "resolvedOptions" {
+        var o = JsVal.of_object()
+        o.set_str("timeZone", JsVal.of_str(tz))
+        return o
+    }
+    if op == "formatToParts" {
+        var ms i64 = 0i64
+        if args.len() > 0 {
+            var v = args.get(0).share()
+            if v.tag() == TAG_INT { ms = v.as_int().to(i64) }
+            if v.tag() == TAG_FLOAT { ms = v.as_f64().to(i64) }
+        }
+        return ts_parts_arr(ts_utc_parts(ms))
+    }
+    return JsVal.of_undefined()
+}
+
+type TsCb as JsCallable {
+    pub op Str
+    pub tz Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ts_dispatch(.op.clone(), .tz.clone(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TsCb { op: .op.clone(), tz: .tz.clone() }
+        return c
+    }
+}
+
+/// Create a timestamp formatter matching `createTimestampFormatter(timeZone?)`.
+pub fn create_timestamp_formatter(time_zone JsVal) JsVal {
+    var resolved_tz = "UTC"
+    if time_zone.tag() == TAG_STR {
+        var raw_tz = time_zone.as_str()
+        var check = canonicalize_time_zone(raw_tz.clone())
+        if ts_gp(check.share(), "kind").as_str() != "accepted" {
+            throw_js_val(new_error_with_stack("Invalid time zone specified: " + raw_tz, ""))
+        }
+        resolved_tz = ts_gp(check, "timeZone").as_str()
+    }
+    var fmt = JsVal.of_object()
+    fmt.set_str("resolvedOptions", register_js_function("resolvedOptions", FN_REGULAR, false, JsVal.of_undefined(), TsCb { op: "resolvedOptions", tz: resolved_tz.clone() }))
+    fmt.set_str("formatToParts", register_js_function("formatToParts", FN_REGULAR, false, JsVal.of_undefined(), TsCb { op: "formatToParts", tz: resolved_tz }))
+    return fmt
+}
+
+/// Format an epoch millisecond value as `YYYY-MM-DDTHH:MM:SS±HH:MM[timeZone]`.
+pub fn format_timestamp(now_ms JsVal, formatter JsVal, time_zone Str) Str {
+    var args = List<JsVal>.new()
+    args.push(now_ms.move)
+    var raw_parts = proxy_apply(ts_gp(formatter.share(), "formatToParts"), formatter, args)
+    var map = JsVal.of_object()
+    var i = 0
+    while i < raw_parts.arr_len() {
+        var item = raw_parts.arr_get(i)
+        var t_s = ts_gp(item.share(), "type").as_str()
+        var v_s = ts_gp(item, "value")
+        map.set_str(t_s, v_s)
+        i = i + 1
+    }
+    var tzn = map.get_str("timeZoneName").as_str()
+    if tzn == "GMT" {
+        tzn = "GMT+00:00"
+    }
+    var offset = tzn.sub(3, tzn.len())
+    var y = map.get_str("year").as_str()
+    var mo = map.get_str("month").as_str()
+    var da = map.get_str("day").as_str()
+    var hh = map.get_str("hour").as_str()
+    var mm = map.get_str("minute").as_str()
+    var ss = map.get_str("second").as_str()
+    return y + "-" + mo + "-" + da + "T" + hh + ":" + mm + ":" + ss + offset + "[" + time_zone + "]"
+}

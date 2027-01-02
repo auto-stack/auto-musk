@@ -1,0 +1,558 @@
+// Pure Auto `@deepseek-ai/dsh-time-context` mirrored from
+// `packages/context/time-context/src/index.ts`
+// (blob 160beb9e8a46b9a09206d8ee52fa463a951877e9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use dsh_llm.index.create_user_message
+use dsh_util_time.index.Duration
+pub use request_zone.BrowserTimeZoneContext
+pub use request_zone.derive_browser_time_zone_context
+pub use request_zone.render_browser_time_zone_context
+pub use request_zone.reported_browser_time_zone
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+pub use timestamp.create_timestamp_formatter
+pub use timestamp.format_timestamp
+
+pub const PLUGIN_NAME Str = "time-context"
+pub const DEFAULT_REFRESH_INTERVAL_MS int = 600000
+pub const PROJECTION_KEY Str = "timeContext"
+pub const PROJECTION_STATE_VERSION int = 3
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+const FN_REGULAR int = 0
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("agents")
+    out.push("sessionProjections")
+    return out
+}
+
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("timeZone", schema_string().raw)
+    dict.set_str("refreshIntervalMs", schema_number().raw)
+    return schema_object(dict)
+}
+
+fn tc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn tc_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn tc_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tc_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tc_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tc_to_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn tc_num_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    return "[object Object]"
+}
+
+fn tc_is_safe_nonneg_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() >= 0 }
+    if t == TAG_NEG_ZERO { return true }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f < 0.0d || f > 9007199254740991.0d { return false }
+        var iv i64 = f.to(i64)
+        return iv.to(f64) == f
+    }
+    return false
+}
+
+fn tc_type_error(msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), "TypeError: " + msg)
+    var _n = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str("TypeError"), true, false, true)
+    return e
+}
+
+fn tc_cause_error(msg Str, cause JsVal) JsVal {
+    var e = new_error_with_stack(msg.clone(), "Error: " + msg)
+    var _c = define_data_descriptor(e.share(), JsKey.str("cause"), cause, true, false, true)
+    return e
+}
+
+/// Reject refresh intervals that cannot represent an exact non-negative safe integer.
+pub fn validate_refresh_interval(refresh_interval_ms JsVal) void {
+    if !tc_is_safe_nonneg_int(refresh_interval_ms.share()) {
+        throw_js_val(tc_type_error(
+            "time-context: refreshIntervalMs must be a non-negative safe integer, got " + tc_num_str(refresh_interval_ms),
+        ))
+    }
+}
+
+/// Format a non-negative elapsed millisecond count as compact whole-second units.
+pub fn format_duration(elapsed_ms f64) Str {
+    var clamped = elapsed_ms
+    if clamped < 0.0d { clamped = 0.0d }
+    var d = Duration.from_milliseconds(JsVal.of_float(clamped)).decompose()
+    var days = tc_gp(d.share(), "days").as_f64().to(i64)
+    var hours = tc_gp(d.share(), "hours").as_int()
+    var minutes = tc_gp(d.share(), "minutes").as_int()
+    var seconds = tc_gp(d, "seconds").as_int()
+    var out = ""
+    if days > 0i64 { out = days.to(Str) + "d" }
+    if hours > 0 {
+        if out.len() > 0 { out = out + " " }
+        out = out + hours.to(Str) + "h"
+    }
+    if minutes > 0 {
+        if out.len() > 0 { out = out + " " }
+        out = out + minutes.to(Str) + "m"
+    }
+    if out.len() > 0 { out = out + " " }
+    return out + seconds.to(Str) + "s"
+}
+
+fn tc_render_text(now_ms JsVal, turn int, step int, previous JsVal, formatter JsVal, tz Str, browser JsVal) Str {
+    var elapsed = "unavailable"
+    if !is_nullable(previous.share()) {
+        var diff = tc_to_f64(now_ms.share()) - tc_to_f64(previous)
+        elapsed = format_duration(diff)
+    }
+    var baseline = "step context"
+    if step == 1 { baseline = "model-visible message" }
+    var browser_text = render_browser_time_zone_context(browser)
+    var line1 = "Time sampled while preparing turn " + turn.to(Str) + ", step " + step.to(Str) + ": " + format_timestamp(now_ms, formatter, tz)
+    var line3 = "Elapsed since the preceding " + baseline + ": " + elapsed + "."
+    return line1 + "\n" + browser_text + "\n" + line3
+}
+
+fn tc_copy_state(state JsVal) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("lastMessageTime", tc_gp(state.share(), "lastMessageTime"))
+    s.set_str("lastInjectionTime", tc_gp(state.share(), "lastInjectionTime"))
+    s.set_str("lastTurnInjectionTime", tc_gp(state.share(), "lastTurnInjectionTime"))
+    s.set_str("browserTurn", tc_gp(state.share(), "browserTurn"))
+    s.set_str("browserTimeZones", tc_gp(state, "browserTimeZones"))
+    return s
+}
+
+fn tc_arr_has_str(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).as_str() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn tc_clone_arr_plus(arr JsVal, extra Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    out.arr_push(JsVal.of_str(extra))
+    return out
+}
+
+/// Pure projection folder matching `ctx.sessionProjections.register({ key: 'timeContext', ... })`.
+pub fn fold_time_context(state JsVal, event JsVal) JsVal {
+    var ev_type = tc_gp(event.share(), "type").as_str()
+    var ev_time = tc_gp(event.share(), "time")
+    if ev_type == "turn/start" {
+        var next = tc_copy_state(state)
+        next.set_str("lastTurnInjectionTime", JsVal.of_null())
+        next.set_str("browserTurn", tc_gp(tc_gp(event, "data"), "turn"))
+        next.set_str("browserTimeZones", JsVal.of_array())
+        return next
+    }
+    if ev_type == "turn/end" {
+        if tc_gp(state.share(), "lastTurnInjectionTime").tag() == TAG_NULL {
+            return state
+        }
+        var next = tc_copy_state(state)
+        next.set_str("lastTurnInjectionTime", JsVal.of_null())
+        return next
+    }
+    if ev_type == "user/message" {
+        var data = tc_gp(event, "data")
+        var injected = tc_gp(tc_gp(data.share(), "source"), "kind").as_str() == PLUGIN_NAME
+        var with_msg = state.share()
+        var last_mt = tc_gp(state.share(), "lastMessageTime")
+        if last_mt.tag() == TAG_NULL || tc_to_f64(last_mt) != tc_to_f64(ev_time.share()) {
+            with_msg = tc_copy_state(state.share())
+            with_msg.set_str("lastMessageTime", ev_time.share())
+        }
+        var tz = reported_browser_time_zone(data)
+        var bt = tc_gp(with_msg.share(), "browserTurn")
+        if bt.tag() != TAG_NULL && tz.tag() == TAG_STR {
+            var tz_s = tz.as_str()
+            var zones = tc_gp(with_msg.share(), "browserTimeZones")
+            if !tc_arr_has_str(zones.share(), tz_s.clone()) {
+                var cloned = tc_copy_state(with_msg)
+                cloned.set_str("browserTimeZones", tc_clone_arr_plus(zones, tz_s))
+                with_msg = cloned
+            }
+        }
+        if !injected {
+            return with_msg
+        }
+        var out = tc_copy_state(with_msg)
+        out.set_str("lastInjectionTime", ev_time.share())
+        out.set_str("lastTurnInjectionTime", ev_time)
+        return out
+    }
+    if ev_type == "assistant/message" || ev_type == "tool/result" {
+        var last_mt = tc_gp(state.share(), "lastMessageTime")
+        if last_mt.tag() != TAG_NULL && tc_to_f64(last_mt) == tc_to_f64(ev_time.share()) {
+            return state
+        }
+        var next = tc_copy_state(state)
+        next.set_str("lastMessageTime", ev_time)
+        return next
+    }
+    return state
+}
+
+pub fn init_time_context_state() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("lastMessageTime", JsVal.of_null())
+    s.set_str("lastInjectionTime", JsVal.of_null())
+    s.set_str("lastTurnInjectionTime", JsVal.of_null())
+    s.set_str("browserTurn", JsVal.of_null())
+    s.set_str("browserTimeZones", JsVal.of_array())
+    return s
+}
+
+fn tc_formatter_for(st JsVal, selected_tz Str) JsVal {
+    var cache = st.get_str("formatters")
+    if cache.has_own(JsKey.str(selected_tz)) {
+        return cache.get_str(selected_tz)
+    }
+    var created = create_timestamp_formatter(JsVal.of_str(selected_tz.clone()))
+    cache.set_str(selected_tz, created.share())
+    return created
+}
+
+fn tc_request_messages(agent JsVal, turn int, proposed JsVal) JsVal {
+    var session = tc_gp(agent, "session")
+    var seq = tc_gp(session.share(), "seq").as_int()
+    var event_at = tc_gp(session.share(), "eventAt")
+    var entered = JsVal.of_array()
+    if event_at.tag() == TAG_FUNC {
+        var i = seq - 1
+        while i >= 0 {
+            var ev = tc_call_1(event_at.share(), session.share(), JsVal.of_int(i))
+            var et = tc_gp(ev.share(), "type").as_str()
+            if et == "turn/start" && tc_gp(tc_gp(ev.share(), "data"), "turn").as_int() == turn {
+                var merged = JsVal.of_array()
+                var j = entered.arr_len() - 1
+                while j >= 0 {
+                    merged.arr_push(entered.arr_get(j))
+                    j = j - 1
+                }
+                var k = 0
+                while k < proposed.arr_len() {
+                    merged.arr_push(proposed.arr_get(k))
+                    k = k + 1
+                }
+                return merged
+            }
+            if et == "user/message" {
+                entered.arr_push(tc_gp(ev, "data"))
+            }
+            i = i - 1
+        }
+    }
+    var copy = JsVal.of_array()
+    var k = 0
+    while k < proposed.arr_len() {
+        copy.arr_push(proposed.arr_get(k))
+        k = k + 1
+    }
+    return copy
+}
+
+fn tc_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "proj_init" {
+        return init_time_context_state()
+    }
+    if op == "proj_apply" {
+        return fold_time_context(tc_arg(args, 0), tc_arg(args, 1))
+    }
+    if op == "pre_step_after_next" {
+        var decision = tc_arg(args, 0)
+        var sig = st.get_str("signal")
+        if tc_gp(decision.share(), "kind").as_str() == "reject" || tc_gp(sig, "aborted").as_bool() {
+            return promise_resolve(decision)
+        }
+        var root = st.get_str("root")
+        var now_fn = root.get_str("nowFn")
+        var now_ms = tc_call_0(now_fn, JsVal.of_undefined())
+        var handle = st.get_str("handle")
+        var agent = st.get_str("agent")
+        var turn = st.get_str("turn").as_int()
+        var step = st.get_str("step").as_int()
+        var state = tc_call_1(tc_gp(handle.share(), "stateOf"), handle, tc_gp(agent.share(), "session"))
+        var refresh = root.get_str("refreshIntervalMs")
+        var refresh_f = tc_to_f64(refresh)
+        if refresh_f > 0.0d {
+            var last_inj = tc_gp(state.share(), "lastInjectionTime")
+            if !is_nullable(last_inj.share()) {
+                var now_f = tc_to_f64(now_ms.share())
+                var last_f = tc_to_f64(last_inj)
+                if now_f >= last_f && now_f - last_f < refresh_f {
+                    return promise_resolve(decision)
+                }
+            }
+        }
+        var prev = JsVal.of_undefined()
+        if step == 1 {
+            var lm = tc_gp(state.share(), "lastMessageTime")
+            if !is_nullable(lm.share()) { prev = lm }
+        } else {
+            var lt = tc_gp(state.share(), "lastTurnInjectionTime")
+            if !is_nullable(lt.share()) { prev = lt }
+        }
+        var dec_msgs = tc_gp(decision.share(), "messages")
+        var bt = tc_gp(state.share(), "browserTurn")
+        var browser = JsVal.of_undefined()
+        if bt.tag() == TAG_INT && bt.as_int() == turn {
+            browser = derive_browser_time_zone_context(dec_msgs.share(), tc_gp(state, "browserTimeZones"))
+        } else {
+            var scanned = tc_request_messages(agent, turn, dec_msgs.share())
+            browser = derive_browser_time_zone_context(scanned, JsVal.of_array())
+        }
+        var selected_tz = root.get_str("fallbackTimeZone").as_str()
+        if tc_gp(browser.share(), "kind").as_str() == "resolved" {
+            selected_tz = tc_gp(browser.share(), "timeZone").as_str()
+        }
+        var fmt = tc_formatter_for(root, selected_tz.clone())
+        var text = tc_render_text(now_ms, turn, step, prev, fmt, selected_tz, browser)
+
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(text.clone()))
+        var content = JsVal.of_array()
+        content.arr_push(blk)
+        var sec = JsVal.of_object()
+        sec.set_str("name", JsVal.of_str(PLUGIN_NAME))
+        sec.set_str("text", JsVal.of_str(text))
+        var secs = JsVal.of_array()
+        secs.arr_push(sec)
+        var src = JsVal.of_object()
+        src.set_str("kind", JsVal.of_str(PLUGIN_NAME))
+        src.set_str("form", JsVal.of_str("snapshot"))
+        src.set_str("sections", secs)
+        var msg_in = JsVal.of_object()
+        msg_in.set_str("content", content)
+        msg_in.set_str("source", src)
+        var user_msg = create_user_message(msg_in)
+
+        var out_msgs = JsVal.of_array()
+        var mi = 0
+        while mi < dec_msgs.arr_len() {
+            out_msgs.arr_push(dec_msgs.arr_get(mi))
+            mi = mi + 1
+        }
+        out_msgs.arr_push(user_msg)
+        var next_dec = JsVal.of_object()
+        next_dec.set_str("kind", tc_gp(decision.share(), "kind"))
+        next_dec.set_str("messages", out_msgs)
+        return promise_resolve(next_dec)
+    }
+    if op == "pre_step_after_ready" {
+        var handle = tc_arg(args, 0)
+        var next_fn = st.get_str("next")
+        var step_st = JsVal.of_object()
+        step_st.set_str("root", st.get_str("root"))
+        step_st.set_str("handle", handle)
+        step_st.set_str("agent", st.get_str("agent"))
+        step_st.set_str("turn", st.get_str("turn"))
+        step_st.set_str("step", st.get_str("step"))
+        step_st.set_str("signal", st.get_str("signal"))
+        var next_p = tc_call_0(next_fn, JsVal.of_undefined())
+        return promise_then(
+            next_p,
+            register_js_function("after_next", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "pre_step_after_next", st: step_st }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "on_pre_step" {
+        if st.get_str("unloaded").as_bool() {
+            return tc_call_0(tc_arg(args, 1), JsVal.of_undefined())
+        }
+        var payload = tc_arg(args, 0)
+        var next_fn = tc_arg(args, 1)
+        var ready_st = JsVal.of_object()
+        ready_st.set_str("root", st.share())
+        ready_st.set_str("agent", tc_gp(payload.share(), "agent"))
+        ready_st.set_str("turn", tc_gp(payload.share(), "turn"))
+        ready_st.set_str("step", tc_gp(payload.share(), "step"))
+        ready_st.set_str("signal", tc_gp(payload, "signal"))
+        ready_st.set_str("next", next_fn)
+        return promise_then(
+            st.get_str("projectionReady"),
+            register_js_function("after_ready", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "pre_step_after_ready", st: ready_st }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "dispose" {
+        if st.get_str("unloaded").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var disps = st.get_str("disposers")
+        var i = disps.arr_len() - 1
+        while i >= 0 {
+            var d = disps.arr_get(i)
+            if d.tag() == TAG_FUNC {
+                var _r = tc_call_0(d, JsVal.of_undefined())
+            }
+            i = i - 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tc_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Mount `time-context` onto `ctx` with optional `now_fn` clock seam; returns `{ ready, dispose }`.
+pub fn apply_plugin(ctx_js JsVal, config JsVal, now_fn JsVal) JsVal {
+    var time_zone = JsVal.of_undefined()
+    var refresh_ms = JsVal.of_int(DEFAULT_REFRESH_INTERVAL_MS)
+    if config.tag() == TAG_OBJECT {
+        var tz_v = tc_gp(config.share(), "timeZone")
+        if tz_v.tag() != TAG_UNDEFINED { time_zone = tz_v }
+        var r_v = tc_gp(config, "refreshIntervalMs")
+        if r_v.tag() != TAG_UNDEFINED { refresh_ms = r_v }
+    }
+    validate_refresh_interval(refresh_ms.share())
+    var fallback_fmt = JsVal.of_undefined()
+    var caught = ""
+    try {
+        fallback_fmt = create_timestamp_formatter(time_zone.share())
+    } catch m {
+        caught = m
+        var err_val = take_thrown_val(caught)
+        var msg = "time-context: failed to resolve the system time zone"
+        if time_zone.tag() != TAG_UNDEFINED {
+            msg = "time-context: invalid IANA timeZone " + js_json_stringify(time_zone)
+        }
+        throw_js_val(tc_cause_error(msg, err_val))
+    }
+    var fallback_tz = tc_gp(tc_call_0(tc_gp(fallback_fmt.share(), "resolvedOptions"), fallback_fmt.share()), "timeZone").as_str()
+    var cache = JsVal.of_object()
+    cache.set_str(fallback_tz.clone(), fallback_fmt)
+
+    var disposers = JsVal.of_array()
+    var proj_spec = JsVal.of_object()
+    proj_spec.set_str("key", JsVal.of_str(PROJECTION_KEY))
+    proj_spec.set_str("stateVersion", JsVal.of_int(PROJECTION_STATE_VERSION))
+    proj_spec.set_str("init", register_js_function("init", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "proj_init", st: JsVal.of_undefined() }))
+    proj_spec.set_str("apply", register_js_function("apply", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "proj_apply", st: JsVal.of_undefined() }))
+    var sp_svc = tc_gp(ctx_js.share(), "sessionProjections")
+    var proj_ready = tc_call_1(tc_gp(sp_svc.share(), "register"), sp_svc, proj_spec)
+
+    var root = JsVal.of_object()
+    root.set_str("unloaded", JsVal.of_bool(false))
+    root.set_str("disposers", disposers.share())
+    root.set_str("formatters", cache)
+    root.set_str("fallbackTimeZone", JsVal.of_str(fallback_tz))
+    root.set_str("refreshIntervalMs", refresh_ms)
+    root.set_str("nowFn", now_fn)
+    root.set_str("projectionReady", proj_ready.share())
+
+    var on_opts = JsVal.of_object()
+    on_opts.set_str("prepend", JsVal.of_bool(true))
+    var on_cb = register_js_function("on_pre_step", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "on_pre_step", st: root.share() })
+    var on_disp = tc_call_3(tc_gp(ctx_js.share(), "on"), ctx_js, JsVal.of_str("agent/pre-step"), on_cb, on_opts)
+    if on_disp.tag() == TAG_FUNC { disposers.arr_push(on_disp) }
+
+    var out = JsVal.of_object()
+    out.set_str("ready", proj_ready)
+    out.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "dispose", st: root }))
+    return out
+}

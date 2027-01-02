@@ -1,0 +1,281 @@
+// Differential Auto test for PLAN-278 (`@deepseek-ai/dsh-time-context`).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsVal
+use dsh_time_context.index.PLUGIN_NAME
+use dsh_time_context.index.apply_plugin
+use dsh_time_context.index.config_schema
+use dsh_time_context.index.derive_browser_time_zone_context
+use dsh_time_context.index.fold_time_context
+use dsh_time_context.index.init_time_context_state
+use dsh_time_context.index.inject_services
+use dsh_time_context.index.render_browser_time_zone_context
+use dsh_time_context.index.validate_refresh_interval
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+fn t_call_0(f JsVal, this_arg JsVal) JsVal { return proxy_apply(f, this_arg, List<JsVal>.new()) }
+fn t_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+fn t_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn t_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "proj_reg" {
+        var def = t_arg(args, 0)
+        st.set_str("projDef", def.share())
+        var h = JsVal.of_object()
+        h.set_str("stateOf", register_js_function("so", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "state_of", st: st }))
+        return promise_resolve(h)
+    }
+    if op == "state_of" {
+        return st.get_str("projState")
+    }
+    if op == "ctx_on" {
+        st.set_str("onEvent", t_arg(args, 0))
+        st.set_str("onCb", t_arg(args, 1))
+        st.set_str("onOpts", t_arg(args, 2))
+        return register_js_function("off", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "ctx_off", st: st })
+    }
+    if op == "ctx_off" {
+        var n = st.get_str("disposedCount").as_int()
+        st.set_str("disposedCount", JsVal.of_int(n + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "now_fn" {
+        return st.get_str("nowMs")
+    }
+    if op == "next_fn" {
+        return promise_resolve(st.get_str("decision"))
+    }
+    if op == "cap_ok" { st.set_str("val", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "cap_err" { st.set_str("err", t_arg(args, 0).get_str("message")); return JsVal.of_undefined() }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var cap = JsVal.of_object()
+    var _t = promise_then(
+        p,
+        register_js_function("ok", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "cap_ok", st: cap.share() }),
+        register_js_function("er", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "cap_err", st: cap.share() }),
+    )
+    drain_microtasks()
+    return cap
+}
+
+fn make_user_rpc_msg(rpc_id Str, tz Str) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    src.set_str("rpcId", JsVal.of_str(rpc_id))
+    src.set_str("clientTimeZone", JsVal.of_str(tz))
+    var m = JsVal.of_object()
+    m.set_str("role", JsVal.of_str("user"))
+    m.set_str("content", JsVal.of_array())
+    m.set_str("source", src)
+    return m
+}
+
+fn case_1_duration_and_zones() {
+    var missing = derive_browser_time_zone_context(JsVal.of_array(), JsVal.of_array())
+    var msgs_one = JsVal.of_array()
+    msgs_one.arr_push(make_user_rpc_msg("r1", "UTC"))
+    var resolved = derive_browser_time_zone_context(msgs_one, JsVal.of_array())
+    var bad_msg = JsVal.of_array()
+    bad_msg.arr_push(make_user_rpc_msg("r2", "  "))
+    var bad_zone_err = ""
+    var caught = ""
+    try {
+        var _b = derive_browser_time_zone_context(bad_msg, JsVal.of_array())
+    } catch m {
+        caught = m
+        bad_zone_err = take_thrown_val(caught).get_str("message").as_str()
+    }
+    var bad_ref_err = ""
+    var caught2 = ""
+    try {
+        validate_refresh_interval(JsVal.of_int(-1))
+    } catch m {
+        caught2 = m
+        bad_ref_err = take_thrown_val(caught2).get_str("message").as_str()
+    }
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_duration_and_zones"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("duration_and_zones"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("missingText", JsVal.of_str(render_browser_time_zone_context(missing)))
+    tr.set_str("resolvedText", JsVal.of_str(render_browser_time_zone_context(resolved)))
+    tr.set_str("badZoneErr", JsVal.of_str(bad_zone_err))
+    tr.set_str("badRefErr", JsVal.of_str(bad_ref_err))
+    t_trace(tr)
+    t_pass("case_1_duration_and_zones")
+}
+
+fn case_2_projection_fold() {
+    var s0 = init_time_context_state()
+    var ev_ts = JsVal.of_object()
+    ev_ts.set_str("type", JsVal.of_str("turn/start"))
+    ev_ts.set_str("time", JsVal.of_int(1000))
+    var ts_data = JsVal.of_object()
+    ts_data.set_str("turn", JsVal.of_int(1))
+    ev_ts.set_str("data", ts_data)
+    var s1 = fold_time_context(s0, ev_ts)
+
+    var ev_u = JsVal.of_object()
+    ev_u.set_str("type", JsVal.of_str("user/message"))
+    ev_u.set_str("time", JsVal.of_int(2000))
+    ev_u.set_str("data", make_user_rpc_msg("r1", "UTC"))
+    var s2 = fold_time_context(s1, ev_u)
+
+    var inj_src = JsVal.of_object()
+    inj_src.set_str("kind", JsVal.of_str(PLUGIN_NAME))
+    var inj_data = JsVal.of_object()
+    inj_data.set_str("source", inj_src)
+    var ev_i = JsVal.of_object()
+    ev_i.set_str("type", JsVal.of_str("user/message"))
+    ev_i.set_str("time", JsVal.of_int(3000))
+    ev_i.set_str("data", inj_data)
+    var s3 = fold_time_context(s2, ev_i)
+
+    var ev_end = JsVal.of_object()
+    ev_end.set_str("type", JsVal.of_str("turn/end"))
+    ev_end.set_str("time", JsVal.of_int(4000))
+    var s4 = fold_time_context(s3.share(), ev_end)
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_projection_fold"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("projection_fold"))
+    tr.set_str("lastMessageTime", s3.get_str("lastMessageTime"))
+    tr.set_str("lastInjectionTime", s3.get_str("lastInjectionTime"))
+    tr.set_str("lastTurnInjectionTime", s3.get_str("lastTurnInjectionTime"))
+    tr.set_str("browserTurn", s3.get_str("browserTurn"))
+    tr.set_str("browserTimeZones", s3.get_str("browserTimeZones"))
+    tr.set_str("afterEndTurnInjIsNull", JsVal.of_bool(s4.get_str("lastTurnInjectionTime").tag() == 1))
+    t_trace(tr)
+    t_pass("case_2_projection_fold")
+}
+
+fn case_3_pre_step_injection_and_throttle() {
+    var st = JsVal.of_object()
+    st.set_str("disposedCount", JsVal.of_int(0))
+    st.set_str("nowMs", JsVal.of_float(1704067200000.0d))
+    var proj_state = init_time_context_state()
+    proj_state.set_str("lastMessageTime", JsVal.of_float(1703977139000.0d))
+    proj_state.set_str("browserTurn", JsVal.of_int(1))
+    var bz = JsVal.of_array()
+    bz.arr_push(JsVal.of_str("UTC"))
+    proj_state.set_str("browserTimeZones", bz)
+    st.set_str("projState", proj_state.share())
+
+    var sp_svc = JsVal.of_object()
+    sp_svc.set_str("register", register_js_function("reg", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "proj_reg", st: st.share() }))
+    var ctx = JsVal.of_object()
+    ctx.set_str("sessionProjections", sp_svc)
+    ctx.set_str("on", register_js_function("on", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "ctx_on", st: st.share() }))
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("timeZone", JsVal.of_str("UTC"))
+    cfg.set_str("refreshIntervalMs", JsVal.of_int(600000))
+    var resolved_cfg = config_schema().call(cfg)
+    var mount = apply_plugin(ctx, resolved_cfg, register_js_function("now", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "now_fn", st: st.share() }))
+    var _r = await_p(mount.get_str("ready"))
+
+    var dec = JsVal.of_object()
+    dec.set_str("kind", JsVal.of_str("accept"))
+    dec.set_str("messages", JsVal.of_array())
+    var dec_st = JsVal.of_object()
+    dec_st.set_str("decision", dec)
+    var next_fn = register_js_function("next", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "next_fn", st: dec_st })
+
+    var sess = JsVal.of_object()
+    sess.set_str("seq", JsVal.of_int(0))
+    var ag = JsVal.of_object()
+    ag.set_str("session", sess)
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    var payload = JsVal.of_object()
+    payload.set_str("agent", ag)
+    payload.set_str("turn", JsVal.of_int(1))
+    payload.set_str("step", JsVal.of_int(1))
+    payload.set_str("signal", sig)
+
+    var cap1 = await_p(t_call_2(st.get_str("onCb"), JsVal.of_undefined(), payload.share(), next_fn.share()))
+    var msgs1 = cap1.get_str("val").get_str("messages")
+    var inj_text = msgs1.arr_get(0).get_str("content").arr_get(0).get_str("text")
+
+    proj_state.set_str("lastInjectionTime", JsVal.of_float(1704067190000.0d))
+    var cap2 = await_p(t_call_2(st.get_str("onCb"), JsVal.of_undefined(), payload, next_fn))
+    var throttled_len = cap2.get_str("val").get_str("messages").arr_len()
+
+    var disp = mount.get_str("dispose")
+    var _d1 = t_call_0(disp.share(), JsVal.of_undefined())
+    var _d2 = t_call_0(disp, JsVal.of_undefined())
+
+    var inj = JsVal.of_array()
+    var inj_list = inject_services()
+    var ii = 0
+    while ii < inj_list.len() {
+        inj.arr_push(JsVal.of_str(inj_list.get(ii).clone()))
+        ii = ii + 1
+    }
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_pre_step_injection_and_throttle"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("pre_step_injection_and_throttle"))
+    tr.set_str("inject", inj)
+    tr.set_str("projKey", st.get_str("projDef").get_str("key"))
+    tr.set_str("projVer", st.get_str("projDef").get_str("stateVersion"))
+    tr.set_str("onEvent", st.get_str("onEvent"))
+    tr.set_str("prepend", st.get_str("onOpts").get_str("prepend"))
+    tr.set_str("injectedLen", JsVal.of_int(msgs1.arr_len()))
+    tr.set_str("injectedText", inj_text)
+    tr.set_str("throttledLen", JsVal.of_int(throttled_len))
+    tr.set_str("disposedCount", st.get_str("disposedCount"))
+    t_trace(tr)
+    t_pass("case_3_pre_step_injection_and_throttle")
+}
+
+fn main() {
+    case_1_duration_and_zones()
+    case_2_projection_fold()
+    case_3_pre_step_injection_and_throttle()
+    print("ALL_SPEC_PASS|3")
+}

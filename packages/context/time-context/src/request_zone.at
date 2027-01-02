@@ -1,0 +1,186 @@
+// Pure Auto `@deepseek-ai/dsh-time-context` (`request-zone`) mirrored from
+// `packages/context/time-context/src/request-zone.ts`
+// (blob b59072b7d5c9ed0a329e09e9e359ba189e7fe7a2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use dsh_util_time.index.canonicalize_time_zone
+use util_values.index.assert_never
+use schemastery.index.js_json_stringify
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+/// Browser-zone facts union carrier (`BrowserTimeZoneContext`).
+pub type BrowserTimeZoneContext {
+    pub raw JsVal
+}
+
+fn rz_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rz_type_error(msg Str, cause JsVal) JsVal {
+    var e = new_error_with_stack(msg.clone(), "TypeError: " + msg)
+    var _n = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str("TypeError"), true, false, true)
+    if cause.tag() != 0 {
+        var _c = define_data_descriptor(e.share(), JsKey.str("cause"), cause, true, false, true)
+    }
+    return e
+}
+
+/// Read the raw zone reported by a user-rpc source, or `undefined`.
+pub fn reported_browser_time_zone(message JsVal) JsVal {
+    var src = rz_gp(message, "source")
+    if src.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    if rz_gp(src.share(), "kind").as_str() != "user" {
+        return JsVal.of_undefined()
+    }
+    if !src.has_prop(JsKey.str("rpcId")) || !src.has_prop(JsKey.str("clientTimeZone")) {
+        return JsVal.of_undefined()
+    }
+    var rpc_id = rz_gp(src.share(), "rpcId")
+    var ctz = rz_gp(src, "clientTimeZone")
+    if rpc_id.tag() == TAG_STR && ctz.tag() == TAG_STR {
+        return ctz
+    }
+    return JsVal.of_undefined()
+}
+
+fn rz_validate_zone(value Str) Str {
+    var resolved = canonicalize_time_zone(value.clone())
+    var kind = rz_gp(resolved.share(), "kind").as_str()
+    if kind == "accepted" {
+        var tz = rz_gp(resolved, "timeZone").as_str()
+        if tz != value {
+            throw_js_val(rz_type_error("browser time zone must be canonical: " + js_json_stringify(JsVal.of_str(value)), JsVal.of_undefined()))
+        }
+        return value
+    }
+    var reason = rz_gp(resolved.share(), "reason").as_str()
+    if reason == "unsupported" {
+        throw_js_val(rz_type_error("browser time zone is unsupported: " + js_json_stringify(JsVal.of_str(value)), rz_gp(resolved, "cause")))
+    }
+    if reason == "blank" || reason == "padded" || reason == "not_area_location" {
+        throw_js_val(rz_type_error("browser time zone must be canonical UTC or IANA Area/Location: " + js_json_stringify(JsVal.of_str(value)), JsVal.of_undefined()))
+    }
+    if reason == "not_canonical_shape" {
+        throw_js_val(rz_type_error("browser time zone must be canonical: " + js_json_stringify(JsVal.of_str(value)), JsVal.of_undefined()))
+    }
+    assert_never(JsVal.of_str(reason), JsVal.of_str("TimeZoneRejection"))
+    return value
+}
+
+fn rz_has_str(arr List<Str>, target Str) bool {
+    var i = 0
+    while i < arr.len() {
+        if arr.get(i).clone() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn rz_str_lt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var n = ua.len()
+    if ub.len() < n { n = ub.len() }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca != cb { return ca < cb }
+        i = i + 1
+    }
+    return ua.len() < ub.len()
+}
+
+fn rz_sort_strs(items List<Str>) List<Str> {
+    var out = items
+    var i = 0
+    while i < out.len() {
+        var j = i + 1
+        while j < out.len() {
+            var a = out.get(i).clone()
+            var b = out.get(j).clone()
+            if rz_str_lt(b.clone(), a.clone()) {
+                out.set(i, b.move)
+                out.set(j, a.move)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Derive the unique, mixed, or missing browser zone for the selected request messages.
+pub fn derive_browser_time_zone_context(messages JsVal, entered_time_zones JsVal) JsVal {
+    var unique = List<Str>.new()
+    if !is_nullable(entered_time_zones.share()) {
+        var i = 0
+        var en = entered_time_zones.arr_len()
+        while i < en {
+            var z = rz_validate_zone(entered_time_zones.arr_get(i).as_str())
+            if !rz_has_str(unique, z.clone()) { unique.push(z.move) }
+            i = i + 1
+        }
+    }
+    if !is_nullable(messages.share()) {
+        var i = 0
+        var mn = messages.arr_len()
+        while i < mn {
+            var rep = reported_browser_time_zone(messages.arr_get(i))
+            if rep.tag() == TAG_STR {
+                var z = rz_validate_zone(rep.as_str())
+                if !rz_has_str(unique, z.clone()) { unique.push(z.move) }
+            }
+            i = i + 1
+        }
+    }
+    var sorted = rz_sort_strs(unique)
+    var out = JsVal.of_object()
+    if sorted.len() == 0 {
+        out.set_str("kind", JsVal.of_str("missing"))
+        return out
+    }
+    if sorted.len() == 1 {
+        out.set_str("kind", JsVal.of_str("resolved"))
+        out.set_str("timeZone", JsVal.of_str(sorted.get(0).clone()))
+        return out
+    }
+    var arr = JsVal.of_array()
+    var k = 0
+    while k < sorted.len() {
+        arr.arr_push(JsVal.of_str(sorted.get(k).clone()))
+        k = k + 1
+    }
+    out.set_str("kind", JsVal.of_str("mixed"))
+    out.set_str("timeZones", arr)
+    return out
+}
+
+/// Render the model instruction for one browser-zone context.
+pub fn render_browser_time_zone_context(context JsVal) Str {
+    var kind = rz_gp(context.share(), "kind").as_str()
+    if kind == "resolved" {
+        return "Browser time zone for this request: " + rz_gp(context, "timeZone").as_str() + ". Interpret otherwise-unqualified dates and times in this zone."
+    }
+    if kind == "mixed" {
+        return "Browser time zone for this request: mixed " + js_json_stringify(rz_gp(context, "timeZones")) + ". Ask the user to clarify otherwise-unqualified dates and times."
+    }
+    if kind == "missing" {
+        return "Browser time zone for this request: unavailable. Ask the user to clarify otherwise-unqualified dates and times."
+    }
+    assert_never(context, JsVal.of_str("BrowserTimeZoneContext"))
+    return ""
+}
