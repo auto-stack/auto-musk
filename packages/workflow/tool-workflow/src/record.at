@@ -1,0 +1,183 @@
+// Pure Auto `@deepseek-ai/dsh-tool-workflow/record` mirrored from
+// `packages/workflow/tool-workflow/src/record.ts`
+// (blob 48c5e6ba68c5ca02e289412492a6e09c1088fe03) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Job-ring taps for the background runs the tool tracks.
+pub type WorkflowRecordMirror {
+    pub raw JsVal
+}
+
+fn rec_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rec_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn rec_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(fn_val, this_arg, a)
+}
+
+fn rec_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(fn_val, this_arg, a)
+}
+
+fn rec_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == 1 { return "null" }
+    if t == 0 { return "undefined" }
+    if t == 2 {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    return ""
+}
+
+fn rec_make_log_opts() JsVal {
+    var opts = JsVal.of_object()
+    opts.set_str("channel", JsVal.of_str("log"))
+    return opts
+}
+
+fn rec_job_for(active JsVal, info JsVal) JsVal {
+    if info.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var id = rec_to_str(rec_gp(info, "id"))
+    if !active.has_own(JsKey.str(id)) { return JsVal.of_undefined() }
+    return active.get_str(id)
+}
+
+fn rec_append_log(job JsVal, text Str) void {
+    var append_fn = rec_gp(job.share(), "append")
+    if append_fn.tag() == TAG_FUNC {
+        var _r = rec_call_2(append_fn, job, JsVal.of_str(text), rec_make_log_opts())
+    }
+}
+
+fn rec_dispatch(op Str, active JsVal, args List<JsVal>) JsVal {
+    if op == "on_phase" {
+        var job = rec_job_for(active, rec_arg(args, 0))
+        if is_nullable(job.share()) { return JsVal.of_undefined() }
+        var title = rec_to_str(rec_arg(args, 1))
+        var upd_fn = rec_gp(job.share(), "updateProgress")
+        if upd_fn.tag() == TAG_FUNC {
+            var _u = rec_call_1(upd_fn, job.share(), JsVal.of_str(title.clone()))
+        }
+        rec_append_log(job, "▸ " + title + "\n")
+        return JsVal.of_undefined()
+    }
+    if op == "on_log" {
+        var job = rec_job_for(active, rec_arg(args, 0))
+        if is_nullable(job.share()) { return JsVal.of_undefined() }
+        var message = rec_to_str(rec_arg(args, 1))
+        rec_append_log(job, message + "\n")
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_start" {
+        var job = rec_job_for(active, rec_arg(args, 0))
+        if is_nullable(job.share()) { return JsVal.of_undefined() }
+        var agent = rec_arg(args, 1)
+        var seq_s = rec_to_str(rec_gp(agent.share(), "seq"))
+        var label = rec_to_str(rec_gp(agent, "label"))
+        rec_append_log(job, "agent #" + seq_s + " " + label + " started\n")
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_end" {
+        var job = rec_job_for(active, rec_arg(args, 0))
+        if is_nullable(job.share()) { return JsVal.of_undefined() }
+        var agent = rec_arg(args, 1)
+        var seq_s = rec_to_str(rec_gp(agent.share(), "seq"))
+        var outcome = rec_to_str(rec_gp(agent, "outcome"))
+        rec_append_log(job, "agent #" + seq_s + " " + outcome + "\n")
+        return JsVal.of_undefined()
+    }
+    if op == "start" {
+        var run_id = rec_to_str(rec_arg(args, 0))
+        var job = rec_arg(args, 1)
+        active.set_str(run_id, job)
+        return JsVal.of_undefined()
+    }
+    if op == "stop" {
+        var run_id = rec_to_str(rec_arg(args, 0))
+        var _d = active.delete_own(JsKey.str(run_id))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type RecCb as JsCallable {
+    pub op Str
+    pub active JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return rec_dispatch(.op.clone(), .active.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RecCb { op: .op.clone(), active: .active.share() }
+        return c
+    }
+}
+
+fn rec_subscribe(ctx_js JsVal, event_name Str, op Str, active JsVal, disposers JsVal) void {
+    var on_fn = rec_gp(ctx_js.share(), "on")
+    if on_fn.tag() != TAG_FUNC { return }
+    var cb = register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RecCb { op: op, active: active })
+    var disp = rec_call_2(on_fn, ctx_js, JsVal.of_str(event_name), cb)
+    if disp.tag() == TAG_FUNC {
+        disposers.arr_push(disp)
+    }
+}
+
+/// Internal variant returning `{ mirror, disposers }` so `apply_plugin` can unhook listeners on `dispose()`.
+pub fn create_workflow_record_mirror_with_disposers(ctx_js JsVal) JsVal {
+    var active = JsVal.of_object()
+    var disposers = JsVal.of_array()
+    rec_subscribe(ctx_js.share(), "workflow/phase", "on_phase", active.share(), disposers.share())
+    rec_subscribe(ctx_js.share(), "workflow/log", "on_log", active.share(), disposers.share())
+    rec_subscribe(ctx_js.share(), "workflow/agent-start", "on_agent_start", active.share(), disposers.share())
+    rec_subscribe(ctx_js, "workflow/agent-end", "on_agent_end", active.share(), disposers.share())
+
+    var mirror = JsVal.of_object()
+    mirror.set_str("start", register_js_function("start", FN_REGULAR, false, JsVal.of_undefined(), RecCb { op: "start", active: active.share() }))
+    mirror.set_str("stop", register_js_function("stop", FN_REGULAR, false, JsVal.of_undefined(), RecCb { op: "stop", active: active }))
+
+    var out = JsVal.of_object()
+    out.set_str("mirror", mirror)
+    out.set_str("disposers", disposers)
+    return out
+}
+
+/// Create the run-to-ring mirror and subscribe the engine's live progress events.
+pub fn create_workflow_record_mirror(ctx_js JsVal) JsVal {
+    var pack = create_workflow_record_mirror_with_disposers(ctx_js)
+    return pack.get_str("mirror")
+}

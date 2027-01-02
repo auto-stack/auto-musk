@@ -1,0 +1,977 @@
+// Pure Auto `@deepseek-ai/dsh-tool-workflow` mirrored from
+// `packages/workflow/tool-workflow/src/index.ts`
+// (blob 66fda2da1554b1946a808365d438b348703ef431) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use dsh_tools.index.define_tool
+use record.create_workflow_record_mirror_with_disposers
+pub use record.create_workflow_record_mirror
+pub use record.WorkflowRecordMirror
+pub use types.EVENT_AGENT_END
+pub use types.EVENT_AGENT_START
+pub use types.EVENT_RUN_END
+pub use types.EVENT_RUN_START
+pub use types.ToolWorkflowAgentEndData
+pub use types.ToolWorkflowAgentStartData
+pub use types.ToolWorkflowRunEndData
+pub use types.ToolWorkflowRunStartData
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_boolean
+use schemastery.index.schema_natural
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+
+pub const PLUGIN_NAME Str = "tool-workflow"
+pub const DEFAULT_TOOL_NAME Str = "workflow"
+pub const DEFAULT_MAX_RESULT_CHARS int = 50000
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+const DESCRIPTION Str = "Run a JavaScript workflow script that orchestrates subagents at scale. Use this for work that fans out across many independent pieces — an audit over many files, a migration, multi-angle research, adversarial verification of findings — where you write the orchestration as a script instead of delegating turn by turn.\n\nScript-body hooks:\n- `agent(prompt, opts?): Promise<any>` — run one subagent to completion. Without `opts.schema` it resolves to the child's final text; with `opts.schema` (an object-rooted JSON Schema using ONLY type/properties/required/additionalProperties/items/enum/const/oneOf) it resolves to the validated object. Resolves `null` when the child fails (filter with `.filter(Boolean)`). Other opts: `label` (display), `phase` (progress group), and independent `provider`/`model` LLM target overrides.\n- `pipeline(items, ...stages): Promise<any[]>` — run each item through the stages independently with NO barrier between stages (prefer this for multi-stage work). Each stage receives `(prev, item, index)`. A stage throw drops that ITEM to `null` and skips its remaining stages.\n- `parallel(thunks): Promise<any[]>` — run zero-argument functions concurrently and await ALL of them (a barrier; use only when a stage genuinely needs every prior result together). A throwing thunk resolves to `null`.\n- `phase(title)` — start a progress phase; `log(message)` — narrate progress; `args` — the tool call's `args` input, verbatim.\n\nMisused hooks (bad arguments, unknown options, unsupported schemas, tripped caps) end the whole script instead of producing `null`. The script has no filesystem, network, timer, or Node.js APIs; the agents do the work."
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("tools")
+    out.push("workflowEngine")
+    out.push("systemPrompt")
+    return out
+}
+
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("toolName", schema_string().default_val(JsVal.of_str(DEFAULT_TOOL_NAME)).raw)
+    dict.set_str("maxResultChars", schema_natural().min(JsVal.of_int(1)).default_val(JsVal.of_int(DEFAULT_MAX_RESULT_CHARS)).raw)
+    dict.set_str("enableRunInBackground", schema_boolean().default_val(JsVal.of_bool(true)).raw)
+    return schema_object(dict)
+}
+
+fn tw_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tw_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn tw_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn tw_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(fn_val, this_arg, a)
+}
+
+fn tw_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(fn_val, this_arg, a)
+}
+
+fn tw_call_3(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(fn_val, this_arg, a)
+}
+
+fn tw_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn tw_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_OBJECT || t == TAG_FUNC {
+        var to_s = tw_gp(v.share(), "toString")
+        if to_s.tag() == TAG_FUNC {
+            var res = tw_call_0(to_s, v)
+            if res.tag() == TAG_STR { return res.as_str() }
+        }
+    }
+    return "[object Object]"
+}
+
+fn tw_make_err(msg Str) JsVal {
+    return new_error_with_stack(msg, "")
+}
+
+fn tw_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = tw_gp(err.share(), "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return tw_render_recording_error(err)
+}
+
+fn tw_render_recording_error(err JsVal) Str {
+    var caught = ""
+    try {
+        var t = err.tag()
+        if t == TAG_STR { return err.as_str() }
+        if t == TAG_INT { return err.as_int().to(Str) }
+        if t == TAG_NEG_ZERO { return "0" }
+        if t == TAG_FLOAT { return js_number_to_string(err.as_f64()) }
+        if t == TAG_NULL { return "null" }
+        if t == TAG_UNDEFINED { return "undefined" }
+        if t == TAG_BOOL {
+            if err.as_bool() { return "true" }
+            return "false"
+        }
+        var to_s = tw_gp(err.share(), "toString")
+        if to_s.tag() == TAG_FUNC {
+            var out = tw_call_0(to_s, err)
+            if out.tag() == TAG_STR { return out.as_str() }
+            if out.tag() == TAG_OBJECT || out.tag() == TAG_FUNC {
+                return "[unrenderable thrown value]"
+            }
+            return tw_to_str(out)
+        }
+        return "[object Object]"
+    } catch m {
+        caught = m
+        var _tv = take_thrown_val(caught)
+        return "[unrenderable thrown value]"
+    }
+}
+
+fn tw_log_warn(ctx_js JsVal, msg Str) void {
+    var logger = tw_gp(ctx_js.share(), "logger")
+    if logger.tag() == TAG_OBJECT {
+        var warn_fn = tw_gp(logger.share(), "warn")
+        if warn_fn.tag() == TAG_FUNC {
+            var _r = tw_call_1(warn_fn, logger, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn tw_indent(depth int) Str {
+    var s = ""
+    var i = 0
+    while i < depth {
+        s = s + "  "
+        i = i + 1
+    }
+    return s
+}
+
+fn tw_json_pretty(v JsVal, depth int) Str {
+    var t = v.tag()
+    if tw_is_arr(v.share()) {
+        var n = v.arr_len()
+        if n == 0 { return "[]" }
+        var out = "[\n"
+        var pad = tw_indent(depth + 1)
+        var i = 0
+        while i < n {
+            if i > 0 { out = out + ",\n" }
+            var el = v.arr_get(i)
+            var et = el.tag()
+            if et == TAG_UNDEFINED || et == TAG_FUNC {
+                out = out + pad + "null"
+            } else {
+                out = out + pad + tw_json_pretty(el, depth + 1)
+            }
+            i = i + 1
+        }
+        return out + "\n" + tw_indent(depth) + "]"
+    }
+    if t == TAG_OBJECT {
+        var keys = v.own_enumerable_string_keys()
+        var n = keys.len()
+        var pad = tw_indent(depth + 1)
+        var out = ""
+        var count = 0
+        var i = 0
+        while i < n {
+            var k = keys.get(i).clone()
+            var pv = v.get_str(k.clone())
+            var pt = pv.tag()
+            if pt != TAG_UNDEFINED && pt != TAG_FUNC {
+                if count > 0 { out = out + ",\n" }
+                out = out + pad + js_json_stringify(JsVal.of_str(k)) + ": " + tw_json_pretty(pv, depth + 1)
+                count = count + 1
+            }
+            i = i + 1
+        }
+        if count == 0 { return "{}" }
+        return "{\n" + out + "\n" + tw_indent(depth) + "}"
+    }
+    if t == TAG_UNDEFINED { return "null" }
+    return js_json_stringify(v)
+}
+
+fn tw_plural_s(count int) Str {
+    if count == 1 { return "" }
+    return "s"
+}
+
+pub fn present_workflow_call(args JsVal) JsVal {
+    var meta = tw_gp(args.share(), "meta")
+    var meta_name = tw_to_str(tw_gp(meta, "name"))
+    var out = JsVal.of_object()
+    out.set_str("card", JsVal.of_str("generic"))
+    out.set_str("title", JsVal.of_str("workflow: " + meta_name))
+    out.set_str("rawInput", tw_gp(args, "script"))
+    return out
+}
+
+pub fn present_workflow_result(_args JsVal, _result JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("card", JsVal.of_str("generic"))
+    return out
+}
+
+pub fn stop_reason_error(result JsVal) JsVal {
+    var reason = tw_to_str(tw_gp(result.share(), "stopReason"))
+    if reason == "completed" {
+        return JsVal.of_undefined()
+    }
+    if reason == "cancelled" {
+        var err = tw_gp(result, "error")
+        if err.tag() != TAG_UNDEFINED {
+            return JsVal.of_str("workflow run was cancelled (" + tw_to_str(err) + ")")
+        }
+        return JsVal.of_str("workflow run was cancelled")
+    }
+    if reason == "error" {
+        var err = tw_gp(result, "error")
+        var msg = "unknown error"
+        if !is_nullable(err.share()) {
+            msg = tw_to_str(err)
+        }
+        return JsVal.of_str("workflow run failed: " + msg)
+    }
+    return JsVal.of_str("workflow run ended abnormally (" + reason + ")")
+}
+
+pub fn render_result(wf_name Str, agents_started int, value JsVal, max_chars int) Str {
+    var rendered = tw_json_pretty(value, 0)
+    var rlen = rendered.len()
+    var clipped = rendered
+    if rlen > max_chars {
+        var extra = rlen - max_chars
+        clipped = rendered.sub(0, max_chars) + "\n… [truncated: " + extra.to(Str) + " more characters]"
+    }
+    return "workflow \"" + wf_name + "\" completed (" + agents_started.to(Str) + " agent" + tw_plural_s(agents_started) + ").\nReturn value:\n" + clipped
+}
+
+pub fn job_outcome_of(result JsVal, wf_name Str, max_chars int) JsVal {
+    var reason = tw_to_str(tw_gp(result.share(), "stopReason"))
+    var out = JsVal.of_object()
+    if reason == "completed" {
+        var agents_v = tw_gp(result.share(), "agentsStarted")
+        var agents_n = 0
+        if agents_v.tag() == TAG_INT { agents_n = agents_v.as_int() }
+        var val = tw_gp(result, "value")
+        out.set_str("status", JsVal.of_str("completed"))
+        out.set_str("detail", JsVal.of_str(agents_n.to(Str) + " agent" + tw_plural_s(agents_n)))
+        out.set_str("result", JsVal.of_str(render_result(wf_name, agents_n, val, max_chars)))
+        return out
+    }
+    if reason == "cancelled" {
+        out.set_str("status", JsVal.of_str("killed"))
+        return out
+    }
+    if reason == "error" {
+        var err = tw_gp(result, "error")
+        var msg = "unknown error"
+        if !is_nullable(err.share()) {
+            msg = tw_to_str(err)
+        }
+        out.set_str("status", JsVal.of_str("failed"))
+        out.set_str("detail", JsVal.of_str(msg))
+        return out
+    }
+    out.set_str("status", JsVal.of_str("failed"))
+    out.set_str("detail", JsVal.of_str("workflow run ended abnormally (" + reason + ")"))
+    return out
+}
+
+fn tw_recorder_append(ctx_js JsVal, session JsVal, ev_type Str, data JsVal) bool {
+    var append_fn = tw_gp(session.share(), "append")
+    if append_fn.tag() != TAG_FUNC {
+        tw_log_warn(ctx_js, "tool-workflow: disabled durable record after " + ev_type + " append failed: [unrenderable thrown value]")
+        return false
+    }
+    var caught = ""
+    try {
+        var _r = tw_call_2(append_fn, session, JsVal.of_str(ev_type.clone()), data)
+        return true
+    } catch m {
+        caught = m
+        var err_val = take_thrown_val(caught)
+        tw_log_warn(ctx_js, "tool-workflow: disabled durable record after " + ev_type + " append failed: " + tw_render_recording_error(err_val))
+        return false
+    }
+}
+
+fn tw_cb_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "rec_on_agent_start" {
+        var active = st.get_str("active")
+        var ctx_js = st.get_str("ctx")
+        var info = tw_arg(args, 0)
+        var agent = tw_arg(args, 1)
+        var id = tw_to_str(tw_gp(info, "id"))
+        if !active.has_own(JsKey.str(id)) { return JsVal.of_undefined() }
+        var session = active.get_str(id.clone())
+        var data = JsVal.of_object()
+        data.set_str("runId", JsVal.of_str(id.clone()))
+        data.set_str("seq", tw_gp(agent.share(), "seq"))
+        data.set_str("label", tw_gp(agent.share(), "label"))
+        var phase = tw_gp(agent.share(), "phase")
+        if phase.tag() != TAG_UNDEFINED {
+            data.set_str("phase", phase)
+        }
+        data.set_str("childId", tw_gp(agent, "childId"))
+        if !tw_recorder_append(ctx_js, session, EVENT_AGENT_START, data) {
+            var _d = active.delete_own(JsKey.str(id))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rec_on_agent_end" {
+        var active = st.get_str("active")
+        var ctx_js = st.get_str("ctx")
+        var info = tw_arg(args, 0)
+        var agent = tw_arg(args, 1)
+        var id = tw_to_str(tw_gp(info, "id"))
+        if !active.has_own(JsKey.str(id)) { return JsVal.of_undefined() }
+        var session = active.get_str(id.clone())
+        var data = JsVal.of_object()
+        data.set_str("runId", JsVal.of_str(id.clone()))
+        data.set_str("seq", tw_gp(agent.share(), "seq"))
+        data.set_str("outcome", tw_gp(agent, "outcome"))
+        if !tw_recorder_append(ctx_js, session, EVENT_AGENT_END, data) {
+            var _d = active.delete_own(JsKey.str(id))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rec_start" {
+        var active = st.get_str("active")
+        var ctx_js = st.get_str("ctx")
+        var session = tw_arg(args, 0)
+        var run = tw_arg(args, 1)
+        var run_id = tw_to_str(tw_gp(run.share(), "id"))
+        var meta = tw_gp(run, "meta")
+        var data = JsVal.of_object()
+        data.set_str("runId", JsVal.of_str(run_id.clone()))
+        data.set_str("name", tw_gp(meta, "name"))
+        if tw_recorder_append(ctx_js, session.share(), EVENT_RUN_START, data) {
+            active.set_str(run_id, session)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rec_finish" {
+        var active = st.get_str("active")
+        var ctx_js = st.get_str("ctx")
+        var run_id = tw_to_str(tw_arg(args, 0))
+        var stop_reason = tw_arg(args, 1)
+        if active.has_own(JsKey.str(run_id)) {
+            var session = active.get_str(run_id.clone())
+            var data = JsVal.of_object()
+            data.set_str("runId", JsVal.of_str(run_id.clone()))
+            data.set_str("stopReason", stop_reason)
+            var _ok = tw_recorder_append(ctx_js, session, EVENT_RUN_END, data)
+        }
+        var _d = active.delete_own(JsKey.str(run_id))
+        return JsVal.of_undefined()
+    }
+    if op == "rec_abandon" {
+        var active = st.get_str("active")
+        var run_id = tw_to_str(tw_arg(args, 0))
+        var _d = active.delete_own(JsKey.str(run_id))
+        return JsVal.of_undefined()
+    }
+    if op == "output_render" {
+        var max_chars = st.get_str("maxResultChars").as_int()
+        var call_args = tw_arg(args, 0)
+        var val = tw_arg(args, 1)
+        var meta = tw_gp(call_args, "meta")
+        var wf_name = tw_to_str(tw_gp(meta, "name"))
+        var kind = tw_to_str(tw_gp(val.share(), "kind"))
+        var text = ""
+        if kind == "background" {
+            var job_id = tw_to_str(tw_gp(val, "jobId"))
+            text = "workflow \"" + wf_name + "\" started in the background as job " + job_id + ". Its return value arrives with the completion notice; check on it with job_output, stop it with job_kill."
+        } else {
+            var agents_v = tw_gp(val.share(), "agentsStarted")
+            var agents_n = 0
+            if agents_v.tag() == TAG_INT { agents_n = agents_v.as_int() }
+            text = render_result(wf_name, agents_n, tw_gp(val, "result"), max_chars)
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(text))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "present_call" {
+        return present_workflow_call(tw_arg(args, 0))
+    }
+    if op == "present_result" {
+        return present_workflow_result(tw_arg(args, 0), tw_arg(args, 1))
+    }
+    if op == "bg_cancel" {
+        var run_ref = st.get_str("runRef")
+        var run = run_ref.get_str("run")
+        var reason_v = tw_arg(args, 0)
+        var reason = "background workflow job killed"
+        if !is_nullable(reason_v.share()) {
+            reason = tw_to_str(reason_v)
+        }
+        var cancel_fn = tw_gp(run.share(), "cancel")
+        if cancel_fn.tag() == TAG_FUNC {
+            var _c = tw_call_1(cancel_fn, run, JsVal.of_str(reason))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "bg_after_dispose" {
+        var run = st.get_str("run")
+        var result = st.get_str("result")
+        var mirror = st.get_str("mirror")
+        var recorder = st.get_str("recorder")
+        var records_run = st.get_str("recordsRun").as_bool()
+        var wf_name = st.get_str("wfName").as_str()
+        var max_chars = st.get_str("maxResultChars").as_int()
+        var run_id = tw_gp(run, "id")
+        var _ms = tw_call_1(tw_gp(mirror.share(), "stop"), mirror, run_id.share())
+        if records_run {
+            var _rf = tw_call_2(tw_gp(recorder.share(), "finish"), recorder.share(), run_id.share(), tw_gp(result.share(), "stopReason"))
+            var _ra = tw_call_1(tw_gp(recorder.share(), "abandon"), recorder, run_id)
+        }
+        return job_outcome_of(result, wf_name, max_chars)
+    }
+    if op == "bg_dispose_err" {
+        var ctx_js = st.get_str("ctx")
+        var run = st.get_str("run")
+        var err = tw_arg(args, 0)
+        var run_id = tw_to_str(tw_gp(run, "id"))
+        tw_log_warn(ctx_js, "background workflow run " + run_id + " dispose failed: " + tw_render_recording_error(err))
+        return JsVal.of_undefined()
+    }
+    if op == "bg_on_result" {
+        var result = tw_arg(args, 0)
+        var after_st = JsVal.of_object()
+        after_st.set_str("run", st.get_str("run"))
+        after_st.set_str("result", result)
+        after_st.set_str("mirror", st.get_str("mirror"))
+        after_st.set_str("recorder", st.get_str("recorder"))
+        after_st.set_str("recordsRun", st.get_str("recordsRun"))
+        after_st.set_str("wfName", st.get_str("wfName"))
+        after_st.set_str("maxResultChars", st.get_str("maxResultChars"))
+        var after_cb = register_js_function("bg_after_dispose", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "bg_after_dispose", st: after_st })
+        var run = st.get_str("run")
+        var disp_p = JsVal.of_undefined()
+        var caught = ""
+        try {
+            disp_p = tw_call_0(tw_gp(run.share(), "dispose"), run.share())
+        } catch m {
+            caught = m
+            var err_val = take_thrown_val(caught)
+            tw_log_warn(st.get_str("ctx"), "background workflow run " + tw_to_str(tw_gp(run, "id")) + " dispose failed: " + tw_render_recording_error(err_val))
+            return tw_call_1(after_cb, JsVal.of_undefined(), JsVal.of_undefined())
+        }
+        var err_cb = register_js_function("bg_dispose_err", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "bg_dispose_err", st: st })
+        var settled_p = promise_then(disp_p, register_js_function("noop", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "noop", st: JsVal.of_undefined() }), err_cb)
+        return promise_then(settled_p, after_cb, after_cb)
+    }
+    if op == "bg_job_run" {
+        var job = tw_arg(args, 0)
+        var ctx_js = st.get_str("ctx")
+        var call_args = st.get_str("args")
+        var parent = st.get_str("parent")
+        var recorder = st.get_str("recorder")
+        var mirror = st.get_str("mirror")
+        var records_run = st.get_str("recordsRun").as_bool()
+        var max_chars = st.get_str("maxResultChars").as_int()
+        var run_ref = st.get_str("runRef")
+
+        var eng = tw_gp(ctx_js.share(), "workflowEngine")
+        var start_opts = JsVal.of_object()
+        start_opts.set_str("script", tw_gp(call_args.share(), "script"))
+        var meta = tw_gp(call_args.share(), "meta")
+        start_opts.set_str("meta", meta.share())
+        var wf_args = tw_gp(call_args, "args")
+        if wf_args.tag() != TAG_UNDEFINED {
+            start_opts.set_str("args", wf_args)
+        }
+        start_opts.set_str("parent", parent.share())
+
+        var run = tw_call_1(tw_gp(eng.share(), "start"), eng, start_opts)
+        run_ref.set_str("run", run.share())
+        var run_id = tw_gp(run.share(), "id")
+        var _ms = tw_call_2(tw_gp(mirror.share(), "start"), mirror.share(), run_id, job)
+        if records_run {
+            var _rs = tw_call_2(tw_gp(recorder.share(), "start"), recorder.share(), tw_gp(parent, "session"), run.share())
+        }
+
+        var on_res_st = JsVal.of_object()
+        on_res_st.set_str("ctx", ctx_js)
+        on_res_st.set_str("run", run.share())
+        on_res_st.set_str("mirror", mirror)
+        on_res_st.set_str("recorder", recorder)
+        on_res_st.set_str("recordsRun", JsVal.of_bool(records_run))
+        on_res_st.set_str("wfName", tw_gp(meta, "name"))
+        on_res_st.set_str("maxResultChars", JsVal.of_int(max_chars))
+        var done_p = promise_then(
+            tw_gp(run, "result"),
+            register_js_function("bg_on_result", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "bg_on_result", st: on_res_st }),
+            JsVal.of_undefined(),
+        )
+
+        var cancel_st = JsVal.of_object()
+        cancel_st.set_str("runRef", run_ref)
+        var handle = JsVal.of_object()
+        handle.set_str("cancel", register_js_function("cancel", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "bg_cancel", st: cancel_st }))
+        handle.set_str("done", done_p)
+        return handle
+    }
+    if op == "fg_on_abort" {
+        var run = st.get_str("run")
+        var cancel_fn = tw_gp(run.share(), "cancel")
+        if cancel_fn.tag() == TAG_FUNC {
+            var _c = tw_call_1(cancel_fn, run, JsVal.of_str("parent step aborted"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "fg_after_dispose" {
+        var run = st.get_str("run")
+        var recorder = st.get_str("recorder")
+        var records_run = st.get_str("recordsRun").as_bool()
+        var result = st.get_str("result")
+        var run_id = tw_gp(run, "id")
+        if records_run {
+            if result.tag() == TAG_UNDEFINED {
+                var _ra = tw_call_1(tw_gp(recorder.share(), "abandon"), recorder, run_id)
+                return promise_reject(tw_make_err("workflow run settled without a result"))
+            }
+            var _rf = tw_call_2(tw_gp(recorder.share(), "finish"), recorder.share(), run_id.share(), tw_gp(result.share(), "stopReason"))
+            var _ra2 = tw_call_1(tw_gp(recorder.share(), "abandon"), recorder, run_id)
+        }
+        var err = stop_reason_error(result.share())
+        if err.tag() != TAG_UNDEFINED {
+            return promise_reject(tw_make_err(tw_to_str(err)))
+        }
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("foreground"))
+        out.set_str("runId", tw_gp(run, "id"))
+        out.set_str("agentsStarted", tw_gp(result.share(), "agentsStarted"))
+        out.set_str("result", tw_gp(result, "value"))
+        return promise_resolve(out)
+    }
+    if op == "fg_on_dispose_err" {
+        var run = st.get_str("run")
+        var recorder = st.get_str("recorder")
+        var records_run = st.get_str("recordsRun").as_bool()
+        if records_run {
+            var _ra = tw_call_1(tw_gp(recorder.share(), "abandon"), recorder, tw_gp(run, "id"))
+        }
+        return promise_reject(tw_arg(args, 0))
+    }
+    if op == "fg_on_result" {
+        var result = tw_arg(args, 0)
+        var run = st.get_str("run")
+        var sig = st.get_str("signal")
+        var on_abort = st.get_str("onAbort")
+        var rm = tw_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = tw_call_2(rm, sig, JsVal.of_str("abort"), on_abort)
+        }
+        var after_st = JsVal.of_object()
+        after_st.set_str("run", run.share())
+        after_st.set_str("recorder", st.get_str("recorder"))
+        after_st.set_str("recordsRun", st.get_str("recordsRun"))
+        after_st.set_str("result", result)
+        var disp_p = tw_call_0(tw_gp(run.share(), "dispose"), run)
+        return promise_then(
+            disp_p,
+            register_js_function("fg_after_dispose", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "fg_after_dispose", st: after_st.share() }),
+            register_js_function("fg_on_dispose_err", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "fg_on_dispose_err", st: after_st }),
+        )
+    }
+    if op == "execute" {
+        var ctx_js = st.get_str("ctx")
+        var recorder = st.get_str("recorder")
+        var mirror = st.get_str("mirror")
+        var max_chars = st.get_str("maxResultChars").as_int()
+        var enable_bg = st.get_str("enableRunInBackground").as_bool()
+        var call_args = tw_arg(args, 0)
+        var exec = tw_arg(args, 1)
+
+        var parent = tw_gp(exec.share(), "agent")
+        if is_nullable(parent.share()) {
+            return promise_reject(tw_make_err("workflow tool requires a calling agent (exec.agent was undefined)"))
+        }
+        var bg_v = tw_gp(call_args.share(), "run_in_background")
+        var want_bg = bg_v.tag() == TAG_BOOL && bg_v.as_bool()
+        if want_bg {
+            if !enable_bg {
+                return promise_reject(tw_make_err("run_in_background is disabled for this tool"))
+            }
+            var get_fn = tw_gp(ctx_js.share(), "get")
+            var jobs = JsVal.of_undefined()
+            if get_fn.tag() == TAG_FUNC {
+                jobs = tw_call_1(get_fn, ctx_js.share(), JsVal.of_str("jobs"))
+            } else {
+                jobs = tw_gp(ctx_js.share(), "jobs")
+            }
+            if is_nullable(jobs.share()) {
+                return promise_reject(tw_make_err("background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs"))
+            }
+            var exec_parent = tw_gp(exec.share(), "parent")
+            var records_run = exec_parent.tag() == TAG_UNDEFINED
+            var tool_call = JsVal.of_object()
+            tool_call.set_str("callId", tw_gp(exec.share(), "callId"))
+            tool_call.set_str("rootCallId", tw_gp(exec, "rootCallId"))
+
+            var run_ref = JsVal.of_object()
+            var job_st = JsVal.of_object()
+            job_st.set_str("ctx", ctx_js)
+            job_st.set_str("args", call_args.share())
+            job_st.set_str("parent", parent.share())
+            job_st.set_str("recorder", recorder)
+            job_st.set_str("mirror", mirror)
+            job_st.set_str("recordsRun", JsVal.of_bool(records_run))
+            job_st.set_str("maxResultChars", JsVal.of_int(max_chars))
+            job_st.set_str("runRef", run_ref.share())
+
+            var job_spec = JsVal.of_object()
+            job_spec.set_str("kind", JsVal.of_str("workflow"))
+            job_spec.set_str("label", tw_gp(tw_gp(call_args, "meta"), "name"))
+            job_spec.set_str("owner", tw_gp(parent, "id"))
+            job_spec.set_str("toolCall", tool_call)
+            job_spec.set_str("run", register_js_function("bg_job_run", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "bg_job_run", st: job_st }))
+
+            var job_id = JsVal.of_undefined()
+            var caught = ""
+            try {
+                job_id = tw_call_1(tw_gp(jobs.share(), "start"), jobs, job_spec)
+            } catch m {
+                caught = m
+                return promise_reject(take_thrown_val(caught))
+            }
+            var bg_out = JsVal.of_object()
+            bg_out.set_str("kind", JsVal.of_str("background"))
+            bg_out.set_str("jobId", job_id)
+            bg_out.set_str("runId", tw_gp(run_ref.get_str("run"), "id"))
+            return promise_resolve(bg_out)
+        }
+
+        var eng = tw_gp(ctx_js, "workflowEngine")
+        var sig = tw_gp(exec.share(), "signal")
+        var start_opts = JsVal.of_object()
+        start_opts.set_str("script", tw_gp(call_args.share(), "script"))
+        start_opts.set_str("meta", tw_gp(call_args.share(), "meta"))
+        var wf_args = tw_gp(call_args, "args")
+        if wf_args.tag() != TAG_UNDEFINED {
+            start_opts.set_str("args", wf_args)
+        }
+        start_opts.set_str("parent", parent.share())
+        start_opts.set_str("signal", sig.share())
+
+        var run = JsVal.of_undefined()
+        var caught2 = ""
+        try {
+            run = tw_call_1(tw_gp(eng.share(), "start"), eng, start_opts)
+        } catch m {
+            caught2 = m
+            return promise_reject(take_thrown_val(caught2))
+        }
+
+        var records_run = tw_gp(exec, "parent").tag() == TAG_UNDEFINED
+        if records_run {
+            var _rs = tw_call_2(tw_gp(recorder.share(), "start"), recorder.share(), tw_gp(parent, "session"), run.share())
+        }
+
+        var ab_st = JsVal.of_object()
+        ab_st.set_str("run", run.share())
+        var on_abort = register_js_function("fg_on_abort", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "fg_on_abort", st: ab_st })
+        var add_fn = tw_gp(sig.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var once_opts = JsVal.of_object()
+            once_opts.set_str("once", JsVal.of_bool(true))
+            var _al = tw_call_3(add_fn, sig.share(), JsVal.of_str("abort"), on_abort.share(), once_opts)
+        }
+
+        var fg_st = JsVal.of_object()
+        fg_st.set_str("run", run.share())
+        fg_st.set_str("signal", sig)
+        fg_st.set_str("onAbort", on_abort)
+        fg_st.set_str("recorder", recorder)
+        fg_st.set_str("recordsRun", JsVal.of_bool(records_run))
+        return promise_then(
+            tw_gp(run, "result"),
+            register_js_function("fg_on_result", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "fg_on_result", st: fg_st }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "dispose" {
+        if st.get_str("unloaded").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var disps = st.get_str("disposers")
+        var i = disps.arr_len() - 1
+        while i >= 0 {
+            var d = disps.arr_get(i)
+            if d.tag() == TAG_FUNC {
+                var _r = tw_call_0(d, JsVal.of_undefined())
+            }
+            i = i - 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TwCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tw_cb_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TwCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn tw_create_recorder_with_disposers(ctx_js JsVal) JsVal {
+    var active = JsVal.of_object()
+    var disposers = JsVal.of_array()
+    var st = JsVal.of_object()
+    st.set_str("active", active)
+    st.set_str("ctx", ctx_js.share())
+
+    var on_fn = tw_gp(ctx_js.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var cb1 = register_js_function("rec_on_agent_start", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "rec_on_agent_start", st: st.share() })
+        var d1 = tw_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("workflow/agent-start"), cb1)
+        if d1.tag() == TAG_FUNC { disposers.arr_push(d1) }
+
+        var cb2 = register_js_function("rec_on_agent_end", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "rec_on_agent_end", st: st.share() })
+        var d2 = tw_call_2(on_fn, ctx_js, JsVal.of_str("workflow/agent-end"), cb2)
+        if d2.tag() == TAG_FUNC { disposers.arr_push(d2) }
+    }
+
+    var recorder = JsVal.of_object()
+    recorder.set_str("start", register_js_function("start", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "rec_start", st: st.share() }))
+    recorder.set_str("finish", register_js_function("finish", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "rec_finish", st: st.share() }))
+    recorder.set_str("abandon", register_js_function("abandon", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "rec_abandon", st: st }))
+
+    var out = JsVal.of_object()
+    out.set_str("recorder", recorder)
+    out.set_str("disposers", disposers)
+    return out
+}
+
+fn tw_build_parameters(enable_bg bool) JsVal {
+    var params = JsVal.of_object()
+
+    var script_p = JsVal.of_object()
+    script_p.set_str("type", JsVal.of_str("string"))
+    script_p.set_str("required", JsVal.of_bool(true))
+    script_p.set_str("description", JsVal.of_str("The plain JavaScript body, not TypeScript and without an `export const meta` statement; top-level await is allowed. End with `return <value>`; the JSON-serializable value is this tool's result."))
+    params.set_str("script", script_p)
+
+    var phase_props = JsVal.of_object()
+    var pt = JsVal.of_object(); pt.set_str("type", JsVal.of_str("string")); pt.set_str("required", JsVal.of_bool(true)); pt.set_str("description", JsVal.of_str("The phase title phase() calls match by exact string."))
+    var pd = JsVal.of_object(); pd.set_str("type", JsVal.of_str("string")); pd.set_str("description", JsVal.of_str("Optional one-line description of the phase."))
+    var pp = JsVal.of_object(); pp.set_str("type", JsVal.of_str("string")); pp.set_str("description", JsVal.of_str("Optional provider override this phase is expected to use."))
+    var pm = JsVal.of_object(); pm.set_str("type", JsVal.of_str("string")); pm.set_str("description", JsVal.of_str("Optional model override this phase is expected to use."))
+    phase_props.set_str("title", pt)
+    phase_props.set_str("detail", pd)
+    phase_props.set_str("provider", pp)
+    phase_props.set_str("model", pm)
+
+    var phase_item = JsVal.of_object()
+    phase_item.set_str("type", JsVal.of_str("object"))
+    phase_item.set_str("additionalProperties", JsVal.of_bool(true))
+    phase_item.set_str("properties", phase_props)
+
+    var meta_props = JsVal.of_object()
+    var mn = JsVal.of_object(); mn.set_str("type", JsVal.of_str("string")); mn.set_str("required", JsVal.of_bool(true)); mn.set_str("description", JsVal.of_str("Short kebab-case workflow name."))
+    var md = JsVal.of_object(); md.set_str("type", JsVal.of_str("string")); md.set_str("required", JsVal.of_bool(true)); md.set_str("description", JsVal.of_str("One-line description of what the workflow does."))
+    var mw = JsVal.of_object(); mw.set_str("type", JsVal.of_str("string")); mw.set_str("description", JsVal.of_str("Optional guidance on when this workflow applies."))
+    var mp = JsVal.of_object(); mp.set_str("type", JsVal.of_str("array")); mp.set_str("description", JsVal.of_str("Optional phase declarations matched by phase() calls.")); mp.set_str("items", phase_item)
+    meta_props.set_str("name", mn)
+    meta_props.set_str("description", md)
+    meta_props.set_str("whenToUse", mw)
+    meta_props.set_str("phases", mp)
+
+    var meta_p = JsVal.of_object()
+    meta_p.set_str("type", JsVal.of_str("object"))
+    meta_p.set_str("additionalProperties", JsVal.of_bool(true))
+    meta_p.set_str("required", JsVal.of_bool(true))
+    meta_p.set_str("description", JsVal.of_str("The workflow identity as plain JSON, not code."))
+    meta_p.set_str("properties", meta_props)
+    params.set_str("meta", meta_p)
+
+    var args_p = JsVal.of_object()
+    args_p.set_str("type", JsVal.of_str("object"))
+    args_p.set_str("additionalProperties", JsVal.of_bool(true))
+    args_p.set_str("description", JsVal.of_str("Optional JSON input exposed to the script as the `args` global (wrap a bare list as a field, e.g. {\"files\": [...]})."))
+    params.set_str("args", args_p)
+
+    if enable_bg {
+        var bg_p = JsVal.of_object()
+        bg_p.set_str("type", JsVal.of_str("boolean"))
+        bg_p.set_str("description", JsVal.of_str("Run as a background job: return a job id immediately instead of waiting; the return value arrives with the completion notice."))
+        params.set_str("run_in_background", bg_p)
+    }
+    return params
+}
+
+fn tw_build_output_schema() JsVal {
+    var bg_props = JsVal.of_object()
+    var bk = JsVal.of_object(); bk.set_str("type", JsVal.of_str("string")); bk.set_str("required", JsVal.of_bool(true)); bk.set_str("const", JsVal.of_str("background"))
+    var bj = JsVal.of_object(); bj.set_str("type", JsVal.of_str("string")); bj.set_str("required", JsVal.of_bool(true))
+    var br = JsVal.of_object(); br.set_str("type", JsVal.of_str("string")); br.set_str("required", JsVal.of_bool(true))
+    bg_props.set_str("kind", bk)
+    bg_props.set_str("jobId", bj)
+    bg_props.set_str("runId", br)
+    var bg_branch = JsVal.of_object()
+    bg_branch.set_str("type", JsVal.of_str("object"))
+    bg_branch.set_str("additionalProperties", JsVal.of_bool(false))
+    bg_branch.set_str("properties", bg_props)
+
+    var fg_props = JsVal.of_object()
+    var fk = JsVal.of_object(); fk.set_str("type", JsVal.of_str("string")); fk.set_str("required", JsVal.of_bool(true)); fk.set_str("const", JsVal.of_str("foreground"))
+    var fr = JsVal.of_object(); fr.set_str("type", JsVal.of_str("string")); fr.set_str("required", JsVal.of_bool(true))
+    var fa = JsVal.of_object(); fa.set_str("type", JsVal.of_str("integer")); fa.set_str("required", JsVal.of_bool(true))
+    var fv = JsVal.of_object(); fv.set_str("type", JsVal.of_str("json")); fv.set_str("required", JsVal.of_bool(true))
+    fg_props.set_str("kind", fk)
+    fg_props.set_str("runId", fr)
+    fg_props.set_str("agentsStarted", fa)
+    fg_props.set_str("result", fv)
+    var fg_branch = JsVal.of_object()
+    fg_branch.set_str("type", JsVal.of_str("object"))
+    fg_branch.set_str("additionalProperties", JsVal.of_bool(false))
+    fg_branch.set_str("properties", fg_props)
+
+    var branches = JsVal.of_array()
+    branches.arr_push(bg_branch)
+    branches.arr_push(fg_branch)
+    var schema = JsVal.of_object()
+    schema.set_str("oneOf", branches)
+    return schema
+}
+
+fn tw_append_all(dst JsVal, src JsVal) void {
+    var i = 0
+    var n = src.arr_len()
+    while i < n {
+        dst.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+}
+
+/// Mount the `tool-workflow` plugin onto `ctx` and return an idempotent manual `dispose()` closure.
+pub fn apply_plugin(ctx_js JsVal, config JsVal) JsVal {
+    var tool_name = DEFAULT_TOOL_NAME
+    var max_chars = DEFAULT_MAX_RESULT_CHARS
+    var enable_bg = true
+
+    if config.tag() == TAG_OBJECT {
+        var tn = tw_gp(config.share(), "toolName")
+        if tn.tag() == TAG_STR { tool_name = tn.as_str() }
+        var mc = tw_gp(config.share(), "maxResultChars")
+        if mc.tag() == TAG_INT { max_chars = mc.as_int() }
+        var eb = tw_gp(config, "enableRunInBackground")
+        if eb.tag() == TAG_BOOL { enable_bg = eb.as_bool() }
+    }
+
+    var disposers = JsVal.of_array()
+
+    var rec_pack = tw_create_recorder_with_disposers(ctx_js.share())
+    var recorder = rec_pack.get_str("recorder")
+    tw_append_all(disposers.share(), rec_pack.get_str("disposers"))
+
+    var mir_pack = create_workflow_record_mirror_with_disposers(ctx_js.share())
+    var mirror = mir_pack.get_str("mirror")
+    tw_append_all(disposers.share(), mir_pack.get_str("disposers"))
+
+    var sp = tw_gp(ctx_js.share(), "systemPrompt")
+    var order = tw_call_1(tw_gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_WORKFLOW"))
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:" + tool_name.clone()))
+    sec.set_str("order", order)
+    sec.set_str("text", JsVal.of_str("Use the " + tool_name.clone() + " tool ONLY when the user explicitly asks for a workflow or for large multi-agent orchestration: you write a JavaScript script (the tool description documents the exact format) that fans work out across many subagents with phases and structured results. For one or two delegations, prefer plain subagent calls."))
+    var sp_disp = tw_call_1(tw_gp(sp.share(), "section"), sp, sec)
+    if sp_disp.tag() == TAG_FUNC { disposers.arr_push(sp_disp) }
+
+    var out_st = JsVal.of_object()
+    out_st.set_str("maxResultChars", JsVal.of_int(max_chars))
+    var output = JsVal.of_object()
+    output.set_str("schema", tw_build_output_schema())
+    output.set_str("render", register_js_function("output_render", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "output_render", st: out_st }))
+
+    var exec_st = JsVal.of_object()
+    exec_st.set_str("ctx", ctx_js.share())
+    exec_st.set_str("recorder", recorder)
+    exec_st.set_str("mirror", mirror)
+    exec_st.set_str("maxResultChars", JsVal.of_int(max_chars))
+    exec_st.set_str("enableRunInBackground", JsVal.of_bool(enable_bg))
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str(tool_name))
+    def.set_str("description", JsVal.of_str(DESCRIPTION))
+    def.set_str("parameters", tw_build_parameters(enable_bg))
+    def.set_str("output", output)
+    def.set_str("execute", register_js_function("execute", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "execute", st: exec_st }))
+    def.set_str("presentCall", register_js_function("presentCall", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "present_call", st: JsVal.of_undefined() }))
+    def.set_str("presentResult", register_js_function("presentResult", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "present_result", st: JsVal.of_undefined() }))
+
+    var tools_svc = tw_gp(ctx_js, "tools")
+    var reg_disp = tw_call_1(tw_gp(tools_svc.share(), "register"), tools_svc, define_tool(def))
+    if reg_disp.tag() == TAG_FUNC { disposers.arr_push(reg_disp) }
+
+    var disp_st = JsVal.of_object()
+    disp_st.set_str("unloaded", JsVal.of_bool(false))
+    disp_st.set_str("disposers", disposers)
+    return register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), TwCb { op: "dispose", st: disp_st })
+}

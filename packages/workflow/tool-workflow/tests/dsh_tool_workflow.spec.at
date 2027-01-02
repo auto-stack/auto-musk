@@ -1,0 +1,429 @@
+// Differential Auto test for PLAN-277 (`@deepseek-ai/dsh-tool-workflow`).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_tool_workflow.index.PLUGIN_NAME
+use dsh_tool_workflow.index.apply_plugin
+use dsh_tool_workflow.index.config_schema
+use dsh_tool_workflow.index.inject_services
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+const TAG_STR int = 4
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return obj.get_str(key)
+}
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+fn t_call_0(f JsVal, this_arg JsVal) JsVal { return proxy_apply(f, this_arg, List<JsVal>.new()) }
+fn t_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+fn t_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn t_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "ctx_on" {
+        var ev = t_arg(args, 0).as_str()
+        var cb = t_arg(args, 1)
+        var ls = t_gp(st.share(), "listeners")
+        if !ls.has_own(JsKey.str(ev)) { ls.set_str(ev.clone(), JsVal.of_array()) }
+        ls.get_str(ev.clone()).arr_push(cb)
+        var dst = JsVal.of_object()
+        dst.set_str("st", st)
+        dst.set_str("ev", JsVal.of_str(ev))
+        return register_js_function("off", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "ctx_off", st: dst })
+    }
+    if op == "ctx_off" {
+        var root = st.get_str("st")
+        var n = t_gp(root.share(), "disposedCount").as_int()
+        root.set_str("disposedCount", JsVal.of_int(n + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_get" {
+        var key = t_arg(args, 0).as_str()
+        if key == "jobs" { return t_gp(st, "jobs") }
+        return JsVal.of_undefined()
+    }
+    if op == "warn" {
+        t_gp(st, "warnings").arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "sp_order" { return JsVal.of_int(2600) }
+    if op == "sp_section" {
+        t_gp(st.share(), "sections").arr_push(t_arg(args, 0))
+        return register_js_function("sp_off", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "noop", st: st })
+    }
+    if op == "tools_register" {
+        var def = t_arg(args, 0)
+        t_gp(st.share(), "tools").set_str(t_gp(def.share(), "name").as_str(), def)
+        return register_js_function("t_off", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "noop", st: st })
+    }
+    if op == "sess_append" {
+        t_gp(st.share(), "sessionEvents").arr_push(make_ev(t_arg(args, 0), t_arg(args, 1)))
+        return JsVal.of_undefined()
+    }
+    if op == "sess_append_throw" {
+        var bad = JsVal.of_object()
+        bad.set_str("toString", register_js_function("ts", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "throw_str", st: JsVal.of_undefined() }))
+        throw_js_val(bad)
+        return JsVal.of_undefined()
+    }
+    if op == "throw_str" {
+        throw_js_val(new_error_with_stack("boom", ""))
+        return JsVal.of_undefined()
+    }
+    if op == "run_cancel" {
+        t_gp(st, "cancels").arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "run_dispose" {
+        t_gp(st.share(), "log").arr_push(JsVal.of_str("dispose"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "eng_start" {
+        var run = JsVal.of_object()
+        run.set_str("id", t_gp(st.share(), "runId"))
+        run.set_str("meta", t_gp(t_arg(args, 0), "meta"))
+        run.set_str("result", t_gp(st.share(), "resultPromise"))
+        run.set_str("cancel", register_js_function("cancel", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "run_cancel", st: st.share() }))
+        run.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "run_dispose", st: st }))
+        return run
+    }
+    if op == "sig_add" {
+        t_gp(st, "abortHandlers").arr_push(t_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sig_rm" {
+        return JsVal.of_undefined()
+    }
+    if op == "job_update" {
+        t_gp(st, "progress").arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "job_append" {
+        t_gp(st, "ring").arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "jobs_start" {
+        var job_spec = t_arg(args, 0)
+        var jh = JsVal.of_object()
+        jh.set_str("updateProgress", register_js_function("up", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "job_update", st: st.share() }))
+        jh.set_str("append", register_js_function("ap", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "job_append", st: st.share() }))
+        var handle = t_call_1(t_gp(job_spec, "run"), JsVal.of_undefined(), jh)
+        st.set_str("jobHandle", handle)
+        return JsVal.of_str("job-1")
+    }
+    if op == "cap_ok" { st.set_str("val", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "cap_err" {
+        var e = t_arg(args, 0)
+        st.set_str("err", t_gp(e, "message"))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_ev(t JsVal, d JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", t)
+    o.set_str("data", d)
+    return o
+}
+
+fn emit_ctx(st JsVal, ev Str, a0 JsVal, a1 JsVal) void {
+    var ls = t_gp(st, "listeners")
+    if !ls.has_own(JsKey.str(ev)) { return }
+    var arr = ls.get_str(ev)
+    var i = 0
+    while i < arr.arr_len() {
+        var _r = t_call_2(arr.arr_get(i), JsVal.of_undefined(), a0.share(), a1.share())
+        i = i + 1
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var cap = JsVal.of_object()
+    var _t = promise_then(
+        p,
+        register_js_function("ok", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "cap_ok", st: cap.share() }),
+        register_js_function("er", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "cap_err", st: cap.share() }),
+    )
+    drain_microtasks()
+    return cap
+}
+
+fn make_harness(cfg JsVal, run_id Str, result_obj JsVal, with_jobs bool) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("listeners", JsVal.of_object())
+    st.set_str("warnings", JsVal.of_array())
+    st.set_str("sections", JsVal.of_array())
+    st.set_str("tools", JsVal.of_object())
+    st.set_str("sessionEvents", JsVal.of_array())
+    st.set_str("cancels", JsVal.of_array())
+    st.set_str("log", JsVal.of_array())
+    st.set_str("progress", JsVal.of_array())
+    st.set_str("ring", JsVal.of_array())
+    st.set_str("abortHandlers", JsVal.of_array())
+    st.set_str("disposedCount", JsVal.of_int(0))
+    st.set_str("runId", JsVal.of_str(run_id))
+    st.set_str("resultPromise", promise_resolve(result_obj))
+
+    var logger = JsVal.of_object()
+    logger.set_str("warn", register_js_function("w", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "warn", st: st.share() }))
+    var sp = JsVal.of_object()
+    sp.set_str("getSectionOrder", register_js_function("o", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "sp_order", st: st.share() }))
+    sp.set_str("section", register_js_function("s", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "sp_section", st: st.share() }))
+    var tools = JsVal.of_object()
+    tools.set_str("register", register_js_function("r", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "tools_register", st: st.share() }))
+    var eng = JsVal.of_object()
+    eng.set_str("start", register_js_function("es", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "eng_start", st: st.share() }))
+
+    var jobs = JsVal.of_undefined()
+    if with_jobs {
+        jobs = JsVal.of_object()
+        jobs.set_str("start", register_js_function("js", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "jobs_start", st: st.share() }))
+    }
+    st.set_str("jobs", jobs)
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("on", register_js_function("on", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "ctx_on", st: st.share() }))
+    ctx.set_str("get", register_js_function("get", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "ctx_get", st: st.share() }))
+    ctx.set_str("logger", logger)
+    ctx.set_str("systemPrompt", sp)
+    ctx.set_str("tools", tools)
+    ctx.set_str("workflowEngine", eng)
+
+    var resolved_cfg = config_schema().call(cfg)
+    var disp = apply_plugin(ctx, resolved_cfg)
+    st.set_str("dispose", disp)
+    return st
+}
+
+fn make_agent(st JsVal, throw_append bool) JsVal {
+    var sess = JsVal.of_object()
+    if throw_append {
+        sess.set_str("append", register_js_function("a", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "sess_append_throw", st: st }))
+    } else {
+        sess.set_str("append", register_js_function("a", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "sess_append", st: st }))
+    }
+    var ag = JsVal.of_object()
+    ag.set_str("id", JsVal.of_str("agent-1"))
+    ag.set_str("session", sess)
+    return ag
+}
+
+fn make_sig(st JsVal) JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("addEventListener", register_js_function("al", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "sig_add", st: st.share() }))
+    sig.set_str("removeEventListener", register_js_function("rl", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "sig_rm", st: st }))
+    return sig
+}
+
+fn make_call_args(wf_name Str, bg bool) JsVal {
+    var meta = JsVal.of_object()
+    meta.set_str("name", JsVal.of_str(wf_name))
+    meta.set_str("description", JsVal.of_str("demo workflow"))
+    var a = JsVal.of_object()
+    a.set_str("script", JsVal.of_str("return { ok: true }"))
+    a.set_str("meta", meta)
+    if bg { a.set_str("run_in_background", JsVal.of_bool(true)) }
+    return a
+}
+
+fn case_1_foreground_recorder_and_render() {
+    var res = JsVal.of_object()
+    res.set_str("stopReason", JsVal.of_str("completed"))
+    res.set_str("agentsStarted", JsVal.of_int(2))
+    var val = JsVal.of_object()
+    val.set_str("summary", JsVal.of_str("hello world long text"))
+    res.set_str("value", val)
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("maxResultChars", JsVal.of_int(16))
+    var h = make_harness(cfg, "run-fg", res, true)
+    var tool = t_gp(t_gp(h.share(), "tools"), "workflow")
+    var exec = JsVal.of_object()
+    exec.set_str("agent", make_agent(h.share(), false))
+    exec.set_str("signal", make_sig(h.share()))
+    exec.set_str("callId", JsVal.of_str("c1"))
+    exec.set_str("rootCallId", JsVal.of_str("r1"))
+
+    var call_args = make_call_args("demo-fg", false)
+    var cap = await_p(t_call_2(t_gp(tool.share(), "execute"), tool.share(), call_args.share(), exec))
+    var out_v = t_gp(cap, "val")
+    var rendered = t_call_2(t_gp(t_gp(tool.share(), "output"), "render"), JsVal.of_undefined(), call_args.share(), out_v.share())
+    var card = t_call_1(t_gp(tool.share(), "presentCall"), tool.share(), call_args.share())
+    var empty_res = JsVal.of_object()
+    empty_res.set_str("content", JsVal.of_array())
+    empty_res.set_str("isError", JsVal.of_bool(false))
+    var res_card = t_call_2(t_gp(tool.share(), "presentResult"), tool, call_args, empty_res)
+
+    var disp = t_gp(h.share(), "dispose")
+    var _d1 = t_call_0(disp.share(), JsVal.of_undefined())
+    var _d2 = t_call_0(disp, JsVal.of_undefined())
+
+    var inj = JsVal.of_array()
+    var inj_list = inject_services()
+    var ii = 0
+    while ii < inj_list.len() {
+        inj.arr_push(JsVal.of_str(inj_list.get(ii).clone()))
+        ii = ii + 1
+    }
+
+    var evs = t_gp(h.share(), "sessionEvents")
+    var ev_types = JsVal.of_array()
+    var ei = 0
+    while ei < evs.arr_len() {
+        ev_types.arr_push(t_gp(evs.arr_get(ei), "type"))
+        ei = ei + 1
+    }
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_foreground_recorder_and_render"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("foreground_recorder_and_render"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("inject", inj)
+    tr.set_str("outKind", t_gp(out_v.share(), "kind"))
+    tr.set_str("agentsStarted", t_gp(out_v, "agentsStarted"))
+    tr.set_str("renderedText", t_gp(rendered.arr_get(0), "text"))
+    tr.set_str("callCardTitle", t_gp(card, "title"))
+    tr.set_str("resCard", t_gp(res_card, "card"))
+    tr.set_str("eventTypes", ev_types)
+    tr.set_str("sectionOrder", t_gp(t_gp(h.share(), "sections").arr_get(0), "order"))
+    tr.set_str("disposedCount", t_gp(h, "disposedCount"))
+    t_trace(tr)
+    t_pass("case_1_foreground_recorder_and_render")
+}
+
+fn case_2_errors_and_disabled_bg() {
+    var r_can = JsVal.of_object()
+    r_can.set_str("stopReason", JsVal.of_str("cancelled"))
+    r_can.set_str("agentsStarted", JsVal.of_int(0))
+    r_can.set_str("error", JsVal.of_str("user stop"))
+    var h1 = make_harness(JsVal.of_object(), "run-c", r_can, true)
+    var t1 = t_gp(t_gp(h1.share(), "tools"), "workflow")
+    var e1 = JsVal.of_object()
+    e1.set_str("agent", make_agent(h1.share(), true))
+    e1.set_str("signal", make_sig(h1.share()))
+    var cap_c = await_p(t_call_2(t_gp(t1.share(), "execute"), t1.share(), make_call_args("demo-c", false), e1))
+
+    var e_no_ag = JsVal.of_object()
+    e_no_ag.set_str("signal", make_sig(h1.share()))
+    var cap_na = await_p(t_call_2(t_gp(t1.share(), "execute"), t1, make_call_args("demo-na", false), e_no_ag))
+
+    var cfg_off = JsVal.of_object()
+    cfg_off.set_str("enableRunInBackground", JsVal.of_bool(false))
+    var h2 = make_harness(cfg_off, "run-off", JsVal.of_object(), true)
+    var t2 = t_gp(t_gp(h2.share(), "tools"), "workflow")
+    var e2 = JsVal.of_object()
+    e2.set_str("agent", make_agent(h2.share(), false))
+    e2.set_str("signal", make_sig(h2.share()))
+    var cap_off = await_p(t_call_2(t_gp(t2.share(), "execute"), t2.share(), make_call_args("demo-off", true), e2))
+    var has_bg_on = t_gp(t_gp(t_gp(t1, "parameters"), "properties"), "run_in_background").tag() != 0
+    var has_bg_off = t_gp(t_gp(t_gp(t2, "parameters"), "properties"), "run_in_background").tag() != 0
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_errors_and_disabled_bg"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("errors_and_disabled_bg"))
+    tr.set_str("cancelMsg", t_gp(cap_c, "err"))
+    tr.set_str("warnCount", JsVal.of_int(t_gp(h1.share(), "warnings").arr_len()))
+    tr.set_str("warnText", t_gp(h1, "warnings").arr_get(0))
+    tr.set_str("noAgentMsg", t_gp(cap_na, "err"))
+    tr.set_str("disabledBgMsg", t_gp(cap_off, "err"))
+    tr.set_str("hasBgParamOn", JsVal.of_bool(has_bg_on))
+    tr.set_str("hasBgParamOff", JsVal.of_bool(has_bg_off))
+    t_trace(tr)
+    t_pass("case_2_errors_and_disabled_bg")
+}
+
+fn case_3_background_mirror_and_missing_jobs() {
+    var r_bg = JsVal.of_object()
+    r_bg.set_str("stopReason", JsVal.of_str("completed"))
+    r_bg.set_str("agentsStarted", JsVal.of_int(1))
+    r_bg.set_str("value", JsVal.of_int(42))
+
+    var h_no = make_harness(JsVal.of_object(), "run-nj", r_bg.share(), false)
+    var t_no = t_gp(t_gp(h_no.share(), "tools"), "workflow")
+    var e_no = JsVal.of_object()
+    e_no.set_str("agent", make_agent(h_no.share(), false))
+    e_no.set_str("signal", make_sig(h_no.share()))
+    var cap_nj = await_p(t_call_2(t_gp(t_no.share(), "execute"), t_no, make_call_args("demo-nj", true), e_no))
+
+    var h = make_harness(JsVal.of_object(), "run-bg", r_bg, true)
+    var tool = t_gp(t_gp(h.share(), "tools"), "workflow")
+    var exec = JsVal.of_object()
+    exec.set_str("agent", make_agent(h.share(), false))
+    exec.set_str("signal", make_sig(h.share()))
+    exec.set_str("callId", JsVal.of_str("c2"))
+    exec.set_str("rootCallId", JsVal.of_str("r2"))
+    var cap_bg = await_p(t_call_2(t_gp(tool.share(), "execute"), tool.share(), make_call_args("demo-bg", true), exec))
+    var bg_val = t_gp(cap_bg, "val")
+
+    var info = JsVal.of_object()
+    info.set_str("id", JsVal.of_str("run-bg"))
+    emit_ctx(h.share(), "workflow/phase", info.share(), JsVal.of_str("Scan"))
+    emit_ctx(h.share(), "workflow/log", info, JsVal.of_str("hi"))
+    var job_done = await_p(t_gp(t_gp(h.share(), "jobHandle"), "done"))
+    var done_val = t_gp(job_done, "val")
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_background_mirror_and_missing_jobs"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("background_mirror_and_missing_jobs"))
+    tr.set_str("missingJobsMsg", t_gp(cap_nj, "err"))
+    tr.set_str("bgKind", t_gp(bg_val.share(), "kind"))
+    tr.set_str("bgJobId", t_gp(bg_val.share(), "jobId"))
+    tr.set_str("bgRunId", t_gp(bg_val, "runId"))
+    tr.set_str("progress", t_gp(h.share(), "progress"))
+    tr.set_str("ring", t_gp(h, "ring"))
+    tr.set_str("doneStatus", t_gp(done_val.share(), "status"))
+    tr.set_str("doneDetail", t_gp(done_val.share(), "detail"))
+    tr.set_str("doneResult", t_gp(done_val, "result"))
+    t_trace(tr)
+    t_pass("case_3_background_mirror_and_missing_jobs")
+}
+
+fn main() {
+    case_1_foreground_recorder_and_render()
+    case_2_errors_and_disabled_bg()
+    case_3_background_mirror_and_missing_jobs()
+    print("ALL_SPEC_PASS|3")
+}
