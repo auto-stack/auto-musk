@@ -1,0 +1,209 @@
+// Differential Auto test for PLAN-272 (`@deepseek-ai/dsh-host-frontend-static`).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cosmokit.index.JsVal
+use dsh_host_frontend_static.index.PLUGIN_NAME
+use dsh_host_frontend_static.index.apply_plugin
+use dsh_host_frontend_static.index.inject_services
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+const TAG_STR int = 4
+
+fn t_gp(obj JsVal, key Str) JsVal { return obj.get_str(key) }
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn t_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn fake_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "reg_fallback" {
+        var entry = t_arg(args, 0)
+        st.set_str("resource", t_gp(entry, "resource"))
+        return register_js_function("fdisp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "inc_disp", st: st })
+    }
+    if op == "inc_disp" {
+        st.set_str("disposed", JsVal.of_int(t_gp(st.share(), "disposed").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "auth_index" {
+        var admitted = t_gp(st.share(), "admit").as_bool()
+        if !admitted {
+            var res = t_arg(args, 1)
+            var hdrs = JsVal.of_object()
+            hdrs.set_str("content-type", JsVal.of_str("text/plain"))
+            var _wh = t_call_2(t_gp(res.share(), "writeHead"), res.share(), JsVal.of_int(401), hdrs)
+            var _en = t_call_2(t_gp(res.share(), "end"), res, JsVal.of_str("unauthorized"), JsVal.of_undefined())
+        }
+        return JsVal.of_bool(admitted)
+    }
+    if op == "render_index" {
+        var html = t_arg(args, 0).as_str()
+        return JsVal.of_str(html + "<!--rendered-->")
+    }
+    if op == "read_file" {
+        var path = t_arg(args, 0).as_str()
+        var files = t_gp(st, "files")
+        var v = t_gp(files, path)
+        if v.tag() == TAG_STR { return promise_resolve(v) }
+        var err = JsVal.of_object()
+        err.set_str("code", JsVal.of_str("ENOENT"))
+        return promise_reject(err)
+    }
+    if op == "cap" {
+        st.set_str("val", t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type FakeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return fake_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FakeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_harness(admit bool) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("admit", JsVal.of_bool(admit))
+    st.set_str("disposed", JsVal.of_int(0))
+    var files = JsVal.of_object()
+    files.set_str("/dist/index.html", JsVal.of_str("<!doctype html><html><head><title>App</title></head><body>ok</body></html>"))
+    files.set_str("/dist/app.js", JsVal.of_str("console.log('hi')"))
+    files.set_str("/dist/blob.bin", JsVal.of_str("BIN"))
+    files.set_str("/dist/icon.svg", JsVal.of_str("<svg/>"))
+    st.set_str("files", files)
+
+    var ws = JsVal.of_object()
+    ws.set_str("registerFallback", register_js_function("rf", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "reg_fallback", st: st.share() }))
+    ws.set_str("renderIndex", register_js_function("ri", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "render_index", st: st.share() }))
+
+    var conn = JsVal.of_object()
+    conn.set_str("browserPeer", JsVal.of_object())
+    conn.set_str("authorizeIndex", register_js_function("ai", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "auth_index", st: st.share() }))
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("webServer", ws)
+    ctx.set_str("connection", conn)
+
+    var rf = register_js_function("readFile", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "read_file", st: st.share() })
+    var cfg = JsVal.of_object()
+    cfg.set_str("distIndex", JsVal.of_str("/dist/index.html"))
+    var disp = apply_plugin(ctx, cfg, rf)
+    st.set_str("disp", disp)
+    return st
+}
+
+fn call_res(st JsVal, method Str, url Str, inm Str, peer JsVal) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("method", JsVal.of_str(method))
+    req.set_str("url", JsVal.of_str(url))
+    var hdrs = JsVal.of_object()
+    if inm != "" { hdrs.set_str("if-none-match", JsVal.of_str(inm)) }
+    req.set_str("headers", hdrs)
+    var cap = JsVal.of_object()
+    var p = t_call_2(t_gp(st, "resource"), JsVal.of_undefined(), req, peer)
+    var _t = promise_then(p, register_js_function("cap", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "cap", st: cap.share() }), JsVal.of_undefined())
+    drain_microtasks()
+    return t_gp(cap, "val")
+}
+
+fn case_1_index_and_auth() {
+    var st_deny = make_harness(false)
+    var r_401 = call_res(st_deny.share(), "GET", "http://127.0.0.1/", "", JsVal.of_undefined())
+    var r_peer = call_res(st_deny.share(), "GET", "http://127.0.0.1/", "", JsVal.of_object())
+    var r_head = call_res(st_deny.share(), "HEAD", "http://127.0.0.1/index.html", "", JsVal.of_object())
+    var _d1 = t_call_0(t_gp(st_deny, "disp"), JsVal.of_undefined())
+    var inj = inject_services()
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_index_and_auth"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("index_and_auth"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("injectCount", JsVal.of_int(inj.len()))
+    tr.set_str("unauthStatus", t_gp(r_401, "status"))
+    tr.set_str("peerStatus", t_gp(r_peer.share(), "status"))
+    tr.set_str("peerCt", t_gp(t_gp(r_peer.share(), "headers"), "content-type"))
+    tr.set_str("peerBody", t_gp(r_peer, "body"))
+    tr.set_str("headStatus", t_gp(r_head.share(), "status"))
+    tr.set_str("headHasBody", JsVal.of_bool(t_gp(r_head, "body").tag() == TAG_STR))
+    t_trace(tr)
+    t_pass("case_1_index_and_auth")
+}
+
+fn case_2_assets_mime_and_etag() {
+    var st = make_harness(true)
+    var r_js = call_res(st.share(), "GET", "http://127.0.0.1/app.js", "", JsVal.of_undefined())
+    var etag = t_gp(t_gp(r_js.share(), "headers"), "etag").as_str()
+    var r_304 = call_res(st.share(), "GET", "http://127.0.0.1/app.js", etag.clone(), JsVal.of_undefined())
+    var r_bin = call_res(st.share(), "GET", "http://127.0.0.1/blob.bin", "", JsVal.of_undefined())
+    var r_svg = call_res(st.share(), "GET", "http://127.0.0.1/icon.svg", "", JsVal.of_undefined())
+    var _d = t_call_0(t_gp(st, "disp"), JsVal.of_undefined())
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_assets_mime_and_etag"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("assets_mime_and_etag"))
+    tr.set_str("jsStatus", t_gp(r_js.share(), "status"))
+    tr.set_str("jsCt", t_gp(t_gp(r_js.share(), "headers"), "content-type"))
+    tr.set_str("jsCc", t_gp(t_gp(r_js, "headers"), "cache-control"))
+    tr.set_str("jsEtag", JsVal.of_str(etag))
+    tr.set_str("match304Status", t_gp(r_304, "status"))
+    tr.set_str("binCt", t_gp(t_gp(r_bin, "headers"), "content-type"))
+    tr.set_str("svgCt", t_gp(t_gp(r_svg, "headers"), "content-type"))
+    t_trace(tr)
+    t_pass("case_2_assets_mime_and_etag")
+}
+
+fn case_3_traversal_and_miss() {
+    var st = make_harness(true)
+    var r_trav = call_res(st.share(), "GET", "http://127.0.0.1/..%2f..%2fetc%2fpasswd", "", JsVal.of_undefined())
+    var r_miss = call_res(st.share(), "GET", "http://127.0.0.1/missing.txt", "", JsVal.of_undefined())
+    var _d = t_call_0(t_gp(st, "disp"), JsVal.of_undefined())
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_traversal_and_miss"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("traversal_and_miss"))
+    tr.set_str("traversalStatus", t_gp(r_trav, "status"))
+    tr.set_str("missStatus", t_gp(r_miss, "status"))
+    t_trace(tr)
+    t_pass("case_3_traversal_and_miss")
+}
+
+fn main() {
+    case_1_index_and_auth()
+    case_2_assets_mime_and_etag()
+    case_3_traversal_and_miss()
+    print("ALL_SPEC_PASS|3")
+}
