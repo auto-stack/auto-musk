@@ -1,0 +1,196 @@
+// Differential Auto test for PLAN-275 (`@deepseek-ai/dsh-host-directory-picker-auto`).
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use dsh_host_directory_picker_auto.index.BACKEND_BROWSE
+use dsh_host_directory_picker_auto.index.BACKEND_NATIVE
+use dsh_host_directory_picker_auto.index.PLUGIN_NAME
+use dsh_host_directory_picker_auto.index.SURFACE_BROWSE
+use dsh_host_directory_picker_auto.index.SURFACE_NATIVE
+use dsh_host_directory_picker_auto.index.apply_plugin
+use dsh_host_directory_picker_auto.index.has_linux_chooser_binary
+use dsh_host_directory_picker_auto.index.inject_services
+use dsh_host_directory_picker_auto.index.resolve_directory_picker_backend
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn t_gp(obj JsVal, key Str) JsVal { return obj.get_str(key) }
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+fn t_call_0(fn_val JsVal, this_arg JsVal) JsVal { return proxy_apply(fn_val, this_arg, List<JsVal>.new()) }
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn fake_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "exec_zenity" {
+        var c = t_arg(args, 0).as_str()
+        return JsVal.of_bool(c == "/usr/bin/zenity")
+    }
+    if op == "exec_false" {
+        return JsVal.of_bool(false)
+    }
+    if op == "loader_create" {
+        var opts = t_arg(args, 0)
+        var nm = t_gp(opts, "name").as_str()
+        var idx = t_gp(st.share(), "mounted").arr_len()
+        var id = "e" + js_number_to_string(idx.to(f64))
+        t_gp(st.share(), "mounted").arr_push(JsVal.of_str(nm))
+        var fiber = JsVal.of_object()
+        fiber.set_str("dispose", register_js_function("fdisp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "inc_disp", st: st.share() }))
+        var entry = JsVal.of_object()
+        entry.set_str("fiber", fiber)
+        t_gp(st, "store").set_str(id.clone(), entry)
+        return JsVal.of_str(id)
+    }
+    if op == "loader_resolve" {
+        var id = t_arg(args, 0).as_str()
+        return t_gp(t_gp(st, "store"), id)
+    }
+    if op == "loader_remove" {
+        var id = t_arg(args, 0).as_str()
+        t_gp(st, "removed").arr_push(JsVal.of_str(id))
+        return JsVal.of_undefined()
+    }
+    if op == "inc_disp" {
+        st.set_str("disposed", JsVal.of_int(t_gp(st.share(), "disposed").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type FakeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return fake_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FakeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_facts(bind_host Str, remote bool, plat Str, ssh bool, display Str, wayland Str, linux_chooser bool) JsVal {
+    var env = JsVal.of_object()
+    if display != "__UNDEF__" { env.set_str("DISPLAY", JsVal.of_str(display)) }
+    if wayland != "__UNDEF__" { env.set_str("WAYLAND_DISPLAY", JsVal.of_str(wayland)) }
+    var f = JsVal.of_object()
+    f.set_str("bindHost", JsVal.of_str(bind_host))
+    f.set_str("allowsRemoteAuthorities", JsVal.of_bool(remote))
+    f.set_str("platform", JsVal.of_str(plat))
+    f.set_str("ssh", JsVal.of_bool(ssh))
+    f.set_str("env", env)
+    f.set_str("linuxChooser", JsVal.of_bool(linux_chooser))
+    return f
+}
+
+fn case_1_resolve_matrix() {
+    var r_win = resolve_directory_picker_backend(make_facts("127.0.0.1", false, "win32", false, "__UNDEF__", "__UNDEF__", false))
+    var r_mac = resolve_directory_picker_backend(make_facts("::1", false, "darwin", false, "__UNDEF__", "__UNDEF__", false))
+    var r_nonloop = resolve_directory_picker_backend(make_facts("0.0.0.0", false, "win32", false, "__UNDEF__", "__UNDEF__", false))
+    var r_remote = resolve_directory_picker_backend(make_facts("127.0.0.1", true, "darwin", false, "__UNDEF__", "__UNDEF__", false))
+    var r_ssh = resolve_directory_picker_backend(make_facts("127.0.0.1", false, "darwin", true, "__UNDEF__", "__UNDEF__", false))
+    var r_linux_ok = resolve_directory_picker_backend(make_facts("127.0.0.1", false, "linux", false, ":0", "__UNDEF__", true))
+    var r_linux_blank = resolve_directory_picker_backend(make_facts("127.0.0.1", false, "linux", false, "", "", true))
+    var r_linux_nobin = resolve_directory_picker_backend(make_facts("127.0.0.1", false, "linux", false, ":0", "__UNDEF__", false))
+    var r_freebsd = resolve_directory_picker_backend(make_facts("127.0.0.1", false, "freebsd", false, ":0", "__UNDEF__", true))
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_resolve_matrix"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("resolve_matrix"))
+    tr.set_str("win", JsVal.of_str(r_win))
+    tr.set_str("mac", JsVal.of_str(r_mac))
+    tr.set_str("nonloop", JsVal.of_str(r_nonloop))
+    tr.set_str("remote", JsVal.of_str(r_remote))
+    tr.set_str("ssh", JsVal.of_str(r_ssh))
+    tr.set_str("linuxOk", JsVal.of_str(r_linux_ok))
+    tr.set_str("linuxBlank", JsVal.of_str(r_linux_blank))
+    tr.set_str("linuxNoBin", JsVal.of_str(r_linux_nobin))
+    tr.set_str("freebsd", JsVal.of_str(r_freebsd))
+    t_trace(tr)
+    t_pass("case_1_resolve_matrix")
+}
+
+fn case_2_linux_chooser_probe() {
+    var ez = register_js_function("ez", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "exec_zenity", st: JsVal.of_object() })
+    var ef = register_js_function("ef", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "exec_false", st: JsVal.of_object() })
+    var found = has_linux_chooser_binary(JsVal.of_str(":/opt/bin::/usr/bin"), ":", "/", ez)
+    var missing = has_linux_chooser_binary(JsVal.of_str("/opt/bin:/usr/bin"), ":", "/", ef)
+    var absent = has_linux_chooser_binary(JsVal.of_undefined(), ":", "/", ef)
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_linux_chooser_probe"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("linux_chooser_probe"))
+    tr.set_str("found", JsVal.of_bool(found))
+    tr.set_str("missing", JsVal.of_bool(missing))
+    tr.set_str("absent", JsVal.of_bool(absent))
+    t_trace(tr)
+    t_pass("case_2_linux_chooser_probe")
+}
+
+fn case_3_mount_and_constants() {
+    var st = JsVal.of_object()
+    var store = JsVal.of_object()
+    st.set_str("mounted", JsVal.of_array())
+    st.set_str("removed", JsVal.of_array())
+    st.set_str("store", store.share())
+    st.set_str("disposed", JsVal.of_int(0))
+
+    var ws = JsVal.of_object()
+    ws.set_str("host", JsVal.of_str("127.0.0.1"))
+    var conn = JsVal.of_object()
+    conn.set_str("allowsRemoteAuthorities", JsVal.of_bool(false))
+    var loader = JsVal.of_object()
+    loader.set_str("store", store)
+    loader.set_str("create", register_js_function("lc", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "loader_create", st: st.share() }))
+    loader.set_str("resolve", register_js_function("lr", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "loader_resolve", st: st.share() }))
+    loader.set_str("remove", register_js_function("lrm", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "loader_remove", st: st.share() }))
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("webServer", ws)
+    ctx.set_str("connection", conn)
+    ctx.set_str("loader", loader)
+
+    var host = JsVal.of_object()
+    host.set_str("platform", JsVal.of_str("win32"))
+    host.set_str("delimiter", JsVal.of_str(";"))
+    host.set_str("sep", JsVal.of_str("\\"))
+    host.set_str("env", JsVal.of_object())
+    host.set_str("canExecute", register_js_function("ce", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "exec_false", st: st.share() }))
+
+    var disp = apply_plugin(ctx, host)
+    var _d1 = t_call_0(disp.share(), JsVal.of_undefined())
+    var _d2 = t_call_0(disp, JsVal.of_undefined())
+    var inj = inject_services()
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_mount_and_constants"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("mount_and_constants"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("injectCount", JsVal.of_int(inj.len()))
+    tr.set_str("backendNative", JsVal.of_str(BACKEND_NATIVE))
+    tr.set_str("backendBrowse", JsVal.of_str(BACKEND_BROWSE))
+    tr.set_str("surfaceNative", JsVal.of_str(SURFACE_NATIVE))
+    tr.set_str("surfaceBrowse", JsVal.of_str(SURFACE_BROWSE))
+    tr.set_str("mounted", t_gp(st.share(), "mounted"))
+    tr.set_str("removed", t_gp(st, "removed"))
+    t_trace(tr)
+    t_pass("case_3_mount_and_constants")
+}
+
+fn main() {
+    case_1_resolve_matrix()
+    case_2_linux_chooser_probe()
+    case_3_mount_and_constants()
+    print("ALL_SPEC_PASS|3")
+}

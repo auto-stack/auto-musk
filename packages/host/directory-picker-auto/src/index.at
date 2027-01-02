@@ -1,0 +1,183 @@
+// Pure Auto `@deepseek-ai/dsh-host-directory-picker-auto` mirrored from
+// `packages/host/directory-picker-auto/src/index.ts`
+// (blob 5f324158b45636b84ebaf839b4634e5844450e58) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use launch_environment.index.dsh_launch_environment_key
+use launch_environment.index.launched_through_ssh
+pub use probe.has_linux_chooser_binary
+pub use resolve.KIND_BROWSE
+pub use resolve.KIND_NATIVE
+pub use resolve.resolve_directory_picker_backend
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+pub const PLUGIN_NAME Str = "directory-picker-auto"
+pub const BACKEND_NATIVE Str = "@deepseek-ai/dsh-host-directory-picker-native"
+pub const BACKEND_BROWSE Str = "@deepseek-ai/dsh-host-directory-picker-browse"
+pub const SURFACE_NATIVE Str = "@deepseek-ai/dsh-client-ui-directory-picker-native"
+pub const SURFACE_BROWSE Str = "@deepseek-ai/dsh-client-ui-directory-picker-browse"
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("webServer")
+    out.push("connection")
+    out.push("loader")
+    return out
+}
+
+pub fn backend_package_for(kind Str) Str {
+    if kind == KIND_NATIVE { return BACKEND_NATIVE }
+    return BACKEND_BROWSE
+}
+
+pub fn surface_package_for(kind Str) Str {
+    if kind == KIND_NATIVE { return SURFACE_NATIVE }
+    return SURFACE_BROWSE
+}
+
+fn dpa_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return obj.get_str(key)
+}
+
+fn dpa_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn dpa_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn dpa_unmount_all(loader JsVal, ids JsVal) {
+    var i = ids.arr_len() - 1
+    while i >= 0 {
+        var id = ids.arr_get(i)
+        var id_s = id.as_str()
+        var store = dpa_gp(loader.share(), "store")
+        var entry = dpa_gp(store, id_s.clone())
+        if entry.tag() == TAG_OBJECT {
+            var fiber = dpa_gp(entry, "fiber")
+            var dfn = dpa_gp(fiber.share(), "dispose")
+            if dfn.tag() == TAG_FUNC {
+                var _d = dpa_call_0(dfn, fiber)
+            }
+            var rem_fn = dpa_gp(loader.share(), "remove")
+            if rem_fn.tag() == TAG_FUNC {
+                var _r = dpa_call_1(rem_fn, loader.share(), JsVal.of_str(id_s))
+            }
+        }
+        i = i - 1
+    }
+}
+
+fn dpa_dispatch(op Str, st JsVal, _args List<JsVal>) JsVal {
+    if op == "dispose" {
+        var unloaded = dpa_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var loader = dpa_gp(st.share(), "loader")
+        var ids = dpa_gp(st.share(), "ids")
+        st.set_str("ids", JsVal.of_array())
+        dpa_unmount_all(loader, ids)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type DpaCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return dpa_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DpaCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Resolve the directory-picker backend once from `host` facts and mount its
+/// `[backend, surface]` Loader entries. Returns an idempotent manual `dispose()`.
+pub fn apply_plugin(ctx_js JsVal, host JsVal) JsVal {
+    var ws = dpa_gp(ctx_js.share(), "webServer")
+    var conn = dpa_gp(ctx_js.share(), "connection")
+    var loader = dpa_gp(ctx_js.share(), "loader")
+    var env = dpa_gp(host.share(), "env")
+    var delim = dpa_gp(host.share(), "delimiter").as_str()
+    var sep = dpa_gp(host.share(), "sep").as_str()
+    var can_exec = dpa_gp(host.share(), "canExecute")
+    var launch_env = dpa_gp(ctx_js, dsh_launch_environment_key())
+    if launch_env.tag() != TAG_OBJECT { launch_env = dpa_gp(host.share(), "launchEnvironment") }
+
+    var facts = JsVal.of_object()
+    facts.set_str("bindHost", dpa_gp(ws, "host"))
+    facts.set_str("allowsRemoteAuthorities", dpa_gp(conn, "allowsRemoteAuthorities"))
+    facts.set_str("platform", dpa_gp(host, "platform"))
+    var ssh_val = false
+    if launch_env.tag() == TAG_OBJECT {
+        ssh_val = launched_through_ssh(launch_env)
+    }
+    facts.set_str("ssh", JsVal.of_bool(ssh_val))
+    facts.set_str("env", env.share())
+    facts.set_str("linuxChooser", JsVal.of_bool(has_linux_chooser_binary(dpa_gp(env, "PATH"), delim, sep, can_exec)))
+
+    var backend = resolve_directory_picker_backend(facts)
+    var pkg_names = List<Str>.new()
+    pkg_names.push(backend_package_for(backend.clone()))
+    pkg_names.push(surface_package_for(backend))
+
+    var ids = JsVal.of_array()
+    var create_fn = dpa_gp(loader.share(), "create")
+    var resolve_fn = dpa_gp(loader.share(), "resolve")
+    var pi = 0
+    while pi < pkg_names.len() {
+        var pname = pkg_names.get(pi).clone()
+        var opts = JsVal.of_object()
+        opts.set_str("name", JsVal.of_str(pname.clone()))
+        var caught = ""
+        var id_v = JsVal.of_undefined()
+        try {
+            id_v = dpa_call_1(create_fn.share(), loader.share(), opts)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            dpa_unmount_all(loader, ids)
+            throw_js_val(take_thrown_val(caught))
+            return JsVal.of_undefined()
+        }
+        ids.arr_push(id_v.share())
+        var entry = dpa_call_1(resolve_fn.share(), loader.share(), id_v)
+        var fiber = dpa_gp(entry, "fiber")
+        if fiber.tag() != TAG_OBJECT {
+            dpa_unmount_all(loader, ids)
+            var err = JsVal.of_object()
+            err.set_str("name", JsVal.of_str("Error"))
+            err.set_str("message", JsVal.of_str("directory-picker-auto: failed to load " + pname))
+            throw_js_val(err)
+            return JsVal.of_undefined()
+        }
+        pi = pi + 1
+    }
+
+    var st = JsVal.of_object()
+    st.set_str("loader", loader)
+    st.set_str("ids", ids)
+    st.set_str("unloaded", JsVal.of_bool(false))
+    return register_js_function("dpa_dispose", FN_REGULAR, false, JsVal.of_undefined(), DpaCb { op: "dispose", st: st })
+}
