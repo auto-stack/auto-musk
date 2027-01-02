@@ -116,10 +116,10 @@ class Plan271TmuxContextTest(unittest.TestCase):
                 "if pane_id.len() == 999 { return JsVal.of_undefined() }",
             ),
             (
-                "wrong_step_guard",
+                "wrong_exit_code_guard",
                 "packages/context/tmux-context/src/index.at",
-                "if tc_as_f64(step) != 1.0d { return decision }",
-                "if tc_as_f64(step) != 2.0d { return decision }",
+                "if tc_as_f64(exit_code) != 0.0d { return decision }",
+                "if tc_as_f64(exit_code) == 999.0d { return decision }",
             ),
         ]
 
