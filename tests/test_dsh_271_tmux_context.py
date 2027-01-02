@@ -110,10 +110,10 @@ class Plan271TmuxContextTest(unittest.TestCase):
                 'pub const READING_PREFIX Str = "tmux loc (turn "',
             ),
             (
-                "wrong_field_count",
+                "wrong_empty_pane_check",
                 "packages/context/tmux-context/src/index.at",
-                "pub const FIELD_COUNT int = 8",
-                "pub const FIELD_COUNT int = 7",
+                "if pane_id.len() == 0 { return JsVal.of_undefined() }",
+                "if pane_id.len() == 999 { return JsVal.of_undefined() }",
             ),
             (
                 "wrong_step_guard",
