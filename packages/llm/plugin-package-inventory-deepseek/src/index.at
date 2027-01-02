@@ -1,0 +1,527 @@
+// Pure Auto `@deepseek-ai/dsh-plugin-package-inventory-deepseek` mirrored from
+// `packages/llm/plugin-package-inventory-deepseek/src/index.ts`
+// (blob 3f08bd00cfb5b0c8292f934bca9e4239455a0e47) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:fs` / `node:module` manifest lookup is abstracted via a `host` object
+// passed to `apply_plugin(ctx, config, host)` (with `readFileSync`, `resolvePackage`,
+// `nearestManifest`).
+
+use brand.index.brand_string
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_boolean
+use schemastery.index.schema_object
+use types.EXTENSION_KEY
+use types.make_inventory_extension
+use types.make_package_identity
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const FIBER_ACTIVE int = 2
+
+pub const PLUGIN_NAME Str = "plugin-package-inventory-deepseek"
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("agents")
+    out.push("deepseekLlmApiExtensions")
+    out.push("loader")
+    return out
+}
+
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("enabled", schema_boolean().default_val(JsVal.of_bool(true)).raw)
+    return schema_object(dict)
+}
+
+fn ppi_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return obj.get_str(key)
+}
+
+fn ppi_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn ppi_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn ppi_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn ppi_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn ppi_call_3(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn ppi_contains_char(s Str, cp int) bool {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == cp { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn ppi_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() { return false }
+    var i = 0
+    while i < prefix.len() {
+        if s.char_at(i) != prefix.char_at(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn ppi_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160
+}
+
+fn ppi_trim(s Str) Str {
+    var n = s.len()
+    var st = 0
+    while st < n && ppi_is_ws(s.char_at(st).to_codepoint()) { st = st + 1 }
+    var en = n
+    while en > st && ppi_is_ws(s.char_at(en - 1).to_codepoint()) { en = en - 1 }
+    return s.sub(st, en)
+}
+
+fn ppi_is_abs(p Str) bool {
+    if p.len() == 0 { return false }
+    var c0 = p.char_at(0).to_codepoint()
+    if c0 == 47 || c0 == 92 { return true }
+    if p.len() >= 3 && p.char_at(1).to_codepoint() == 58 {
+        var c2 = p.char_at(2).to_codepoint()
+        return c2 == 47 || c2 == 92
+    }
+    return false
+}
+
+/// Parse a bare package or package-subpath specifier into its package name.
+pub fn bare_package_name(specifier Str) JsVal {
+    if specifier.len() == 0 { return JsVal.of_str("") }
+    if ppi_starts_with(specifier.clone(), ".") { return JsVal.of_undefined() }
+    if ppi_contains_char(specifier.clone(), 58) { return JsVal.of_undefined() }
+    if ppi_is_abs(specifier.clone()) { return JsVal.of_undefined() }
+    var slash1 = -1
+    var i = 0
+    while i < specifier.len() {
+        if specifier.char_at(i).to_codepoint() == 47 {
+            slash1 = i
+            break
+        }
+        i = i + 1
+    }
+    var first = specifier.clone()
+    var second = ""
+    if slash1 >= 0 {
+        first = specifier.sub(0, slash1)
+        var slash2 = -1
+        var j = slash1 + 1
+        while j < specifier.len() {
+            if specifier.char_at(j).to_codepoint() == 47 {
+                slash2 = j
+                break
+            }
+            j = j + 1
+        }
+        if slash2 >= 0 {
+            second = specifier.sub(slash1 + 1, slash2)
+        } else {
+            second = specifier.sub(slash1 + 1, specifier.len())
+        }
+    }
+    if ppi_starts_with(first.clone(), "@") {
+        return JsVal.of_str(first + "/" + second)
+    }
+    return JsVal.of_str(first)
+}
+
+/// Deterministic codepoint order independent of ICU data and locale.
+pub fn compare_wire_text(left Str, right Str) int {
+    var ll = left.len()
+    var rl = right.len()
+    var lim = ll
+    if rl < lim { lim = rl }
+    var i = 0
+    while i < lim {
+        var lc = left.char_at(i).to_codepoint()
+        var rc = right.char_at(i).to_codepoint()
+        if lc < rc { return -1 }
+        if lc > rc { return 1 }
+        i = i + 1
+    }
+    if ll < rl { return -1 }
+    if ll > rl { return 1 }
+    return 0
+}
+
+fn ppi_identity_from_manifest(manifest_path Str, read_fn JsVal) JsVal {
+    var raw = ""
+    var rc = ""
+    try {
+        var rv = ppi_call_1(read_fn, JsVal.of_undefined(), JsVal.of_str(manifest_path))
+        if rv.tag() == TAG_STR { raw = rv.as_str() }
+    } catch m {
+        rc = m
+    }
+    if rc != "" {
+        throw_js_val(take_thrown_val(rc))
+        return JsVal.of_undefined()
+    }
+    var parsed = JsVal.of_undefined()
+    var pc = ""
+    try {
+        parsed = js_json_parse(raw)
+    } catch m {
+        pc = m
+    }
+    if pc != "" {
+        throw_js_val(take_thrown_val(pc))
+        return JsVal.of_undefined()
+    }
+    if parsed.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var nm_v = ppi_gp(parsed.share(), "name")
+    if nm_v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var nm = nm_v.as_str()
+    if ppi_trim(nm.clone()).len() == 0 { return JsVal.of_undefined() }
+    var ver_v = ppi_gp(parsed, "version")
+    if ver_v.tag() == TAG_STR {
+        var ver = ver_v.as_str()
+        if ppi_trim(ver.clone()).len() > 0 {
+            return make_package_identity(nm, true, ver)
+        }
+    }
+    return make_package_identity(nm, false, "")
+}
+
+fn ppi_active_entries(tree JsVal) JsVal {
+    var out = JsVal.of_array()
+    var entries_fn = ppi_gp(tree.share(), "entries")
+    if entries_fn.tag() != TAG_FUNC { return out }
+    var list = ppi_call_0(entries_fn, tree)
+    if list.tag() != TAG_ARRAY { return out }
+    var i = 0
+    while i < list.arr_len() {
+        var entry = list.arr_get(i)
+        var opts = ppi_gp(entry.share(), "options")
+        var grp = ppi_gp(opts.share(), "group")
+        var dis = ppi_gp(opts.share(), "disabled")
+        var fiber = ppi_gp(entry.share(), "fiber")
+        var fstate = ppi_gp(fiber, "state")
+        var is_grp = grp.tag() == TAG_BOOL && grp.as_bool()
+        var is_dis = dis.tag() == TAG_BOOL && dis.as_bool()
+        var is_active = fstate.tag() == TAG_INT && fstate.as_int() == FIBER_ACTIVE
+        if !is_grp && !is_dis && is_active {
+            var ae = JsVal.of_object()
+            ae.set_str("moduleName", ppi_gp(opts, "name"))
+            var parent = ppi_gp(entry, "parent")
+            var ptree = ppi_gp(parent, "tree")
+            var pctx = ppi_gp(ptree, "ctx")
+            var base_url = ppi_gp(pctx, "baseUrl")
+            if base_url.tag() != TAG_UNDEF {
+                ae.set_str("baseUrl", base_url)
+            }
+            out.arr_push(ae)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ppi_sort_identities(arr JsVal) JsVal {
+    var n = arr.arr_len()
+    var i = 1
+    while i < n {
+        var cur = arr.arr_get(i)
+        var cur_name = ppi_gp(cur.share(), "name").as_str()
+        var cur_ver = ""
+        var cv = ppi_gp(cur.share(), "version")
+        if cv.tag() == TAG_STR { cur_ver = cv.as_str() }
+        var j = i - 1
+        while j >= 0 {
+            var prev = arr.arr_get(j)
+            var pn = ppi_gp(prev.share(), "name").as_str()
+            var pv = ""
+            var pvv = ppi_gp(prev.share(), "version")
+            if pvv.tag() == TAG_STR { pv = pvv.as_str() }
+            var cmp = compare_wire_text(pn, cur_name.clone())
+            if cmp == 0 { cmp = compare_wire_text(pv, cur_ver.clone()) }
+            if cmp > 0 {
+                arr.arr_set(j + 1, prev)
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        arr.arr_set(j + 1, cur)
+        i = i + 1
+    }
+    return arr
+}
+
+fn ppi_contains_str(arr JsVal, val Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var x = arr.arr_get(i)
+        if x.tag() == TAG_STR && x.as_str() == val { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn ppi_resolve_entry(st JsVal, entry JsVal) JsVal {
+    var mod_name = ppi_gp(entry.share(), "moduleName").as_str()
+    var host_base = ppi_gp(st.share(), "hostBaseUrl").as_str()
+    var tree_base_v = ppi_gp(entry.share(), "baseUrl")
+    var tree_base = host_base.clone()
+    if tree_base_v.tag() == TAG_STR { tree_base = tree_base_v.as_str() }
+    var bare_base_v = ppi_gp(entry, "bareBaseUrl")
+    var bare_base = tree_base.clone()
+    if bare_base_v.tag() == TAG_STR { bare_base = bare_base_v.as_str() }
+
+    var cache_key = bare_base + "|" + tree_base.clone() + "|" + host_base + "|" + mod_name.clone()
+    var cache = ppi_gp(st.share(), "cache")
+    var cached = ppi_gp(cache.share(), cache_key.clone())
+    if cached.tag() != TAG_UNDEF {
+        if cached.tag() == 1 { return JsVal.of_undefined() }
+        return cached
+    }
+
+    var host = ppi_gp(st.share(), "host")
+    var manifest_v = JsVal.of_undefined()
+    var pkg_name_v = bare_package_name(mod_name.clone())
+    if pkg_name_v.tag() == TAG_STR {
+        var pkg_name = pkg_name_v.as_str()
+        var resolve_pkg = ppi_gp(host.share(), "resolvePackage")
+        if resolve_pkg.tag() == TAG_FUNC {
+            manifest_v = ppi_call_2(resolve_pkg, host.share(), JsVal.of_str(pkg_name.clone()), JsVal.of_str(tree_base.clone()))
+        }
+        if manifest_v.tag() != TAG_STR {
+            var err = JsVal.of_object()
+            err.set_str("name", JsVal.of_str("Error"))
+            err.set_str("message", JsVal.of_str("plugin-package-inventory-deepseek: cannot resolve active package " + js_json_stringify(JsVal.of_str(pkg_name))))
+            throw_js_val(err)
+            return JsVal.of_undefined()
+        }
+    } else if !ppi_starts_with(mod_name.clone(), "cordis:") {
+        var nearest_fn = ppi_gp(host.share(), "nearestManifest")
+        if nearest_fn.tag() == TAG_FUNC {
+            manifest_v = ppi_call_2(nearest_fn, host.share(), JsVal.of_str(mod_name), JsVal.of_str(tree_base))
+        }
+    }
+
+    var identity = JsVal.of_undefined()
+    if manifest_v.tag() == TAG_STR {
+        var read_fn = ppi_gp(host, "readFileSync")
+        var rc = ""
+        try {
+            identity = ppi_identity_from_manifest(manifest_v.as_str(), read_fn)
+        } catch m {
+            rc = m
+        }
+        if rc != "" {
+            throw_js_val(take_thrown_val(rc))
+            return JsVal.of_undefined()
+        }
+    }
+    if identity.tag() == TAG_UNDEF {
+        cache.set_str(cache_key, JsVal.of_null())
+    } else {
+        cache.set_str(cache_key, identity.share())
+    }
+    return identity
+}
+
+fn ppi_collect_packages(st JsVal, session_id JsVal) JsVal {
+    var ctx_js = ppi_gp(st.share(), "ctx")
+    var loader = ppi_gp(ctx_js.share(), "loader")
+    var entries = ppi_active_entries(loader)
+
+    var get_fn = ppi_gp(ctx_js.share(), "get")
+    var presets = JsVal.of_undefined()
+    if get_fn.tag() == TAG_FUNC {
+        presets = ppi_call_1(get_fn, ctx_js.share(), JsVal.of_str("agentPresets"))
+    }
+    if session_id.tag() == TAG_STR && presets.tag() == TAG_OBJECT {
+        var agents = ppi_gp(ctx_js.share(), "agents")
+        var branded = brand_string(session_id.as_str())
+        var agent = ppi_call_1(ppi_gp(agents.share(), "get"), agents, JsVal.of_str(branded))
+        if agent.tag() == TAG_OBJECT {
+            var comps = ppi_call_1(ppi_gp(presets.share(), "inspectCompositions"), presets, ppi_gp(agent, "ctx"))
+            if comps.tag() == TAG_ARRAY {
+                var ci = 0
+                while ci < comps.arr_len() {
+                    var mods = ppi_gp(comps.arr_get(ci), "modules")
+                    if mods.tag() == TAG_ARRAY {
+                        var mi = 0
+                        while mi < mods.arr_len() {
+                            var m = mods.arr_get(mi)
+                            var ae = JsVal.of_object()
+                            ae.set_str("moduleName", ppi_gp(m.share(), "moduleName"))
+                            var bu = ppi_gp(m.share(), "baseUrl")
+                            if bu.tag() != TAG_UNDEF { ae.set_str("baseUrl", bu) }
+                            var uhb = ppi_gp(m, "useHostBase")
+                            if uhb.tag() == TAG_BOOL && uhb.as_bool() {
+                                ae.set_str("bareBaseUrl", ppi_gp(st.share(), "hostBaseUrl"))
+                            }
+                            entries.arr_push(ae)
+                            mi = mi + 1
+                        }
+                    }
+                    ci = ci + 1
+                }
+            }
+        }
+    }
+
+    var unique = JsVal.of_object()
+    var keys = JsVal.of_array()
+    var unreadable = ppi_gp(st.share(), "unreadable")
+    var ei = 0
+    while ei < entries.arr_len() {
+        var ent = entries.arr_get(ei)
+        var mod_name = ppi_gp(ent.share(), "moduleName").as_str()
+        var identity = JsVal.of_undefined()
+        var caught = ""
+        try {
+            identity = ppi_resolve_entry(st.share(), ent)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            var err = take_thrown_val(caught)
+            if !ppi_contains_str(unreadable.share(), mod_name.clone()) {
+                unreadable.arr_push(JsVal.of_str(mod_name.clone()))
+                var logger = ppi_gp(ctx_js.share(), "logger")
+                var warn = ppi_gp(logger.share(), "warn")
+                if warn.tag() == TAG_FUNC {
+                    var _w = ppi_call_3(
+                        warn,
+                        logger,
+                        JsVal.of_str("plugin-package-inventory-deepseek: omitting unreadable package identity for %s: %o"),
+                        JsVal.of_str(mod_name),
+                        err,
+                    )
+                }
+            }
+        } else if identity.tag() == TAG_OBJECT {
+            var nm = ppi_gp(identity.share(), "name").as_str()
+            var ver = ""
+            var vv = ppi_gp(identity.share(), "version")
+            if vv.tag() == TAG_STR { ver = vv.as_str() }
+            var ukey = nm + "\u0000" + ver
+            if ppi_gp(unique.share(), ukey.clone()).tag() == TAG_UNDEF {
+                keys.arr_push(JsVal.of_str(ukey.clone()))
+            }
+            unique.set_str(ukey, identity)
+        }
+        ei = ei + 1
+    }
+
+    var out = JsVal.of_array()
+    var ki = 0
+    while ki < keys.arr_len() {
+        var k = keys.arr_get(ki).as_str()
+        out.arr_push(ppi_gp(unique.share(), k))
+        ki = ki + 1
+    }
+    return ppi_sort_identities(out)
+}
+
+fn ppi_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "prepare" {
+        var unloaded = ppi_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        var req = ppi_arg(args, 0)
+        var sid = ppi_gp(req, "sessionId")
+        var pkgs = ppi_collect_packages(st, sid)
+        var out = JsVal.of_object()
+        out.set_str("value", make_inventory_extension(pkgs))
+        return out
+    }
+    if op == "dispose" {
+        var unloaded = ppi_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var disp = ppi_gp(st.share(), "ext_disposer")
+        st.set_str("ext_disposer", JsVal.of_undefined())
+        if disp.tag() == TAG_FUNC {
+            var _d = ppi_call_0(disp, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type PpiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return ppi_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PpiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Register the `dsh_plugin_packages` DeepSeek LLM API extension when enabled.
+/// Returns an idempotent manual `dispose()` callback.
+pub fn apply_plugin(ctx_js JsVal, config JsVal, host JsVal) JsVal {
+    var enabled = ppi_gp(config, "enabled")
+    if enabled.tag() == TAG_BOOL && !enabled.as_bool() {
+        var noop_st = JsVal.of_object()
+        noop_st.set_str("unloaded", JsVal.of_bool(true))
+        return register_js_function("ppi_noop", FN_REGULAR, false, JsVal.of_undefined(), PpiCb { op: "dispose", st: noop_st })
+    }
+    var host_base = ppi_gp(ctx_js.share(), "baseUrl")
+    var host_base_s = "file:///host/"
+    if host_base.tag() == TAG_STR { host_base_s = host_base.as_str() }
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("host", host)
+    st.set_str("hostBaseUrl", JsVal.of_str(host_base_s))
+    st.set_str("cache", JsVal.of_object())
+    st.set_str("unreadable", JsVal.of_array())
+    st.set_str("unloaded", JsVal.of_bool(false))
+
+    var ext_reg = ppi_gp(ctx_js, "deepseekLlmApiExtensions")
+    var contributor = JsVal.of_object()
+    contributor.set_str("prepare", register_js_function("prepare", FN_REGULAR, false, JsVal.of_undefined(), PpiCb { op: "prepare", st: st.share() }))
+    var disp = ppi_call_2(ppi_gp(ext_reg.share(), "register"), ext_reg, JsVal.of_str(EXTENSION_KEY), contributor)
+    st.set_str("ext_disposer", disp)
+    return register_js_function("ppi_dispose", FN_REGULAR, false, JsVal.of_undefined(), PpiCb { op: "dispose", st: st })
+}

@@ -1,0 +1,229 @@
+// Differential Auto test for PLAN-274 (`@deepseek-ai/dsh-plugin-package-inventory-deepseek`).
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use dsh_plugin_package_inventory_deepseek.index.PLUGIN_NAME
+use dsh_plugin_package_inventory_deepseek.index.apply_plugin
+use dsh_plugin_package_inventory_deepseek.index.bare_package_name
+use dsh_plugin_package_inventory_deepseek.index.inject_services
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+const TAG_STR int = 4
+const FIBER_ACTIVE int = 2
+const FIBER_PENDING int = 0
+
+fn t_gp(obj JsVal, key Str) JsVal { return obj.get_str(key) }
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn t_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn fake_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "ext_reg" {
+        st.set_str("extKey", t_arg(args, 0))
+        st.set_str("contributor", t_arg(args, 1))
+        return register_js_function("edisp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "inc_disp", st: st })
+    }
+    if op == "inc_disp" {
+        st.set_str("disposed", JsVal.of_int(t_gp(st.share(), "disposed").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "entries" {
+        return t_gp(st, "entries")
+    }
+    if op == "warn" {
+        st.set_str("warnCount", JsVal.of_int(t_gp(st.share(), "warnCount").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "get_svc" {
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_pkg" {
+        var name = t_arg(args, 0).as_str()
+        if name == "@scope/pkg-a" { return JsVal.of_str("/root/a/package.json") }
+        if name == "pkg-b" { return JsVal.of_str("/root/b/package.json") }
+        if name == "pkg-bad" { return JsVal.of_str("/root/bad/package.json") }
+        if name == "pkg-nover" { return JsVal.of_str("/root/nover/package.json") }
+        return JsVal.of_undefined()
+    }
+    if op == "nearest" {
+        var mod_n = t_arg(args, 0).as_str()
+        if mod_n == "./loose.js" { return JsVal.of_str("/root/loose/package.json") }
+        return JsVal.of_undefined()
+    }
+    if op == "read_file" {
+        var p = t_arg(args, 0).as_str()
+        if p == "/root/a/package.json" { return JsVal.of_str("{\"name\":\"@scope/pkg-a\",\"version\":\"1.0.0\"}") }
+        if p == "/root/b/package.json" { return JsVal.of_str("{\"name\":\"pkg-b\",\"version\":\"2.0.0\"}") }
+        if p == "/root/nover/package.json" { return JsVal.of_str("{\"name\":\"pkg-nover\",\"version\":\"  \"}") }
+        if p == "/root/loose/package.json" { return JsVal.of_str("{\"type\":\"module\"}") }
+        if p == "/root/bad/package.json" {
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("invalid json"))
+            throw_js_val(err)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_str("{}")
+    }
+    return JsVal.of_undefined()
+}
+
+type FakeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return fake_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FakeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_entry(name Str, state int, disabled bool, is_group bool) JsVal {
+    var opts = JsVal.of_object()
+    opts.set_str("name", JsVal.of_str(name))
+    opts.set_str("disabled", JsVal.of_bool(disabled))
+    opts.set_str("group", JsVal.of_bool(is_group))
+    var fiber = JsVal.of_object()
+    fiber.set_str("state", JsVal.of_int(state))
+    var pctx = JsVal.of_object()
+    pctx.set_str("baseUrl", JsVal.of_str("file:///root/"))
+    var ptree = JsVal.of_object()
+    ptree.set_str("ctx", pctx)
+    var parent = JsVal.of_object()
+    parent.set_str("tree", ptree)
+    var e = JsVal.of_object()
+    e.set_str("options", opts)
+    e.set_str("fiber", fiber)
+    e.set_str("parent", parent)
+    return e
+}
+
+fn make_harness(enabled bool, entries JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("entries", entries)
+    st.set_str("warnCount", JsVal.of_int(0))
+    st.set_str("disposed", JsVal.of_int(0))
+
+    var ext_reg = JsVal.of_object()
+    ext_reg.set_str("register", register_js_function("reg", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "ext_reg", st: st.share() }))
+    var loader = JsVal.of_object()
+    loader.set_str("entries", register_js_function("ent", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "entries", st: st.share() }))
+    var logger = JsVal.of_object()
+    logger.set_str("warn", register_js_function("warn", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "warn", st: st.share() }))
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("baseUrl", JsVal.of_str("file:///root/"))
+    ctx.set_str("deepseekLlmApiExtensions", ext_reg)
+    ctx.set_str("loader", loader)
+    ctx.set_str("logger", logger)
+    ctx.set_str("get", register_js_function("get", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "get_svc", st: st.share() }))
+
+    var host = JsVal.of_object()
+    host.set_str("resolvePackage", register_js_function("rp", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "resolve_pkg", st: st.share() }))
+    host.set_str("nearestManifest", register_js_function("nm", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "nearest", st: st.share() }))
+    host.set_str("readFileSync", register_js_function("rf", FN_REGULAR, false, JsVal.of_undefined(), FakeCb { op: "read_file", st: st.share() }))
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("enabled", JsVal.of_bool(enabled))
+    var disp = apply_plugin(ctx, cfg, host)
+    st.set_str("disp", disp)
+    return st
+}
+
+fn case_1_collect_sort_and_dedup() {
+    var entries = JsVal.of_array()
+    entries.arr_push(make_entry("pkg-b", FIBER_ACTIVE, false, false))
+    entries.arr_push(make_entry("@scope/pkg-a/sub", FIBER_ACTIVE, false, false))
+    entries.arr_push(make_entry("@scope/pkg-a", FIBER_ACTIVE, false, false))
+    entries.arr_push(make_entry("pkg-nover", FIBER_ACTIVE, false, false))
+    entries.arr_push(make_entry("./loose.js", FIBER_ACTIVE, false, false))
+    entries.arr_push(make_entry("cordis:builtin", FIBER_ACTIVE, false, false))
+    entries.arr_push(make_entry("pkg-b", FIBER_PENDING, false, false))
+    entries.arr_push(make_entry("pkg-bad", FIBER_ACTIVE, false, false))
+
+    var st = make_harness(true, entries)
+    var contrib = t_gp(st.share(), "contributor")
+    var prep = t_gp(contrib.share(), "prepare")
+    var res1 = t_call_1(prep.share(), contrib.share(), JsVal.of_object())
+    var res2 = t_call_1(prep, contrib, JsVal.of_object())
+    var val1 = t_gp(res1, "value")
+    var pkgs = t_gp(val1.share(), "packages")
+    var _d1 = t_call_0(t_gp(st.share(), "disp"), JsVal.of_undefined())
+    var _d2 = t_call_0(t_gp(st.share(), "disp"), JsVal.of_undefined())
+    var inj = inject_services()
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_collect_sort_and_dedup"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("collect_sort_and_dedup"))
+    tr.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    tr.set_str("injectCount", JsVal.of_int(inj.len()))
+    tr.set_str("extKey", t_gp(st.share(), "extKey"))
+    tr.set_str("version", t_gp(val1, "version"))
+    tr.set_str("packages", pkgs)
+    tr.set_str("warnCount", t_gp(st.share(), "warnCount"))
+    tr.set_str("secondCount", JsVal.of_int(t_gp(t_gp(res2, "value"), "packages").arr_len()))
+    if t_gp(st, "disposed").as_int() != 1 {
+        print("ASSERT_FAIL|dispose_not_idempotent")
+    }
+    t_trace(tr)
+    t_pass("case_1_collect_sort_and_dedup")
+}
+
+fn case_2_disabled_skips_register() {
+    var st = make_harness(false, JsVal.of_array())
+    var registered = t_gp(st, "extKey").tag() == TAG_STR
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_disabled_skips_register"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("disabled_skips_register"))
+    tr.set_str("registered", JsVal.of_bool(registered))
+    t_trace(tr)
+    t_pass("case_2_disabled_skips_register")
+}
+
+fn case_3_bare_package_names() {
+    var r1 = bare_package_name("@scope/pkg/subpath")
+    var r2 = bare_package_name("unscoped/sub")
+    var r3 = bare_package_name("./rel.js")
+    var r4 = bare_package_name("cordis:core")
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_bare_package_names"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("bare_package_names"))
+    tr.set_str("scoped", r1)
+    tr.set_str("unscoped", r2)
+    tr.set_str("relIsUndef", JsVal.of_bool(r3.tag() == 0))
+    tr.set_str("colonIsUndef", JsVal.of_bool(r4.tag() == 0))
+    t_trace(tr)
+    t_pass("case_3_bare_package_names")
+}
+
+fn main() {
+    case_1_collect_sort_and_dedup()
+    case_2_disabled_skips_register()
+    case_3_bare_package_names()
+    print("ALL_SPEC_PASS|3")
+}
