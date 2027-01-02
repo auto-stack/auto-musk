@@ -60,7 +60,8 @@ function makeHarness(root: string, enabled: boolean, entries: any[]) {
 function makeEntry(root: string, modName: string, state: number, disabled = false, group = false) {
   const baseUrl = pathToFileURL(join(root, 'index.js')).href
   return {
-    options: { name: modName, disabled, group },
+    options: { name: modName, group },
+    disabled,
     fiber: { state },
     parent: { tree: { ctx: { baseUrl } } },
   }
@@ -75,6 +76,8 @@ function case1(root: string) {
     makeEntry(root, './loose.js', FiberState.ACTIVE),
     makeEntry(root, 'cordis:builtin', FiberState.ACTIVE),
     makeEntry(root, 'pkg-b', FiberState.PENDING),
+    makeEntry(root, 'pkg-disabled', FiberState.ACTIVE, true, false),
+    makeEntry(root, 'pkg-group', FiberState.ACTIVE, false, true),
     makeEntry(root, 'pkg-bad', FiberState.ACTIVE),
   ]
   const st = makeHarness(root, true, entries)
