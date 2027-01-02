@@ -68,14 +68,21 @@ async function main() {
     const foreign = new DatabaseSync(badPath)
     foreign.exec('PRAGMA application_id = 999')
     foreign.close()
+    const origClose = DatabaseSync.prototype.close
+    let closeCalls = 0
+    DatabaseSync.prototype.close = function (this: DatabaseSync) {
+      closeCalls += 1
+      return origClose.call(this)
+    }
     let badErr = ''
-    let badClosed = false
     try {
       await openSearchDatabase(badPath, 'wal')
     } catch (e: any) {
       badErr = String(e?.message ?? e).replace(badPath, '/tmp/bad.db')
-      badClosed = true
+    } finally {
+      DatabaseSync.prototype.close = origClose
     }
+    const badClosed = closeCalls > 0
 
     const extraPath = path.join(dir, 'extra.db')
     const extraDb = new DatabaseSync(extraPath)
