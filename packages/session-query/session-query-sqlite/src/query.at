@@ -1,0 +1,566 @@
+// Pure Auto `@deepseek-ai/dsh-session-query-sqlite/query` mirrored from
+// `packages/session-query/session-query-sqlite/src/query.ts`
+// (blob 5a67653911f449ad82e590283e61b024b5f4a5df) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cosmokit.string.utf16_to_str
+use dsh_session_query.index.materialize_session_event_result_filters
+use dsh_session_query.index.materialize_session_result_filters
+use dsh_session_query.index.session_query_error_create
+use schemastery.index.js_json_stringify
+
+pub const FTS_HIGHLIGHT_START Str = "\u{FDD0}"
+pub const FTS_HIGHLIGHT_END Str = "\u{FDD1}"
+pub const SQLITE_MAX_PAGE_LIMIT f64 = 9007199254740990.0d
+pub const SQLITE_PORTABLE_VARIABLE_LIMIT int = 32766
+pub const SQLITE_FTS5_OUTER_PREDICATE_LIMIT int = 14
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn q_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn q_err(msg Str, code Str) void {
+    throw_js_val(session_query_error_create(msg, code, JsVal.of_undefined()))
+}
+
+fn q_replace_all(s Str, from_s Str, to_s Str) Str {
+    if from_s.len() == 0 { return s }
+    var out = ""
+    var i = 0
+    var n = s.len()
+    var fl = from_s.len()
+    while i < n {
+        if i + fl <= n && s.sub(i, i + fl) == from_s {
+            out = out + to_s
+            i = i + fl
+        } else {
+            out = out + s.sub(i, i + 1)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn q_is_ws_cp(cp int) bool {
+    return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 || cp == 65279
+}
+
+fn q_cp_to_str(cp int) Str {
+    var arr = List<int>.new()
+    arr.push(cp)
+    return utf16_to_str(arr)
+}
+
+fn q_is_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return true }
+    if t == TAG_NEG_ZERO { return true }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f < -9007199254740991.0d || f > 9007199254740991.0d { return false }
+        var iv i64 = f.to(i64)
+        return iv.to(f64) == f
+    }
+    return false
+}
+
+fn q_to_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn q_str_lt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var n = ua.len()
+    if ub.len() < n { n = ub.len() }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca != cb { return ca < cb }
+        i = i + 1
+    }
+    return ua.len() < ub.len()
+}
+
+pub fn assert_portable_binding_count(count int) void {
+    if count > SQLITE_PORTABLE_VARIABLE_LIMIT {
+        q_err("session-search request exceeds SQLite's portable " + SQLITE_PORTABLE_VARIABLE_LIMIT.to(Str) + "-variable limit; reduce filter values", "SESSION_QUERY_INVALID_FILTER")
+    }
+}
+
+pub fn assert_fts5_outer_predicate_count(count int) void {
+    if count > SQLITE_FTS5_OUTER_PREDICATE_LIMIT {
+        q_err("session-search request exceeds the supported SQLite FTS5 outer-predicate budget of " + SQLITE_FTS5_OUTER_PREDICATE_LIMIT.to(Str) + "; reduce filters", "SESSION_QUERY_INVALID_FILTER")
+    }
+}
+
+pub fn sanitize_fts_text(text Str) Str {
+    var s1 = q_replace_all(text, q_cp_to_str(0), "\u{FFFD}")
+    var s2 = q_replace_all(s1, FTS_HIGHLIGHT_START, "\u{FFFD}")
+    return q_replace_all(s2, FTS_HIGHLIGHT_END, "\u{FFFD}")
+}
+
+pub fn quote_fts_data(query Str) Str {
+    return "\"" + q_replace_all(query, "\"", "\"\"") + "\""
+}
+
+fn q_normalize_query(value JsVal) Str {
+    if value.tag() != TAG_STR {
+        q_err("session-search query must be text", "SESSION_QUERY_INVALID_QUERY")
+    }
+    var units = str_to_utf16(value.as_str())
+    var out = ""
+    var in_ws = false
+    var has_content = false
+    var i = 0
+    while i < units.len() {
+        var cp = units.get(i)
+        if q_is_ws_cp(cp) {
+            if has_content { in_ws = true }
+        } else {
+            if in_ws {
+                out = out + " "
+                in_ws = false
+            }
+            if cp == 0 {
+                q_err("session-search query must not contain NUL", "SESSION_QUERY_INVALID_QUERY")
+            }
+            out = out + q_cp_to_str(cp)
+            has_content = true
+        }
+        i = i + 1
+    }
+    if out.len() == 0 {
+        q_err("session-search query must contain non-whitespace text", "SESSION_QUERY_INVALID_QUERY")
+    }
+    return sanitize_fts_text(out)
+}
+
+fn q_materialize_cursor(cursor JsVal) JsVal {
+    if cursor.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    if cursor.tag() != TAG_STR {
+        q_err("session-search cursor must be text", "SESSION_QUERY_INVALID_CURSOR")
+    }
+    return cursor
+}
+
+fn q_normalize_limit(value JsVal, limits JsVal) int {
+    var limit_v = value
+    if is_nullable(limit_v.share()) {
+        limit_v = q_gp(limits.share(), "defaultLimit")
+    }
+    var max_f = q_to_f64(q_gp(limits, "maxLimit"))
+    if max_f > SQLITE_MAX_PAGE_LIMIT { max_f = SQLITE_MAX_PAGE_LIMIT }
+    var lim_f = q_to_f64(limit_v.share())
+    if !q_is_safe_int(limit_v) || lim_f < 1.0d || lim_f > max_f {
+        q_err("session-search limit must be an integer between 1 and " + max_f.to(i64).to(Str), "SESSION_QUERY_INVALID_LIMIT")
+    }
+    return lim_f.to(int)
+}
+
+fn q_materialize_metadata_filters(filters JsVal) JsVal {
+    var i = 0
+    while i < filters.arr_len() {
+        var f = filters.arr_get(i)
+        var k = q_gp(f, "kind")
+        if k.tag() != TAG_STR {
+            q_err("session filter contains unknown kind (missing)", "SESSION_QUERY_INVALID_FILTER")
+        }
+        var ks = k.as_str()
+        if ks == "text" {
+            q_err("session-search metadata filters do not accept text clauses", "SESSION_QUERY_INVALID_FILTER")
+        }
+        if ks != "seq" && ks != "time" && ks != "type" && ks != "surface" {
+            q_err("session filter contains unknown kind \"" + ks + "\"", "SESSION_QUERY_INVALID_FILTER")
+        }
+        i = i + 1
+    }
+    return materialize_session_event_result_filters(filters)
+}
+
+pub fn normalize_session_request(request JsVal, limits JsVal) JsVal {
+    var sf_raw = q_gp(request.share(), "sessionFilters")
+    if is_nullable(sf_raw.share()) { sf_raw = JsVal.of_array() }
+    var ef_raw = q_gp(request.share(), "eventFilters")
+    if is_nullable(ef_raw.share()) { ef_raw = JsVal.of_array() }
+    var sf = materialize_session_result_filters(sf_raw)
+    var ef = q_materialize_metadata_filters(ef_raw)
+    var cur = q_materialize_cursor(q_gp(request.share(), "cursor"))
+    var out = JsVal.of_object()
+    out.set_str("query", JsVal.of_str(q_normalize_query(q_gp(request.share(), "query"))))
+    out.set_str("sessionFilters", sf)
+    out.set_str("eventFilters", ef)
+    out.set_str("limit", JsVal.of_int(q_normalize_limit(q_gp(request, "limit"), limits)))
+    if cur.tag() != TAG_UNDEFINED { out.set_str("cursor", cur) }
+    return out
+}
+
+pub fn normalize_event_request(request JsVal, limits JsVal) JsVal {
+    var sid = q_gp(request.share(), "sessionId")
+    if sid.tag() != TAG_STR {
+        q_err("session-search session id must be text", "SESSION_QUERY_INVALID_FILTER")
+    }
+    var ef_raw = q_gp(request.share(), "filters")
+    if is_nullable(ef_raw.share()) { ef_raw = JsVal.of_array() }
+    var ef = q_materialize_metadata_filters(ef_raw)
+    var cur = q_materialize_cursor(q_gp(request.share(), "cursor"))
+    var out = JsVal.of_object()
+    out.set_str("sessionId", sid)
+    out.set_str("query", JsVal.of_str(q_normalize_query(q_gp(request.share(), "query"))))
+    out.set_str("filters", ef)
+    out.set_str("limit", JsVal.of_int(q_normalize_limit(q_gp(request, "limit"), limits)))
+    if cur.tag() != TAG_UNDEFINED { out.set_str("cursor", cur) }
+    return out
+}
+
+fn q_add_range(clauses JsVal, params JsVal, column Str, range JsVal) void {
+    var from_v = q_gp(range.share(), "from")
+    if from_v.tag() != TAG_UNDEFINED {
+        assert_portable_binding_count(params.arr_len() + 1)
+        clauses.arr_push(JsVal.of_str("CAST(" + column.clone() + " AS INTEGER) >= ?"))
+        params.arr_push(from_v)
+    }
+    var to_v = q_gp(range, "to")
+    if to_v.tag() != TAG_UNDEFINED {
+        assert_portable_binding_count(params.arr_len() + 1)
+        clauses.arr_push(JsVal.of_str("CAST(" + column + " AS INTEGER) <= ?"))
+        params.arr_push(to_v)
+    }
+}
+
+fn q_placeholders(n int) Str {
+    var s = ""
+    var i = 0
+    while i < n {
+        if i > 0 { s = s + ", " }
+        s = s + "?"
+        i = i + 1
+    }
+    return s
+}
+
+fn q_add_list(clauses JsVal, params JsVal, column Str, values JsVal) void {
+    var n = values.arr_len()
+    if n == 0 {
+        clauses.arr_push(JsVal.of_str("0"))
+        return
+    }
+    assert_portable_binding_count(params.arr_len() + n)
+    var i = 0
+    while i < n {
+        params.arr_push(values.arr_get(i))
+        i = i + 1
+    }
+    clauses.arr_push(JsVal.of_str(column + " IN (" + q_placeholders(n) + ")"))
+}
+
+fn q_add_nullable_list(clauses JsVal, params JsVal, column Str, values JsVal) void {
+    var n = values.arr_len()
+    if n == 0 {
+        clauses.arr_push(JsVal.of_str("0"))
+        return
+    }
+    var concrete = JsVal.of_array()
+    var has_null = false
+    var i = 0
+    while i < n {
+        var v = values.arr_get(i)
+        if v.tag() == TAG_NULL {
+            has_null = true
+        } else {
+            concrete.arr_push(v)
+        }
+        i = i + 1
+    }
+    var parts = ""
+    var cn = concrete.arr_len()
+    if cn > 0 {
+        assert_portable_binding_count(params.arr_len() + cn)
+        var j = 0
+        while j < cn {
+            params.arr_push(concrete.arr_get(j))
+            j = j + 1
+        }
+        parts = column.clone() + " IN (" + q_placeholders(cn) + ")"
+    }
+    if has_null {
+        if parts.len() > 0 { parts = parts + " OR " }
+        parts = parts + column + " IS NULL"
+    }
+    clauses.arr_push(JsVal.of_str("(" + parts + ")"))
+}
+
+fn q_join_and(clauses JsVal) Str {
+    var s = ""
+    var i = 0
+    while i < clauses.arr_len() {
+        if i > 0 { s = s + " AND " }
+        s = s + clauses.arr_get(i).as_str()
+        i = i + 1
+    }
+    return s
+}
+
+pub fn build_session_where(filters JsVal) JsVal {
+    var clauses = JsVal.of_array()
+    var params = JsVal.of_array()
+    var i = 0
+    while i < filters.arr_len() {
+        var f = filters.arr_get(i)
+        var ks = q_gp(f.share(), "kind").as_str()
+        if ks == "id" {
+            q_add_list(clauses.share(), params.share(), "session_id", q_gp(f, "values"))
+        } else if ks == "cwd" {
+            q_add_nullable_list(clauses.share(), params.share(), "cwd", q_gp(f, "values"))
+        } else if ks == "created-at" {
+            q_add_range(clauses.share(), params.share(), "created_at", f)
+        } else if ks == "parent" {
+            q_add_nullable_list(clauses.share(), params.share(), "parent_session", q_gp(f, "values"))
+        } else if ks == "availability" {
+            var vals = q_gp(f, "values")
+            var has_live = false
+            var has_persisted = false
+            var j = 0
+            while j < vals.arr_len() {
+                var av = vals.arr_get(j).as_str()
+                if av == "live" {
+                    has_live = true
+                } else if av == "persisted" {
+                    has_persisted = true
+                } else {
+                    q_err("session availability filter contains unknown value \"" + av + "\"", "SESSION_QUERY_INVALID_FILTER")
+                }
+                j = j + 1
+            }
+            if !has_live && !has_persisted {
+                clauses.arr_push(JsVal.of_str("0"))
+            } else if has_live && !has_persisted {
+                clauses.arr_push(JsVal.of_str("live = 1"))
+            } else if !has_live && has_persisted {
+                clauses.arr_push(JsVal.of_str("persisted = 1"))
+            }
+        } else {
+            q_err("session filter contains unknown kind \"" + ks + "\"", "SESSION_QUERY_INVALID_FILTER")
+        }
+        i = i + 1
+    }
+    var cnt = clauses.arr_len()
+    assert_fts5_outer_predicate_count(cnt)
+    var out = JsVal.of_object()
+    out.set_str("sql", JsVal.of_str(q_join_and(clauses)))
+    out.set_str("params", params)
+    out.set_str("predicateCount", JsVal.of_int(cnt))
+    return out
+}
+
+pub fn build_event_where(filters JsVal) JsVal {
+    var clauses = JsVal.of_array()
+    var params = JsVal.of_array()
+    var i = 0
+    while i < filters.arr_len() {
+        var f = filters.arr_get(i)
+        var ks = q_gp(f.share(), "kind").as_str()
+        if ks == "seq" {
+            q_add_range(clauses.share(), params.share(), "seq", f)
+        } else if ks == "time" {
+            q_add_range(clauses.share(), params.share(), "time", f)
+        } else if ks == "type" {
+            q_add_list(clauses.share(), params.share(), "type", q_gp(f, "values"))
+        } else if ks == "surface" {
+            q_add_list(clauses.share(), params.share(), "surface", q_gp(f, "values"))
+        } else {
+            q_err("session filter contains unknown kind \"" + ks + "\"", "SESSION_QUERY_INVALID_FILTER")
+        }
+        i = i + 1
+    }
+    var cnt = clauses.arr_len()
+    assert_fts5_outer_predicate_count(cnt)
+    var out = JsVal.of_object()
+    out.set_str("sql", JsVal.of_str(q_join_and(clauses)))
+    out.set_str("params", params)
+    out.set_str("predicateCount", JsVal.of_int(cnt))
+    return out
+}
+
+fn q_sort_nullable_vals(vals JsVal) JsVal {
+    var items = JsVal.of_array()
+    var i = 0
+    while i < vals.arr_len() {
+        items.arr_push(vals.arr_get(i))
+        i = i + 1
+    }
+    var n = items.arr_len()
+    i = 0
+    while i < n {
+        var j = i + 1
+        while j < n {
+            var a = items.arr_get(i)
+            var b = items.arr_get(j)
+            var swap = false
+            if a.tag() != TAG_NULL && b.tag() == TAG_NULL {
+                swap = true
+            } else if a.tag() == TAG_STR && b.tag() == TAG_STR {
+                if q_str_lt(b.as_str(), a.as_str()) { swap = true }
+            }
+            if swap {
+                items.arr_set(i, b)
+                items.arr_set(j, a)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return items
+}
+
+fn q_canonical_filters(filters JsVal) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < filters.arr_len() {
+        var f = filters.arr_get(i)
+        var out = JsVal.of_object()
+        if f.has_prop(JsKey.str("values")) {
+            out.set_str("kind", q_gp(f.share(), "kind"))
+            out.set_str("values", q_sort_nullable_vals(q_gp(f, "values")))
+        } else {
+            out.set_str("kind", q_gp(f.share(), "kind"))
+            var fv = q_gp(f.share(), "from")
+            if fv.tag() == TAG_UNDEFINED { fv = JsVal.of_null() }
+            var tv = q_gp(f, "to")
+            if tv.tag() == TAG_UNDEFINED { tv = JsVal.of_null() }
+            out.set_str("from", fv)
+            out.set_str("to", tv)
+        }
+        arr.arr_push(out)
+        i = i + 1
+    }
+    var n = arr.arr_len()
+    i = 0
+    while i < n {
+        var j = i + 1
+        while j < n {
+            var a = arr.arr_get(i)
+            var b = arr.arr_get(j)
+            if q_str_lt(js_json_stringify(b.share()), js_json_stringify(a.share())) {
+                arr.arr_set(i, b)
+                arr.arr_set(j, a)
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return arr
+}
+
+pub fn request_fingerprint(request JsVal) Str {
+    var o = JsVal.of_object()
+    if request.has_prop(JsKey.str("sessionId")) {
+        o.set_str("scope", JsVal.of_str("events"))
+        o.set_str("sessionId", q_gp(request.share(), "sessionId"))
+        o.set_str("query", q_gp(request.share(), "query"))
+        o.set_str("filters", q_canonical_filters(q_gp(request.share(), "filters")))
+        o.set_str("limit", q_gp(request, "limit"))
+        return js_json_stringify(o)
+    }
+    o.set_str("scope", JsVal.of_str("sessions"))
+    o.set_str("query", q_gp(request.share(), "query"))
+    o.set_str("sessionFilters", q_canonical_filters(q_gp(request.share(), "sessionFilters")))
+    o.set_str("eventFilters", q_canonical_filters(q_gp(request.share(), "eventFilters")))
+    o.set_str("limit", q_gp(request, "limit"))
+    return js_json_stringify(o)
+}
+
+fn q_join_codepoints(cps List<int>, start int, end int) Str {
+    var sub = List<int>.new()
+    var i = start
+    while i < end {
+        sub.push(cps.get(i))
+        i = i + 1
+    }
+    return utf16_to_str(sub)
+}
+
+/// Build a whitespace-normalized excerpt no longer than `max_chars` Unicode code points.
+pub fn make_snippet(marked_text Str, max_chars int) Str {
+    var raw_u = str_to_utf16(marked_text)
+    var cps = List<int>.new()
+    var match_start = -1
+    var start_cp = 64976
+    var end_cp = 64977
+    var i = 0
+    while i < raw_u.len() {
+        var cp = raw_u.get(i)
+        if cp == start_cp {
+            if match_start < 0 { match_start = cps.len() }
+        } else if cp == end_cp {
+            // strip highlight end marker
+        } else if q_is_ws_cp(cp) {
+            if cps.len() > 0 && cps.get(cps.len() - 1) != 32 {
+                cps.push(32)
+            }
+        } else {
+            cps.push(cp)
+        }
+        i = i + 1
+    }
+    var clen = cps.len()
+    if clen > 0 && cps.get(clen - 1) == 32 {
+        clen = clen - 1
+    }
+    if match_start < 0 { match_start = 0 }
+    if clen <= max_chars {
+        return q_join_codepoints(cps, 0, clen)
+    }
+    if max_chars == 1 {
+        return "…"
+    }
+    var matched_idx = match_start
+    if matched_idx >= clen { matched_idx = clen - 1 }
+    var start = matched_idx - max_chars / 3
+    if start < 0 { start = 0 }
+    var prefix = ""
+    var prefix_len = 0
+    if start > 0 {
+        prefix = "…"
+        prefix_len = 1
+    }
+    var suffix = "…"
+    var suffix_len = 1
+    var content_len = max_chars - prefix_len - suffix_len
+    if content_len < 1 {
+        start = matched_idx
+        suffix = ""
+        suffix_len = 0
+        content_len = max_chars - prefix_len
+    } else if matched_idx >= start + content_len {
+        start = matched_idx - content_len + 1
+    }
+    var end = start + content_len
+    if end > clen { end = clen }
+    if end == clen {
+        suffix = ""
+        content_len = max_chars - prefix_len
+        start = end - content_len
+        if start < 0 { start = 0 }
+    }
+    end = start + content_len
+    if end > clen { end = clen }
+    return prefix + q_join_codepoints(cps, start, end) + suffix
+}

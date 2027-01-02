@@ -1,0 +1,315 @@
+// Differential Auto test for PLAN-279 (`@deepseek-ai/dsh-session-query-sqlite`).
+
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsVal
+use dsh_session_query_sqlite.index.SESSION_QUERY_SQLITE_APPLICATION_ID
+use dsh_session_query_sqlite.index.SESSION_QUERY_SQLITE_DEFAULT_LIMIT
+use dsh_session_query_sqlite.index.SESSION_QUERY_SQLITE_MAX_LIMIT
+use dsh_session_query_sqlite.index.SESSION_QUERY_SQLITE_PATH_KEY
+use dsh_session_query_sqlite.index.SESSION_QUERY_SQLITE_SCHEMA_VERSION
+use dsh_session_query_sqlite.index.SESSION_QUERY_SQLITE_SNIPPET_CHARS
+use dsh_session_query_sqlite.index.build_event_where
+use dsh_session_query_sqlite.index.build_session_where
+use dsh_session_query_sqlite.index.create_sqlite_session_query_engine
+use dsh_session_query_sqlite.index.initialize_search_database
+use dsh_session_query_sqlite.index.make_snippet
+use dsh_session_query_sqlite.index.normalize_session_request
+use dsh_session_query_sqlite.index.quote_fts_data
+use dsh_session_query_sqlite.index.request_fingerprint
+use dsh_session_query_sqlite.index.sanitize_fts_text
+use dsh_session_query_sqlite.index.sqlite_session_query_config_schema
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+fn t_call_0(f JsVal, this_arg JsVal) JsVal { return proxy_apply(f, this_arg, List<JsVal>.new()) }
+fn t_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn t_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "db_exec" {
+        st.get_str("execs").arr_push(t_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "db_prepare" {
+        var sql = t_arg(args, 0).as_str()
+        var out = JsVal.of_object()
+        var ps = JsVal.of_object()
+        ps.set_str("sql", JsVal.of_str(sql))
+        ps.set_str("appId", st.get_str("appId"))
+        ps.set_str("ver", st.get_str("ver"))
+        ps.set_str("tables", st.get_str("tables"))
+        out.set_str("get", register_js_function("g", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "stmt_get", st: ps.share() }))
+        out.set_str("all", register_js_function("a", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "stmt_all", st: ps }))
+        return out
+    }
+    if op == "stmt_get" {
+        var sql = st.get_str("sql").as_str()
+        var row = JsVal.of_object()
+        if sql == "PRAGMA application_id" {
+            row.set_str("application_id", st.get_str("appId"))
+        } else {
+            row.set_str("user_version", st.get_str("ver"))
+        }
+        return row
+    }
+    if op == "stmt_all" {
+        return st.get_str("tables")
+    }
+    if op == "db_close" {
+        st.set_str("closed", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "cap_ok" { st.set_str("val", t_arg(args, 0)); return JsVal.of_undefined() }
+    if op == "cap_err" {
+        var e = t_arg(args, 0)
+        st.set_str("err", e.get_str("message"))
+        st.set_str("code", e.get_str("code"))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var cap = JsVal.of_object()
+    var _t = promise_then(
+        p,
+        register_js_function("ok", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "cap_ok", st: cap.share() }),
+        register_js_function("er", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "cap_err", st: cap.share() }),
+    )
+    drain_microtasks()
+    return cap
+}
+
+fn make_fake_db(app_id int, ver int, tables JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("appId", JsVal.of_int(app_id))
+    st.set_str("ver", JsVal.of_int(ver))
+    st.set_str("tables", tables)
+    st.set_str("execs", JsVal.of_array())
+    st.set_str("closed", JsVal.of_bool(false))
+    var db = JsVal.of_object()
+    db.set_str("prepare", register_js_function("p", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "db_prepare", st: st.share() }))
+    db.set_str("exec", register_js_function("e", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "db_exec", st: st.share() }))
+    db.set_str("close", register_js_function("c", FN_REGULAR, false, JsVal.of_undefined(), TCb { op: "db_close", st: st.share() }))
+    var pack = JsVal.of_object()
+    pack.set_str("db", db)
+    pack.set_str("st", st)
+    return pack
+}
+
+fn case_1_query_normalization_and_where() {
+    var limits = JsVal.of_object()
+    limits.set_str("defaultLimit", JsVal.of_int(SESSION_QUERY_SQLITE_DEFAULT_LIMIT))
+    limits.set_str("maxLimit", JsVal.of_int(SESSION_QUERY_SQLITE_MAX_LIMIT))
+
+    var req = JsVal.of_object()
+    req.set_str("query", JsVal.of_str("  hello   \"world\"  "))
+    var sf = JsVal.of_array()
+    var f_cwd = JsVal.of_object()
+    f_cwd.set_str("kind", JsVal.of_str("cwd"))
+    var cwd_vals = JsVal.of_array()
+    cwd_vals.arr_push(JsVal.of_str("/b"))
+    cwd_vals.arr_push(JsVal.of_null())
+    cwd_vals.arr_push(JsVal.of_str("/a"))
+    f_cwd.set_str("values", cwd_vals)
+    sf.arr_push(f_cwd)
+    var f_av = JsVal.of_object()
+    f_av.set_str("kind", JsVal.of_str("availability"))
+    var av_vals = JsVal.of_array()
+    av_vals.arr_push(JsVal.of_str("live"))
+    f_av.set_str("values", av_vals)
+    sf.arr_push(f_av)
+    req.set_str("sessionFilters", sf)
+
+    var ef = JsVal.of_array()
+    var f_seq = JsVal.of_object()
+    f_seq.set_str("kind", JsVal.of_str("seq"))
+    f_seq.set_str("from", JsVal.of_int(1))
+    f_seq.set_str("to", JsVal.of_int(9))
+    ef.arr_push(f_seq)
+    req.set_str("eventFilters", ef)
+
+    var norm = normalize_session_request(req, limits)
+    var sw = build_session_where(norm.get_str("sessionFilters"))
+    var ew = build_event_where(norm.get_str("eventFilters"))
+    var quoted = quote_fts_data(norm.get_str("query").as_str())
+    var sanitized = sanitize_fts_text("a\u{FDD0}b\u{FDD1}c")
+    var fp = request_fingerprint(norm)
+    var snip = make_snippet("alpha   beta \u{FDD0}gamma\u{FDD1} delta epsilon", 18)
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_1_query_normalization_and_where"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("query_normalization_and_where"))
+    tr.set_str("normQuery", norm.get_str("query"))
+    tr.set_str("normLimit", norm.get_str("limit"))
+    tr.set_str("sessionSql", sw.get_str("sql"))
+    tr.set_str("sessionParams", sw.get_str("params"))
+    tr.set_str("eventSql", ew.get_str("sql"))
+    tr.set_str("eventParams", ew.get_str("params"))
+    tr.set_str("quoted", JsVal.of_str(quoted))
+    tr.set_str("sanitized", JsVal.of_str(sanitized))
+    tr.set_str("fingerprint", JsVal.of_str(fp))
+    tr.set_str("snippet", JsVal.of_str(snip))
+    t_trace(tr)
+    t_pass("case_1_query_normalization_and_where")
+}
+
+fn case_2_schema_validation_and_reset() {
+    var bad_pack = make_fake_db(999, 0, JsVal.of_array())
+    var bad_err = ""
+    var caught = ""
+    try {
+        var _d = initialize_search_database(bad_pack.get_str("db"), "/tmp/bad.db", "wal")
+    } catch m {
+        caught = m
+        bad_err = take_thrown_val(caught).get_str("message").as_str()
+    }
+    var bad_closed = bad_pack.get_str("st").get_str("closed").as_bool()
+
+    var extra_row = JsVal.of_object()
+    extra_row.set_str("name", JsVal.of_str("extra_tbl"))
+    var extra_tables = JsVal.of_array()
+    extra_tables.arr_push(extra_row)
+    var extra_pack = make_fake_db(SESSION_QUERY_SQLITE_APPLICATION_ID, 8, extra_tables)
+    var unrec_err = ""
+    var caught_e = ""
+    try {
+        var _e = initialize_search_database(extra_pack.get_str("db"), "/tmp/extra.db", "wal")
+    } catch m {
+        caught_e = m
+        unrec_err = take_thrown_val(caught_e).get_str("message").as_str()
+    }
+
+    var t_row = JsVal.of_object()
+    t_row.set_str("name", JsVal.of_str("search_state"))
+    var tables = JsVal.of_array()
+    tables.arr_push(t_row)
+    var ok_pack = make_fake_db(SESSION_QUERY_SQLITE_APPLICATION_ID, 7, tables)
+    var _ok_db = initialize_search_database(ok_pack.get_str("db"), ":memory:", "delete")
+    var execs = ok_pack.get_str("st").get_str("execs")
+    var seen_jm = ""
+    var seen_ver = 0
+    var seen_app = 0
+    var ei = 0
+    while ei < execs.arr_len() {
+        var sql = execs.arr_get(ei).as_str()
+        if sql == "PRAGMA journal_mode = DELETE" { seen_jm = "delete" }
+        if sql == "PRAGMA journal_mode = WAL" { seen_jm = "wal" }
+        if sql == "PRAGMA user_version = 8" { seen_ver = 8 }
+        if sql == "PRAGMA user_version = 7" { seen_ver = 7 }
+        if sql == "PRAGMA application_id = 1146308689" { seen_app = 1146308689 }
+        ei = ei + 1
+    }
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_2_schema_validation_and_reset"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("schema_validation_and_reset"))
+    tr.set_str("schemaVer", JsVal.of_int(seen_ver))
+    tr.set_str("appId", JsVal.of_int(seen_app))
+    tr.set_str("journalMode", JsVal.of_str(seen_jm))
+    tr.set_str("badErr", JsVal.of_str(bad_err))
+    tr.set_str("badClosed", JsVal.of_bool(bad_closed))
+    tr.set_str("unrecognizedErr", JsVal.of_str(unrec_err))
+    t_trace(tr)
+    t_pass("case_2_schema_validation_and_reset")
+}
+
+fn case_3_engine_config_never_and_bindings() {
+    var cfg_in = JsVal.of_object()
+    cfg_in.set_str("path", JsVal.of_str(":memory:"))
+    cfg_in.set_str("openAt", JsVal.of_str("never"))
+    var resolved = sqlite_session_query_config_schema().call(cfg_in)
+    var eng = create_sqlite_session_query_engine(JsVal.of_object(), resolved)
+
+    var sreq = JsVal.of_object()
+    sreq.set_str("query", JsVal.of_str("hi"))
+    var cap = await_p(t_call_1(eng.get_str("searchSessions"), eng.share(), sreq))
+
+    var blank_cfg = JsVal.of_object()
+    blank_cfg.set_str("path", JsVal.of_str("   "))
+    var blank_code = ""
+    var blank_msg = ""
+    var c1 = ""
+    try {
+        var _b = create_sqlite_session_query_engine(JsVal.of_object(), blank_cfg)
+    } catch m {
+        c1 = m
+        var be = take_thrown_val(c1)
+        blank_code = be.get_str("code").as_str()
+        blank_msg = be.get_str("message").as_str()
+    }
+
+    var lim_cfg = JsVal.of_object()
+    lim_cfg.set_str("path", JsVal.of_str(":memory:"))
+    lim_cfg.set_str("defaultLimit", JsVal.of_int(50))
+    lim_cfg.set_str("maxLimit", JsVal.of_int(10))
+    var lim_msg = ""
+    var c2 = ""
+    try {
+        var _l = create_sqlite_session_query_engine(JsVal.of_object(), lim_cfg)
+    } catch m {
+        c2 = m
+        lim_msg = take_thrown_val(c2).get_str("message").as_str()
+    }
+
+    var cfg_obj = eng.get_str("config")
+    var res_open_at = cfg_obj.get_str("openAt")
+    var res_jm = cfg_obj.get_str("journalMode")
+    var _c = await_p(t_call_0(eng.get_str("close"), eng))
+
+    var tr = JsVal.of_object()
+    tr.set_str("case", JsVal.of_str("case_3_engine_config_never_and_bindings"))
+    tr.set_str("step", JsVal.of_int(1))
+    tr.set_str("op", JsVal.of_str("engine_config_never_and_bindings"))
+    tr.set_str("pathKey", JsVal.of_str(SESSION_QUERY_SQLITE_PATH_KEY))
+    tr.set_str("defLimit", JsVal.of_int(SESSION_QUERY_SQLITE_DEFAULT_LIMIT))
+    tr.set_str("maxLimit", JsVal.of_int(SESSION_QUERY_SQLITE_MAX_LIMIT))
+    tr.set_str("snippetChars", JsVal.of_int(SESSION_QUERY_SQLITE_SNIPPET_CHARS))
+    tr.set_str("resolvedOpenAt", res_open_at)
+    tr.set_str("resolvedJournalMode", res_jm)
+    tr.set_str("disabledCode", cap.get_str("code"))
+    tr.set_str("disabledMsg", cap.get_str("err"))
+    tr.set_str("blankPathCode", JsVal.of_str(blank_code))
+    tr.set_str("blankPathMsg", JsVal.of_str(blank_msg))
+    tr.set_str("badLimitsMsg", JsVal.of_str(lim_msg))
+    t_trace(tr)
+    t_pass("case_3_engine_config_never_and_bindings")
+}
+
+fn main() {
+    case_1_query_normalization_and_where()
+    case_2_schema_validation_and_reset()
+    case_3_engine_config_never_and_bindings()
+    print("ALL_SPEC_PASS|3")
+}
