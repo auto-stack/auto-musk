@@ -1,0 +1,564 @@
+// Pure Auto `@deepseek-ai/dsh-tmux-context` mirrored from
+// `packages/context/tmux-context/src/index.ts`
+// (blob 9e3b69d8b049f49061b4e1a3019878ab0e4ddb0e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use dsh_llm.index.create_user_message
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+pub const PLUGIN_NAME Str = "tmux-context"
+pub const PROJECTION_KEY Str = "tmuxContext"
+pub const READING_PREFIX Str = "tmux location (turn "
+pub const FIELD_SEP Str = "\\t"
+pub const FIELD_COUNT int = 8
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("agents")
+    out.push("sessionProjections")
+    return out
+}
+
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("refreshIntervalMs", schema_number().raw)
+    return schema_object(dict)
+}
+
+pub fn tmux_fields() List<Str> {
+    var out = List<Str>.new()
+    out.push("#{session_name}")
+    out.push("#{window_index}")
+    out.push("#{window_name}")
+    out.push("#{pane_index}")
+    out.push("#{pane_id}")
+    out.push("#{window_active}")
+    out.push("#{pane_active}")
+    out.push("#{window_layout}")
+    return out
+}
+
+fn tc_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return obj.get_str(key)
+}
+
+fn tc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn tc_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn tc_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn tc_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn tc_str_index_of(hay Str, needle Str, start int) int {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 {
+        if start < 0 { return 0 }
+        if start > hlen { return hlen }
+        return start
+    }
+    var i = start
+    if i < 0 { i = 0 }
+    var limit = hlen - nlen
+    while i <= limit {
+        var ok = true
+        var j = 0
+        while j < nlen {
+            if hay.char_at(i + j) != needle.char_at(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tc_split_first_line(s Str) Str {
+    var idx = tc_str_index_of(s.clone(), "\n", 0)
+    if idx < 0 { return s }
+    return s.sub(0, idx)
+}
+
+fn tc_split_sep(s Str, sep Str) List<Str> {
+    var out = List<Str>.new()
+    var pos = 0
+    var slen = sep.len()
+    while true {
+        var idx = tc_str_index_of(s.clone(), sep.clone(), pos)
+        if idx < 0 {
+            out.push(s.sub(pos, s.len()))
+            break
+        }
+        out.push(s.sub(pos, idx))
+        pos = idx + slen
+    }
+    return out
+}
+
+fn tc_join_fields(fields List<Str>, sep Str) Str {
+    var out = ""
+    var i = 0
+    while i < fields.len() {
+        if i > 0 { out = out + sep.clone() }
+        out = out + fields.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+pub fn build_tmux_command(process_id int) Str {
+    var format = tc_join_fields(tmux_fields(), FIELD_SEP)
+    var pid_s = js_number_to_string(process_id.to(f64))
+    var out = "[ -n \"$TMUX_PANE\" ] || exit 1\n"
+    out = out + "self_tty=$(ps -o tty= -p " + pid_s + " | tr -d ' ')\n"
+    out = out + "[ -n \"$self_tty\" ] || exit 1\n"
+    out = out + "pane_tty=$(tmux display-message -t \"$TMUX_PANE\" -p '#{pane_tty}') || exit 1\n"
+    out = out + "[ \"$pane_tty\" = \"/dev/$self_tty\" ] || exit 1\n"
+    out = out + "exec tmux display-message -t \"$TMUX_PANE\" -p '" + format + "'"
+    return out
+}
+
+pub fn parse_tmux_location(stdout_text Str) JsVal {
+    var line = tc_split_first_line(stdout_text)
+    var parts = tc_split_sep(line, FIELD_SEP)
+    if parts.len() != FIELD_COUNT { return JsVal.of_undefined() }
+    var pane_id = parts.get(4).clone()
+    if pane_id.len() == 0 { return JsVal.of_undefined() }
+    var loc = JsVal.of_object()
+    loc.set_str("sessionName", JsVal.of_str(parts.get(0).clone()))
+    loc.set_str("windowIndex", JsVal.of_str(parts.get(1).clone()))
+    loc.set_str("windowName", JsVal.of_str(parts.get(2).clone()))
+    loc.set_str("paneIndex", JsVal.of_str(parts.get(3).clone()))
+    loc.set_str("paneId", JsVal.of_str(pane_id))
+    loc.set_str("windowActive", JsVal.of_str(parts.get(5).clone()))
+    loc.set_str("paneActive", JsVal.of_str(parts.get(6).clone()))
+    loc.set_str("windowLayout", JsVal.of_str(parts.get(7).clone()))
+    return loc
+}
+
+pub fn render_state(location JsVal) Str {
+    var sname = tc_gp(location.share(), "sessionName").as_str()
+    var widx = tc_gp(location.share(), "windowIndex").as_str()
+    var wname = js_json_stringify(tc_gp(location.share(), "windowName"))
+    var pidx = tc_gp(location.share(), "paneIndex").as_str()
+    var pid = tc_gp(location.share(), "paneId").as_str()
+    var wact = tc_gp(location.share(), "windowActive").as_str()
+    var pact = tc_gp(location.share(), "paneActive").as_str()
+    var wlay = tc_gp(location, "windowLayout").as_str()
+    var l1 = "session " + sname + ", window " + widx + " " + wname + ", pane " + pidx + " " + pid
+    var l2 = "window active=" + wact + ", pane active=" + pact + ", layout " + wlay
+    return l1 + "\n" + l2
+}
+
+pub fn render_reading(location JsVal, turn int) Str {
+    return READING_PREFIX + js_number_to_string(turn.to(f64)) + "):\n" + render_state(location)
+}
+
+fn tc_as_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn tc_is_non_neg_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() >= 0 }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        if f < 0.0d || f > 9007199254740991.0d { return false }
+        var i = f.to(i64)
+        return i.to(f64) == f
+    }
+    return false
+}
+
+fn tc_val_to_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    if v.tag() == TAG_INT { return js_number_to_string(v.as_int().to(f64)) }
+    if v.tag() == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if v.tag() == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if v.tag() == TAG_NULL { return "null" }
+    if v.tag() == TAG_UNDEF { return "undefined" }
+    return js_json_stringify(v)
+}
+
+fn tc_throw_type_error(msg Str) {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("TypeError"))
+    err.set_str("message", JsVal.of_str(msg))
+    throw_js_val(err)
+}
+
+pub fn validate_refresh_interval(refresh_interval_ms JsVal) {
+    if refresh_interval_ms.tag() == TAG_UNDEF { return }
+    if !tc_is_non_neg_safe_int(refresh_interval_ms.share()) {
+        tc_throw_type_error("tmux-context: refreshIntervalMs must be a non-negative safe integer, got " + tc_val_to_str(refresh_interval_ms))
+    }
+}
+
+pub fn fold_tmux_context(state JsVal, event JsVal) JsVal {
+    var ev_type = tc_gp(event.share(), "type")
+    if ev_type.tag() != TAG_STR || ev_type.as_str() != "user/message" { return state }
+    var data = tc_gp(event.share(), "data")
+    var source = tc_gp(data.share(), "source")
+    var kind = tc_gp(source, "kind")
+    if kind.tag() != TAG_STR || kind.as_str() != PLUGIN_NAME { return state }
+    var content = tc_gp(data, "content")
+    if content.tag() != TAG_ARRAY || content.arr_len() == 0 { return state }
+    var block = content.arr_get(0)
+    var btype = tc_gp(block.share(), "type")
+    if btype.tag() != TAG_STR || btype.as_str() != "text" { return state }
+    var btext = tc_gp(block, "text")
+    var text = ""
+    if btext.tag() == TAG_STR { text = btext.as_str() }
+    var nl = tc_str_index_of(text.clone(), "\n", 0)
+    var stable = ""
+    if nl >= 0 { stable = text.sub(nl + 1, text.len()) }
+    var next = JsVal.of_object()
+    next.set_str("state", JsVal.of_str(stable))
+    next.set_str("time", tc_gp(event, "time"))
+    return next
+}
+
+fn tc_err_message(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var msg = tc_gp(err.share(), "message")
+        if msg.tag() == TAG_STR { return msg.as_str() }
+    }
+    return tc_val_to_str(err)
+}
+
+fn tc_warn_query_failure(ctx_js JsVal, err JsVal) {
+    var logger = tc_gp(ctx_js, "logger")
+    var warn = tc_gp(logger.share(), "warn")
+    if warn.tag() == TAG_FUNC {
+        var msg = "tmux location query failed: " + tc_err_message(err) + "; injecting no location this turn"
+        var _w = tc_call_1(warn, logger, JsVal.of_str(msg))
+    }
+}
+
+fn tc_make_injected_decision(decision JsVal, text Str) JsVal {
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text.clone()))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    sec.set_str("text", JsVal.of_str(text))
+    var sections = JsVal.of_array()
+    sections.arr_push(sec)
+
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str(PLUGIN_NAME))
+    src.set_str("form", JsVal.of_str("snapshot"))
+    src.set_str("sections", sections)
+
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", content)
+    msg_in.set_str("source", src)
+    var msg = create_user_message(msg_in)
+
+    var msgs = JsVal.of_array()
+    msgs.arr_push(msg)
+    var old_msgs = tc_gp(decision.share(), "messages")
+    if old_msgs.tag() == TAG_ARRAY {
+        var i = 0
+        while i < old_msgs.arr_len() {
+            msgs.arr_push(old_msgs.arr_get(i))
+            i = i + 1
+        }
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("kind", tc_gp(decision.share(), "kind"))
+    out.set_str("messages", msgs)
+    var srs = tc_gp(decision, "startsRequestSeries")
+    if srs.tag() != TAG_UNDEF { out.set_str("startsRequestSeries", srs) }
+    return out
+}
+
+fn tc_push_disposer(disposers JsVal, res JsVal) {
+    if res.tag() == TAG_FUNC {
+        disposers.arr_push(res)
+        return
+    }
+    var disp = tc_gp(res, "dispose")
+    if disp.tag() == TAG_FUNC {
+        disposers.arr_push(disp)
+    }
+}
+
+fn tc_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "init" {
+        return JsVal.of_null()
+    }
+    if op == "apply_fold" {
+        return fold_tmux_context(tc_arg(args, 0), tc_arg(args, 1))
+    }
+    if op == "pre_step" {
+        var payload = tc_arg(args, 0)
+        var next_fn = tc_arg(args, 1)
+        var unloaded = tc_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() {
+            return promise_resolve(tc_call_0(next_fn, JsVal.of_undefined()))
+        }
+        var decision_p = promise_resolve(tc_call_0(next_fn, JsVal.of_undefined()))
+        var box = JsVal.of_object()
+        box.set_str("st", st)
+        box.set_str("payload", payload)
+        return promise_then(
+            decision_p,
+            register_js_function("tc_after_next", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "after_next", st: box }),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "after_next" {
+        var decision = tc_arg(args, 0)
+        var inner_st = tc_gp(st.share(), "st")
+        var unloaded = tc_gp(inner_st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return decision }
+        var payload = tc_gp(st, "payload")
+        var dkind = tc_gp(decision.share(), "kind")
+        if dkind.tag() == TAG_STR && dkind.as_str() == "reject" { return decision }
+        var signal = tc_gp(payload.share(), "signal")
+        var aborted = tc_gp(signal.share(), "aborted")
+        if aborted.tag() == TAG_BOOL && aborted.as_bool() { return decision }
+        var step = tc_gp(payload.share(), "step")
+        if tc_as_f64(step) != 1.0d { return decision }
+
+        var ctx_js = tc_gp(inner_st.share(), "ctx")
+        var get_fn = tc_gp(ctx_js.share(), "get")
+        var bash = JsVal.of_undefined()
+        if get_fn.tag() == TAG_FUNC {
+            bash = tc_call_1(get_fn, ctx_js.share(), JsVal.of_str("shell"))
+        } else {
+            bash = tc_gp(ctx_js.share(), "shell")
+        }
+        if bash.tag() != TAG_OBJECT { return decision }
+
+        var handle = tc_gp(inner_st.share(), "handle")
+        var agent = tc_gp(payload.share(), "agent")
+        var session = tc_gp(agent, "session")
+        var previous = tc_call_1(tc_gp(handle.share(), "stateOf"), handle, session)
+
+        var refresh = tc_gp(inner_st.share(), "refreshIntervalMs")
+        if refresh.tag() != TAG_UNDEF && tc_as_f64(refresh.share()) > 0.0d && previous.tag() == TAG_OBJECT {
+            var now_fn = tc_gp(inner_st.share(), "nowMs")
+            var now_v = 0.0d
+            if now_fn.tag() == TAG_FUNC { now_v = tc_as_f64(tc_call_0(now_fn, JsVal.of_undefined())) }
+            var prev_t = tc_as_f64(tc_gp(previous.share(), "time"))
+            var ref_v = tc_as_f64(refresh)
+            if now_v >= prev_t && (now_v - prev_t) < ref_v { return decision }
+        }
+
+        var pid_v = tc_gp(inner_st.share(), "processId")
+        var pid_i = 0
+        if pid_v.tag() == TAG_INT { pid_i = pid_v.as_int() }
+        var cmd = build_tmux_command(pid_i)
+        var req = JsVal.of_object()
+        req.set_str("command", JsVal.of_str(cmd))
+        req.set_str("signal", signal)
+
+        var res_box = JsVal.of_object()
+        res_box.set_str("ctx", ctx_js.share())
+        res_box.set_str("decision", decision.share())
+        res_box.set_str("previous", previous)
+        res_box.set_str("turn", tc_gp(payload, "turn"))
+
+        var exec_p = JsVal.of_undefined()
+        var resolve_fn = tc_gp(bash.share(), "resolve")
+        var execute_fn = tc_gp(bash.share(), "execute")
+        var resolved = JsVal.of_undefined()
+        var caught1 = ""
+        try {
+            resolved = tc_call_1(resolve_fn, bash.share(), req)
+        } catch m {
+            caught1 = m
+        }
+        if caught1 != "" {
+            tc_warn_query_failure(ctx_js, take_thrown_val(caught1))
+            return decision
+        }
+        var run_res = JsVal.of_undefined()
+        var caught2 = ""
+        try {
+            run_res = tc_call_1(execute_fn, bash, resolved)
+        } catch m {
+            caught2 = m
+        }
+        if caught2 != "" {
+            tc_warn_query_failure(ctx_js, take_thrown_val(caught2))
+            return decision
+        }
+        exec_p = promise_resolve(run_res)
+        return promise_then(
+            exec_p,
+            register_js_function("tc_on_run", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "on_run", st: res_box.share() }),
+            register_js_function("tc_on_err", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "on_err", st: res_box }),
+        )
+    }
+    if op == "on_run" {
+        var run_obj = tc_arg(args, 0)
+        var result_fn = tc_gp(run_obj.share(), "result")
+        var res_raw = JsVal.of_undefined()
+        var caught = ""
+        try {
+            res_raw = tc_call_0(result_fn, run_obj)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            tc_warn_query_failure(tc_gp(st.share(), "ctx"), take_thrown_val(caught))
+            return tc_gp(st, "decision")
+        }
+        var res_p = promise_resolve(res_raw)
+        return promise_then(
+            res_p,
+            register_js_function("tc_on_result", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "on_result", st: st.share() }),
+            register_js_function("tc_on_err", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "on_err", st: st }),
+        )
+    }
+    if op == "on_result" {
+        var result = tc_arg(args, 0)
+        var decision = tc_gp(st.share(), "decision")
+        var exit_code = tc_gp(result.share(), "exitCode")
+        if tc_as_f64(exit_code) != 0.0d { return decision }
+        var stdout_obj = tc_gp(result, "stdout")
+        var text_val = tc_gp(stdout_obj, "text")
+        if text_val.tag() != TAG_STR { return decision }
+        var loc = parse_tmux_location(text_val.as_str())
+        if loc.tag() != TAG_OBJECT { return decision }
+        var rendered = render_state(loc.share())
+        var previous = tc_gp(st.share(), "previous")
+        if previous.tag() == TAG_OBJECT {
+            var prev_state = tc_gp(previous, "state")
+            if prev_state.tag() == TAG_STR && prev_state.as_str() == rendered { return decision }
+        }
+        var turn_v = tc_gp(st, "turn")
+        var turn_i = 0
+        if turn_v.tag() == TAG_INT { turn_i = turn_v.as_int() }
+        var full_text = render_reading(loc, turn_i)
+        return tc_make_injected_decision(decision, full_text)
+    }
+    if op == "on_err" {
+        var err = tc_arg(args, 0)
+        tc_warn_query_failure(tc_gp(st.share(), "ctx"), err)
+        return tc_gp(st, "decision")
+    }
+    if op == "dispose" {
+        var unloaded = tc_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var disposers = tc_gp(st.share(), "disposers")
+        st.set_str("disposers", JsVal.of_array())
+        var i = 0
+        while i < disposers.arr_len() {
+            var dfn = disposers.arr_get(i)
+            if dfn.tag() == TAG_FUNC {
+                var _r = tc_call_0(dfn, JsVal.of_undefined())
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return tc_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Register the tmuxContext projection and prepended `agent/pre-step` listener.
+/// Returns an idempotent manual `dispose()` callback.
+pub fn apply_plugin(ctx_js JsVal, config JsVal, process_id int, now_fn JsVal) JsVal {
+    var refresh = tc_gp(config, "refreshIntervalMs")
+    validate_refresh_interval(refresh.share())
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("refreshIntervalMs", refresh)
+    st.set_str("processId", JsVal.of_int(process_id))
+    st.set_str("nowMs", now_fn)
+    st.set_str("unloaded", JsVal.of_bool(false))
+    var disposers = JsVal.of_array()
+    st.set_str("disposers", disposers.share())
+
+    var sp_proj = tc_gp(ctx_js.share(), "sessionProjections")
+    var reg_opts = JsVal.of_object()
+    reg_opts.set_str("key", JsVal.of_str(PROJECTION_KEY))
+    reg_opts.set_str("stateVersion", JsVal.of_int(1))
+    reg_opts.set_str("init", register_js_function("tc_init", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "init", st: st.share() }))
+    reg_opts.set_str("apply", register_js_function("tc_fold", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "apply_fold", st: st.share() }))
+    var handle = tc_call_1(tc_gp(sp_proj.share(), "register"), sp_proj, reg_opts)
+    st.set_str("handle", handle.share())
+    tc_push_disposer(disposers.share(), handle)
+
+    var on_fn = tc_gp(ctx_js.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var listener = register_js_function("tc_pre_step", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "pre_step", st: st.share() })
+        var on_opts = JsVal.of_object()
+        on_opts.set_str("prepend", JsVal.of_bool(true))
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str("agent/pre-step"))
+        args.push(listener)
+        args.push(on_opts)
+        tc_push_disposer(disposers, proxy_apply(on_fn, ctx_js, args))
+    }
+
+    return register_js_function("tc_dispose", FN_REGULAR, false, JsVal.of_undefined(), TcCb { op: "dispose", st: st })
+}
