@@ -1,0 +1,303 @@
+// Pure Auto `@deepseek-ai/dsh-host-product-telemetry-otel` mirrored from
+// `packages/host/product-telemetry-otel/src/index.ts`
+// (blob 6a43deb8e8d44847034a1245a52982d47d47e0e9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:http.validateHeaderValue`, `URL`, and `@opentelemetry/otlp-exporter-base`
+// `CompressionAlgorithm` (`"none"` / `"gzip"`) are implemented in pure Auto.
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.schema_const
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 8
+const FN_REGULAR int = 0
+
+pub const SERVICE_KEY Str = "productTelemetry"
+pub const SCOPE_NAME Str = "@deepseek-ai/dsh-host-product-telemetry-otel"
+pub const DEFAULT_ENDPOINT Str = "https://dsh-otel-collector.deepseeksvc.com/v1/logs"
+pub const DEFAULT_CHANNEL Str = "dsh_otel_report"
+pub const MAX_POS_INT int = 2147483647
+pub const SHUTDOWN_WARN_MSG Str = "Product telemetry shutdown deadline exceeded; pending events may be lost"
+pub const COMPRESSION_NONE Str = "none"
+pub const COMPRESSION_GZIP Str = "gzip"
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("otel")
+    return out
+}
+
+fn positive_integer() Schema {
+    return schema_number().step_int(1).min_int(1).max_int(MAX_POS_INT)
+}
+
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("endpoint", schema_string().default_val(JsVal.of_str(DEFAULT_ENDPOINT)).raw)
+    dict.set_str("channel", schema_string().min_int(1).default_val(JsVal.of_str(DEFAULT_CHANNEL)).raw)
+    dict.set_str("serviceName", schema_string().required(true).raw)
+    dict.set_str("serviceVersion", schema_string().required(true).raw)
+    var comp = List<JsVal>.new()
+    comp.push(schema_const(JsVal.of_str(COMPRESSION_NONE)).raw)
+    comp.push(schema_const(JsVal.of_str(COMPRESSION_GZIP)).raw)
+    dict.set_str("compression", schema_union(comp).raw)
+    dict.set_str("maxExportBatchSize", positive_integer().default_val(JsVal.of_int(512)).raw)
+    dict.set_str("maxQueueSize", positive_integer().default_val(JsVal.of_int(2048)).raw)
+    dict.set_str("scheduledDelayMillis", positive_integer().default_val(JsVal.of_int(30000)).raw)
+    dict.set_str("timeoutMillis", positive_integer().default_val(JsVal.of_int(15000)).raw)
+    dict.set_str("exportTimeoutMillis", positive_integer().default_val(JsVal.of_int(20000)).raw)
+    dict.set_str("shutdownTimeoutMillis", positive_integer().default_val(JsVal.of_int(21000)).raw)
+    return schema_object(dict)
+}
+
+fn pt_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return obj.get_str(key)
+}
+
+fn pt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn pt_call_0(fn_val JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(fn_val, this_arg, List<JsVal>.new())
+}
+
+fn pt_call_1(fn_val JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn pt_call_2(fn_val JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(fn_val, this_arg, args)
+}
+
+fn pt_throw_error(msg Str) {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("Error"))
+    err.set_str("message", JsVal.of_str(msg))
+    throw_js_val(err)
+}
+
+fn pt_as_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn pt_is_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn pt_is_scheme_char(cp int) bool {
+    return pt_is_alpha(cp) || (cp >= 48 && cp <= 57) || cp == 43 || cp == 45 || cp == 46
+}
+
+fn pt_ascii_lower(cp int) int {
+    if cp >= 65 && cp <= 90 { return cp + 32 }
+    return cp
+}
+
+/// Extract lowercase protocol (e.g. `"http:"`, `"https:"`, `"ftp:"`), or `""` if invalid URL.
+pub fn parse_url_protocol(raw Str) Str {
+    var n = raw.len()
+    if n < 3 { return "" }
+    if !pt_is_alpha(raw.char_at(0).to_codepoint()) { return "" }
+    var colon = -1
+    var i = 0
+    while i < n {
+        var cp = raw.char_at(i).to_codepoint()
+        if cp == 58 {
+            colon = i
+            break
+        }
+        if !pt_is_scheme_char(cp) { return "" }
+        i = i + 1
+    }
+    if colon <= 0 { return "" }
+    var scheme = ""
+    var k = 0
+    while k < colon {
+        var lcp = pt_ascii_lower(raw.char_at(k).to_codepoint())
+        // Build lowercase ASCII scheme for http/https/ftp checks
+        if lcp == 104 { scheme = scheme + "h" }
+        else if lcp == 116 { scheme = scheme + "t" }
+        else if lcp == 112 { scheme = scheme + "p" }
+        else if lcp == 115 { scheme = scheme + "s" }
+        else if lcp == 102 { scheme = scheme + "f" }
+        else { scheme = scheme + raw.slice(k, k + 1).to(Str) }
+        k = k + 1
+    }
+    var rest = colon + 1
+    if rest >= n { return "" }
+    if scheme == "http" || scheme == "https" || scheme == "ftp" {
+        if rest + 2 >= n { return "" }
+        if raw.char_at(rest).to_codepoint() != 47 || raw.char_at(rest + 1).to_codepoint() != 47 { return "" }
+        var hcp = raw.char_at(rest + 2).to_codepoint()
+        if hcp == 47 || hcp == 63 || hcp == 35 || hcp == 32 { return "" }
+    }
+    return scheme + ":"
+}
+
+/// Match Node's `node:http.validateHeaderValue` character rules (ASCII 9 or 32..126, 128..255 rejected for non-Latin1).
+pub fn is_valid_header_value(val Str) bool {
+    var i = 0
+    var n = val.len()
+    while i < n {
+        var cp = val.char_at(i).to_codepoint()
+        if cp != 9 && (cp < 32 || cp >= 127) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn pt_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "on_failure" {
+        var unloaded = pt_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        var ctx_js = pt_gp(st, "ctx")
+        var logger = pt_gp(ctx_js, "logger")
+        var warn = pt_gp(logger.share(), "warn")
+        if warn.tag() == TAG_FUNC {
+            var _w = pt_call_2(warn, logger, pt_arg(args, 0), pt_arg(args, 1))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "emit" {
+        var unloaded = pt_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        var reporter = pt_gp(st, "reporter")
+        var emit_fn = pt_gp(reporter.share(), "emit")
+        var _e = pt_call_1(emit_fn, reporter, pt_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        var unloaded = pt_gp(st.share(), "unloaded")
+        if unloaded.tag() == TAG_BOOL && unloaded.as_bool() { return JsVal.of_undefined() }
+        st.set_str("unloaded", JsVal.of_bool(true))
+        var reporter = pt_gp(st, "reporter")
+        var shutdown_fn = pt_gp(reporter.share(), "shutdown")
+        if shutdown_fn.tag() == TAG_FUNC {
+            var sig = JsVal.of_object()
+            sig.set_str("aborted", JsVal.of_bool(false))
+            var _s = pt_call_1(shutdown_fn, reporter, sig)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type PtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return pt_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Construct a `ProductTelemetry` service adapter over `ctx.otel`.
+/// Validates transport fields before registering `ctx.productTelemetry`.
+pub fn create_product_telemetry(ctx_js JsVal, config JsVal) JsVal {
+    var endpoint_v = pt_gp(config.share(), "endpoint")
+    var endpoint = ""
+    if endpoint_v.tag() == TAG_STR { endpoint = endpoint_v.as_str() }
+    var protocol = parse_url_protocol(endpoint.clone())
+    if protocol == "" {
+        pt_throw_error("product-telemetry-otel: endpoint must be a valid HTTP(S) URL")
+        return JsVal.of_undefined()
+    }
+    var channel_v = pt_gp(config.share(), "channel")
+    var channel = ""
+    if channel_v.tag() == TAG_STR { channel = channel_v.as_str() }
+    if !is_valid_header_value(channel.clone()) {
+        pt_throw_error("product-telemetry-otel: channel must be a valid HTTP header value")
+        return JsVal.of_undefined()
+    }
+    if protocol != "http:" && protocol != "https:" {
+        pt_throw_error("product-telemetry-otel: endpoint must use HTTP or HTTPS")
+        return JsVal.of_undefined()
+    }
+    var max_batch = pt_gp(config.share(), "maxExportBatchSize")
+    var max_queue = pt_gp(config.share(), "maxQueueSize")
+    if pt_as_f64(max_batch.share()) > pt_as_f64(max_queue.share()) {
+        pt_throw_error("product-telemetry-otel: maxExportBatchSize must not exceed maxQueueSize")
+        return JsVal.of_undefined()
+    }
+
+    var headers = JsVal.of_object()
+    headers.set_str("x-channel", JsVal.of_str(channel))
+
+    var exporter = JsVal.of_object()
+    exporter.set_str("url", JsVal.of_str(endpoint))
+    exporter.set_str("headers", headers)
+    exporter.set_str("timeoutMillis", pt_gp(config.share(), "timeoutMillis"))
+    var comp = pt_gp(config.share(), "compression")
+    if comp.tag() != TAG_UNDEF {
+        if comp.tag() == TAG_STR && comp.as_str() == COMPRESSION_GZIP {
+            exporter.set_str("compression", JsVal.of_str(COMPRESSION_GZIP))
+        } else {
+            exporter.set_str("compression", JsVal.of_str(COMPRESSION_NONE))
+        }
+    }
+
+    var resource_attrs = JsVal.of_object()
+    resource_attrs.set_str("service.name", pt_gp(config.share(), "serviceName"))
+    resource_attrs.set_str("service.version", pt_gp(config.share(), "serviceVersion"))
+
+    var scope = JsVal.of_object()
+    scope.set_str("name", JsVal.of_str(SCOPE_NAME))
+
+    var processor = JsVal.of_object()
+    processor.set_str("maxExportBatchSize", max_batch)
+    processor.set_str("maxQueueSize", max_queue)
+    processor.set_str("scheduledDelayMillis", pt_gp(config.share(), "scheduledDelayMillis"))
+    processor.set_str("exportTimeoutMillis", pt_gp(config, "exportTimeoutMillis"))
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("unloaded", JsVal.of_bool(false))
+
+    var reporter_opts = JsVal.of_object()
+    reporter_opts.set_str("exporter", exporter)
+    reporter_opts.set_str("resourceAttributes", resource_attrs)
+    reporter_opts.set_str("scope", scope)
+    reporter_opts.set_str("processor", processor)
+    reporter_opts.set_str("onFailure", register_js_function("pt_on_fail", FN_REGULAR, false, JsVal.of_undefined(), PtCb { op: "on_failure", st: st.share() }))
+
+    var otel = pt_gp(ctx_js.share(), "otel")
+    var reporter = pt_call_1(pt_gp(otel.share(), "createEventReporter"), otel, reporter_opts)
+    st.set_str("reporter", reporter)
+
+    var svc = JsVal.of_object()
+    svc.set_str("emit", register_js_function("emit", FN_REGULAR, false, JsVal.of_undefined(), PtCb { op: "emit", st: st.share() }))
+    svc.set_str("dispose", register_js_function("dispose", FN_REGULAR, false, JsVal.of_undefined(), PtCb { op: "dispose", st: st }))
+    ctx_js.set_str(SERVICE_KEY, svc.share())
+    return svc
+}
