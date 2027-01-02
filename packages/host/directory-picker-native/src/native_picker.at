@@ -1,0 +1,180 @@
+// Pure Auto `@deepseek-ai/dsh-host-directory-picker-native/native-picker` mirrored from
+// `packages/host/directory-picker-native/src/native-picker.ts`
+// (blob 99efa856bcb638c52899a3c9bde59f726f378c76) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cosmokit.index.JsVal
+use win32_dialog.DIALOG_TITLE
+use win32_dialog.pick_win32_directory
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+pub const MAC_PANEL Str = "\nObjC.import('AppKit');\nfunction run(argv) {\n  var app = $.NSApplication.sharedApplication;\n  app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);\n  var mainMenu = $.NSMenu.alloc.init;\n  mainMenu.addItem($.NSMenuItem.alloc.init);\n  var editMenu = $.NSMenu.alloc.initWithTitle('Edit');\n  var editItem = $.NSMenuItem.alloc.init;\n  editItem.submenu = editMenu;\n  mainMenu.addItem(editItem);\n  editMenu.addItemWithTitleActionKeyEquivalent('Undo', 'undo:', 'z');\n  editMenu.addItemWithTitleActionKeyEquivalent('Redo', 'redo:', 'Z');\n  editMenu.addItemWithTitleActionKeyEquivalent('Cut', 'cut:', 'x');\n  editMenu.addItemWithTitleActionKeyEquivalent('Copy', 'copy:', 'c');\n  editMenu.addItemWithTitleActionKeyEquivalent('Paste', 'paste:', 'v');\n  editMenu.addItemWithTitleActionKeyEquivalent('Select All', 'selectAll:', 'a');\n  app.mainMenu = mainMenu;\n  var panel = $.NSOpenPanel.openPanel;\n  panel.canChooseFiles = false;\n  panel.canChooseDirectories = true;\n  panel.canCreateDirectories = true;\n  panel.allowsMultipleSelection = false;\n  panel.message = argv[0];\n  $.NSOperationQueue.mainQueue.addOperationWithBlock(function() {\n    app.activateIgnoringOtherApps(true);\n  });\n  if (panel.runModal !== $.NSModalResponseOK) return '';\n  var urls = panel.URLs;\n  if (urls.count < 1) return '';\n  return ObjC.unwrap(urls.objectAtIndex(0).path);\n}"
+
+fn np_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC { return JsVal.of_undefined() }
+    return obj.get_str(key)
+}
+
+fn np_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn np_call_run(run_fn JsVal, cmd Str, argv JsVal, signal JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(cmd))
+    args.push(argv)
+    args.push(signal)
+    args.push(JsVal.of_str("hidden"))
+    return promise_resolve(proxy_apply(run_fn, JsVal.of_undefined(), args))
+}
+
+fn np_make_err(msg Str) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("Error"))
+    err.set_str("message", JsVal.of_str(msg))
+    return err
+}
+
+pub fn output_path(stdout Str) JsVal {
+    var end = stdout.len()
+    while end > 0 {
+        var cp = stdout.char_at(end - 1).to_codepoint()
+        if cp == 10 || cp == 13 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    var trimmed = stdout.sub(0, end)
+    if trimmed == "" { return JsVal.of_null() }
+    return JsVal.of_str(trimmed)
+}
+
+fn np_is_code_1(err JsVal) bool {
+    if err.tag() != TAG_OBJECT { return false }
+    var c = np_gp(err, "code")
+    return c.tag() == TAG_INT && c.as_int() == 1
+}
+
+fn np_is_missing_cmd(err JsVal) bool {
+    if err.tag() != TAG_OBJECT { return false }
+    var c = np_gp(err, "code")
+    return c.tag() == TAG_STR && c.as_str() == "ENOENT"
+}
+
+fn np_is_aborted(sig JsVal) bool {
+    var ab = np_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn np_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "stdout_path" {
+        var res = np_arg(args, 0)
+        return output_path(np_gp(res, "stdout").as_str())
+    }
+    if op == "zenity_err" {
+        var err = np_arg(args, 0)
+        var sig = np_gp(st.share(), "signal")
+        if np_is_aborted(sig.share()) { return promise_reject(err) }
+        if np_is_code_1(err.share()) { return JsVal.of_null() }
+        if !np_is_missing_cmd(err.share()) { return promise_reject(err) }
+        var run_fn = np_gp(st.share(), "run")
+        var kargv = JsVal.of_array()
+        kargv.arr_push(JsVal.of_str("--getexistingdirectory"))
+        kargv.arr_push(JsVal.of_str("."))
+        kargv.arr_push(JsVal.of_str("--title"))
+        kargv.arr_push(JsVal.of_str(DIALOG_TITLE))
+        var kp = np_call_run(run_fn, "kdialog", kargv, sig)
+        return promise_then(
+            kp,
+            register_js_function("np_ok", FN_REGULAR, false, JsVal.of_undefined(), NpCb { op: "stdout_path", st: st.share() }),
+            register_js_function("np_kerr", FN_REGULAR, false, JsVal.of_undefined(), NpCb { op: "kdialog_err", st: st }),
+        )
+    }
+    if op == "kdialog_err" {
+        var err = np_arg(args, 0)
+        var sig = np_gp(st, "signal")
+        if np_is_aborted(sig) { return promise_reject(err) }
+        if np_is_code_1(err.share()) { return JsVal.of_null() }
+        if np_is_missing_cmd(err.share()) {
+            return promise_reject(np_make_err("no supported native directory picker found (install zenity or kdialog)"))
+        }
+        return promise_reject(err)
+    }
+    return JsVal.of_undefined()
+}
+
+type NpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return np_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Cross-platform native single-directory picker using injectable `internals`.
+pub fn pick_native_directory(signal JsVal, internals JsVal) JsVal {
+    var platform = np_gp(internals.share(), "platform").as_str()
+    var run_fn = np_gp(internals.share(), "run")
+
+    if platform == "darwin" {
+        var argv = JsVal.of_array()
+        argv.arr_push(JsVal.of_str("-l"))
+        argv.arr_push(JsVal.of_str("JavaScript"))
+        argv.arr_push(JsVal.of_str("-e"))
+        argv.arr_push(JsVal.of_str(MAC_PANEL))
+        argv.arr_push(JsVal.of_str(DIALOG_TITLE))
+        var p = np_call_run(run_fn, "osascript", argv, signal)
+        return promise_then(
+            p,
+            register_js_function("np_ok", FN_REGULAR, false, JsVal.of_undefined(), NpCb { op: "stdout_path", st: JsVal.of_object() }),
+            JsVal.of_undefined(),
+        )
+    }
+
+    if platform == "win32" {
+        var pick_w = np_gp(internals, "pickWin32Dialog")
+        if pick_w.tag() == TAG_FUNC {
+            var wargs = List<JsVal>.new()
+            wargs.push(signal)
+            return proxy_apply(pick_w, JsVal.of_undefined(), wargs)
+        }
+        return pick_win32_directory(signal, JsVal.of_object())
+    }
+
+    if platform == "linux" {
+        var zargv = JsVal.of_array()
+        zargv.arr_push(JsVal.of_str("--file-selection"))
+        zargv.arr_push(JsVal.of_str("--directory"))
+        zargv.arr_push(JsVal.of_str("--title=" + DIALOG_TITLE))
+        var zp = np_call_run(run_fn.share(), "zenity", zargv, signal.share())
+        var st = JsVal.of_object()
+        st.set_str("signal", signal)
+        st.set_str("run", run_fn)
+        return promise_then(
+            zp,
+            register_js_function("np_ok", FN_REGULAR, false, JsVal.of_undefined(), NpCb { op: "stdout_path", st: st.share() }),
+            register_js_function("np_zerr", FN_REGULAR, false, JsVal.of_undefined(), NpCb { op: "zenity_err", st: st }),
+        )
+    }
+
+    return promise_reject(np_make_err("native directory picker is unsupported on " + platform))
+}
