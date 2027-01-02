@@ -1,0 +1,786 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-client-file-upload` (PLAN-233).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.sym_dispose
+use dsh_typert_protocol.index.remote_error_create
+use dsh_client_file_upload.protocol.FILE_UPLOAD_PATH
+use dsh_client_file_upload.protocol.FILE_UPLOAD_ROUTE
+use dsh_client_file_upload.http_route.handle_file_upload_http
+use dsh_client_file_upload.index.file_uploads_create
+use dsh_client_file_upload.client.runtime.file_upload_worker
+use dsh_client_file_upload.client.runtime.set_file_upload_globals_provider
+use dsh_client_file_upload.client.index.apply
+use dsh_client_file_upload.client.index.client_inject
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC && obj.tag() != TAG_ARRAY) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn str_or(v JsVal, def Str) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return def
+}
+
+fn has_key(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT { return false }
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).clone() == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn starts_with(s Str, p Str) bool {
+    if p.len() > s.len() { return false }
+    return s.slice(0, p.len()).to(Str) == p
+}
+
+fn contains(s Str, needle Str) bool {
+    var nlen = needle.len()
+    var i = 0
+    while i + nlen <= s.len() {
+        if s.slice(i, i + nlen).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(case_id Str, step int, op Str, payload JsVal) void {
+    var env = JsVal.of_object()
+    env.set_str("case", JsVal.of_str(case_id))
+    env.set_str("step", JsVal.of_int(step))
+    env.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        env.set_str(k.clone(), gp(payload.share(), k))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(env))
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    box.set_str("rejected", JsVal.of_bool(false))
+    if is_nullable(p.share()) || p.tag() != TAG_OBJECT {
+        box.set_str("done", JsVal.of_bool(true))
+        box.set_str("val", p)
+        return box
+    }
+    var tf = gp(p.share(), "then")
+    if tf.tag() != TAG_FUNC {
+        box.set_str("done", JsVal.of_bool(true))
+        box.set_str("val", p)
+        return box
+    }
+    var _r = call_2(tf, p, mk_cb("ok_cb", box.share()), mk_cb("err_cb", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn flush(n int) void {
+    var i = 0
+    while i < n {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), Cb { op: op, st: st })
+}
+
+type Cb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = Cb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_bytes(xs List<int>) JsVal {
+    var a = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        a.arr_push(JsVal.of_int(xs.get(i)))
+        i = i + 1
+    }
+    return a
+}
+
+fn mk_stream(chunks JsVal) JsVal {
+    var sst = JsVal.of_object()
+    sst.set_str("chunks", chunks)
+    var s = JsVal.of_object()
+    s.set_str("getReader", mk_cb("st_get_reader", sst.share()))
+    s.set_prop(JsKey.sym(sym_async_iterator()), mk_cb("st_get_reader", sst))
+    return s
+}
+
+fn mk_req(method Str, url Str, ct Str, body JsVal) JsVal {
+    var hm = JsVal.of_object()
+    if ct.len() > 0 { hm.set_str("content-type", JsVal.of_str(ct)) }
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("get", mk_cb("hdr_get", hm))
+    var ac = create_abort_controller()
+    var req = JsVal.of_object()
+    req.set_str("method", JsVal.of_str(method))
+    req.set_str("url", JsVal.of_str(url))
+    req.set_str("headers", hdrs)
+    req.set_str("body", body)
+    req.set_str("signal", gp(ac, "signal"))
+    return req
+}
+
+fn mk_host_ctx(origin Str) JsVal {
+    var hdr = JsVal.of_object()
+    hdr.set_str("origin", JsVal.of_str(origin))
+    var sess = JsVal.of_object()
+    sess.set_str("header", hdr)
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("s1"))
+    agent.set_str("session", sess.share())
+    var amap = JsVal.of_object()
+    amap.set_str("s1", agent.share())
+    var agents_svc = JsVal.of_object()
+    agents_svc.set_str("get", mk_cb("agents_get", amap))
+
+    var mtypes = JsVal.of_array()
+    mtypes.arr_push(JsVal.of_str("image/png"))
+    mtypes.arr_push(JsVal.of_str("image/jpeg"))
+    var lim = JsVal.of_object()
+    lim.set_str("mediaTypes", mtypes)
+    lim.set_str("maxImageBytes", JsVal.of_int(5))
+    lim.set_str("maxMessageImageBytes", JsVal.of_int(4))
+    var att_svc = JsVal.of_object()
+    att_svc.set_str("imageLimits", lim)
+    att_svc.set_str("isAttachmentError", mk_cb("is_att_err", JsVal.of_undefined()))
+    att_svc.set_str("admitEncodedFile", mk_cb("admit_enc", JsVal.of_undefined()))
+    att_svc.set_str("saveFileStream", mk_cb("save_file_stream", JsVal.of_undefined()))
+    att_svc.set_str("saveImages", mk_cb("save_images", JsVal.of_undefined()))
+
+    var holder = JsVal.of_object()
+    var cmd_svc = JsVal.of_object()
+    cmd_svc.set_str("registerFileReceiptResolver", mk_cb("reg_cmd", holder.share()))
+    var f_reg = JsVal.of_object()
+    f_reg.set_str("register", mk_cb("reg_route", holder.share()))
+    var conn_svc = JsVal.of_object()
+    conn_svc.set_str("fetch", f_reg)
+
+    var ctx = Context.new().js_val
+    var _p1 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("agents"), agents_svc)
+    var _p2 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("attachments"), att_svc)
+    var _p3 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("commands"), cmd_svc)
+    var _p4 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("connection"), conn_svc)
+    var svc = file_uploads_create(ctx.share())
+    var out = JsVal.of_object()
+    out.set_str("ctx", ctx)
+    out.set_str("agent", agent)
+    out.set_str("session", sess)
+    out.set_str("svc", svc)
+    out.set_str("holder", holder)
+    return out
+}
+
+fn dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ok_cb" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("rejected", JsVal.of_bool(false))
+        st.set_str("val", arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "err_cb" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("rejected", JsVal.of_bool(true))
+        st.set_str("val", arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "hdr_get" { return gp(st, str_or(arg(args, 0), "")) }
+    if op == "ret_st" { return st }
+    if op == "agents_get" { return gp(st, str_or(arg(args, 0), "")) }
+    if op == "is_att_err" {
+        var f = gp(arg(args, 0), "__isAtt")
+        return JsVal.of_bool(f.tag() == TAG_BOOL && f.as_bool())
+    }
+    if op == "admit_enc" {
+        var req = arg(args, 0)
+        var nm = gp(req, "name")
+        var f = JsVal.of_object()
+        f.set_str("attachmentId", JsVal.of_str("att-enc"))
+        f.set_str("name", JsVal.of_str(str_or(nm, "f.bin")))
+        f.set_str("bytes", JsVal.of_int(3))
+        return promise_resolve(f)
+    }
+    if op == "save_file_stream" {
+        var req = arg(args, 0)
+        var nm = str_or(gp(req.share(), "name"), "s.bin")
+        var data = gp(req, "data")
+        var g_fn = proxy_get(data.share(), JsKey.sym(sym_async_iterator()), data.share())
+        var total = 0
+        if g_fn.tag() == TAG_FUNC {
+            var it = call_0(g_fn, data)
+            var guard = 0
+            while guard < 64 {
+                var r = gp(await_p(call_0(gp(it.share(), "next"), it.share())), "val")
+                var dv = gp(r.share(), "done")
+                if dv.tag() == TAG_BOOL && dv.as_bool() { break }
+                var chunk = gp(r, "value")
+                if chunk.tag() == TAG_ARRAY { total = total + chunk.arr_len() }
+                guard = guard + 1
+            }
+        }
+        if nm == "fail-att" {
+            var e = new_error_with_stack("bad att", "Error: bad att")
+            e.set_str("__isAtt", JsVal.of_bool(true))
+            e.set_str("code", JsVal.of_str("BAD_FILE"))
+            return promise_reject(e)
+        }
+        if nm == "fail-raw" {
+            return promise_reject(new_error_with_stack("disk full", "Error: disk full"))
+        }
+        var f = JsVal.of_object()
+        f.set_str("attachmentId", JsVal.of_str("att-str"))
+        f.set_str("name", JsVal.of_str(nm))
+        f.set_str("bytes", JsVal.of_int(total))
+        return promise_resolve(f)
+    }
+    if op == "save_images" {
+        var items = arg(args, 0)
+        var out = JsVal.of_array()
+        var i = 0
+        while i < items.arr_len() {
+            var it = items.arr_get(i)
+            var r = JsVal.of_object()
+            r.set_str("attachmentId", JsVal.of_str("img-1"))
+            r.set_str("mediaType", gp(it.share(), "mediaType"))
+            r.set_str("bytes", JsVal.of_int(gp(it.share(), "data").arr_len()))
+            r.set_str("width", JsVal.of_int(10))
+            r.set_str("height", JsVal.of_int(20))
+            var nm = gp(it, "name")
+            if nm.tag() == TAG_STR { r.set_str("name", nm) }
+            out.arr_push(r)
+            i = i + 1
+        }
+        return promise_resolve(out)
+    }
+    if op == "reg_cmd" {
+        st.set_str("cmdResolver", arg(args, 0))
+        return mk_cb("noop", JsVal.of_undefined())
+    }
+    if op == "reg_route" {
+        st.set_str("route", arg(args, 0))
+        return mk_cb("noop", JsVal.of_undefined())
+    }
+    if op == "st_get_reader" {
+        var rst = JsVal.of_object()
+        rst.set_str("chunks", gp(st, "chunks"))
+        rst.set_str("idx", JsVal.of_int(0))
+        var rd = JsVal.of_object()
+        rd.set_str("read", mk_cb("st_read", rst.share()))
+        rd.set_str("next", mk_cb("st_read", rst))
+        rd.set_str("releaseLock", mk_cb("noop", JsVal.of_undefined()))
+        return rd
+    }
+    if op == "st_read" {
+        var chunks = gp(st.share(), "chunks")
+        var idx = gp(st.share(), "idx").as_int()
+        var r = JsVal.of_object()
+        if idx >= chunks.arr_len() {
+            r.set_str("done", JsVal.of_bool(true))
+            r.set_str("value", JsVal.of_undefined())
+            return promise_resolve(r)
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        r.set_str("done", JsVal.of_bool(false))
+        r.set_str("value", chunks.arr_get(idx))
+        return promise_resolve(r)
+    }
+    if op == "res_missing" {
+        var det = JsVal.of_object()
+        det.set_str("sessionId", JsVal.of_str("cold"))
+        return promise_reject(remote_error_create("session/not-found", "missing", det, JsVal.of_undefined()))
+    }
+    if op == "res_dummy" { return promise_resolve(st) }
+    if op == "push_msg" { st.arr_push(arg(args, 0)); return JsVal.of_undefined() }
+    if op == "make_xhr" {
+        var up = JsVal.of_object()
+        up.set_str("onprogress", JsVal.of_null())
+        var x = JsVal.of_object()
+        x.set_str("upload", up)
+        x.set_str("status", JsVal.of_int(200))
+        x.set_str("responseText", JsVal.of_str("ok-blob"))
+        x.set_str("withCredentials", JsVal.of_bool(false))
+        x.set_str("open", mk_cb("noop", JsVal.of_undefined()))
+        x.set_str("setRequestHeader", mk_cb("noop", JsVal.of_undefined()))
+        x.set_str("send", mk_cb("xhr_send", x.share()))
+        return x
+    }
+    if op == "xhr_send" {
+        var up = gp(st.share(), "upload")
+        var pfn = gp(up, "onprogress")
+        var p1 = JsVal.of_object()
+        p1.set_str("loaded", JsVal.of_int(2))
+        p1.set_str("lengthComputable", JsVal.of_bool(true))
+        p1.set_str("total", JsVal.of_int(3))
+        var _r1 = call_1(pfn.share(), JsVal.of_undefined(), p1)
+        var p2 = JsVal.of_object()
+        p2.set_str("loaded", JsVal.of_int(3))
+        p2.set_str("lengthComputable", JsVal.of_bool(false))
+        p2.set_str("total", JsVal.of_int(0))
+        var _r2 = call_1(pfn, JsVal.of_undefined(), p2)
+        var _r3 = call_1(gp(st, "onload"), JsVal.of_undefined(), JsVal.of_object())
+        return JsVal.of_undefined()
+    }
+    if op == "worker_fetch" {
+        var init = arg(args, 1)
+        st.set_str("duplex", gp(init, "duplex"))
+        var r = JsVal.of_object()
+        r.set_str("status", JsVal.of_int(200))
+        r.set_str("text", mk_cb("ret_val_p", JsVal.of_str("ok-stream")))
+        return promise_resolve(r)
+    }
+    if op == "ret_val_p" { return promise_resolve(st) }
+    if op == "rt_fetch" {
+        var p = str_or(arg(args, 0), "")
+        st.set_str("lastPath", JsVal.of_str(p.clone()))
+        if contains(p.clone(), "name=badshape") {
+            var r = JsVal.of_object()
+            r.set_str("status", JsVal.of_int(200))
+            r.set_str("text", mk_cb("ret_val_p", JsVal.of_str("{\"ok\":true,\"value\":{\"receiptId\":\"r\"}}")))
+            return promise_resolve(r)
+        }
+        if contains(p.clone(), "name=bad") {
+            var r = JsVal.of_object()
+            r.set_str("status", JsVal.of_int(500))
+            r.set_str("text", mk_cb("ret_val_p", JsVal.of_str("{\"ok\":true,\"value\":{\"receiptId\":\"rf\",\"file\":{\"attachmentId\":\"af\",\"name\":\"x.txt\",\"bytes\":3}}}")))
+            return promise_resolve(r)
+        }
+        if contains(p, "mediaType=") {
+            var r = JsVal.of_object()
+            r.set_str("status", JsVal.of_int(200))
+            r.set_str("text", mk_cb("ret_val_p", JsVal.of_str("{\"ok\":true,\"value\":{\"receiptId\":\"ri\",\"image\":{\"attachmentId\":\"ai\",\"mediaType\":\"image/png\",\"bytes\":4,\"width\":10,\"height\":10}}}")))
+            return promise_resolve(r)
+        }
+        var r2 = JsVal.of_object()
+        r2.set_str("status", JsVal.of_int(200))
+        r2.set_str("text", mk_cb("ret_val_p", JsVal.of_str("{\"ok\":true,\"value\":{\"receiptId\":\"rf\",\"file\":{\"attachmentId\":\"af\",\"name\":\"x.txt\",\"bytes\":3}}}")))
+        return promise_resolve(r2)
+    }
+    if op == "remote_upload" {
+        var req = arg(args, 1)
+        st.set_str("gotB64", gp(req.share(), "data"))
+        var fo = JsVal.of_object()
+        fo.set_str("attachmentId", JsVal.of_str("ar"))
+        fo.set_str("name", JsVal.of_str(str_or(gp(req, "name"), "b")))
+        fo.set_str("bytes", JsVal.of_int(3))
+        var vo = JsVal.of_object()
+        vo.set_str("receiptId", JsVal.of_str("rr"))
+        vo.set_str("file", fo)
+        var ro = JsVal.of_object()
+        ro.set_str("ok", JsVal.of_bool(true))
+        ro.set_str("value", vo)
+        return promise_resolve(ro)
+    }
+    return JsVal.of_undefined()
+}
+
+fn case_1() void {
+    var id = "case_1_protocol_and_http_route"
+    var h = mk_host_ctx("user")
+    var svc = gp(h.share(), "svc")
+    var r405 = gp(await_p(handle_file_upload_http(svc.share(), mk_req("GET", "http://127.0.0.1" + FILE_UPLOAD_PATH, "", JsVal.of_null()))), "val")
+    var r415 = gp(await_p(handle_file_upload_http(svc.share(), mk_req("POST", "http://127.0.0.1" + FILE_UPLOAD_PATH, "text/plain", JsVal.of_null()))), "val")
+    var r400 = gp(await_p(handle_file_upload_http(svc.share(), mk_req("POST", "http://127.0.0.1" + FILE_UPLOAD_PATH, "application/octet-stream", JsVal.of_null()))), "val")
+
+    var b1 = List<int>.new()
+    b1.push(1); b1.push(2); b1.push(3)
+    var c1 = JsVal.of_array()
+    c1.arr_push(mk_bytes(b1))
+    var r_ok = gp(await_p(handle_file_upload_http(svc.share(), mk_req("POST", "http://127.0.0.1" + FILE_UPLOAD_PATH + "?sessionId=s1&name=a%20b.txt", "application/octet-stream", mk_stream(c1)))), "val")
+    var j_ok = gp(await_p(call_0(gp(r_ok.share(), "json"), r_ok.share())), "val")
+
+    var b2 = List<int>.new()
+    b2.push(1); b2.push(2); b2.push(3); b2.push(4)
+    var c2 = JsVal.of_array()
+    c2.arr_push(mk_bytes(b2))
+    var r_img = gp(await_p(handle_file_upload_http(svc.share(), mk_req("POST", "http://127.0.0.1" + FILE_UPLOAD_PATH + "?sessionId=s1&mediaType=image%2Fpng", "application/octet-stream", mk_stream(c2)))), "val")
+    var j_img = gp(await_p(call_0(gp(r_img.share(), "json"), r_img)), "val")
+
+    var b3 = List<int>.new()
+    b3.push(1)
+    var c3 = JsVal.of_array()
+    c3.arr_push(mk_bytes(b3))
+    var r_err = gp(await_p(handle_file_upload_http(svc.share(), mk_req("POST", "http://127.0.0.1" + FILE_UPLOAD_PATH + "?sessionId=s1&name=fail-att", "application/octet-stream", mk_stream(c3)))), "val")
+    var j_err = gp(await_p(call_0(gp(r_err.share(), "json"), r_err)), "val")
+
+    var b4 = List<int>.new()
+    b4.push(1)
+    var c4 = JsVal.of_array()
+    c4.arr_push(mk_bytes(b4))
+    var r_raw = gp(await_p(handle_file_upload_http(svc, mk_req("POST", "http://127.0.0.1" + FILE_UPLOAD_PATH + "?sessionId=s1&name=fail-raw", "application/octet-stream", mk_stream(c4)))), "val")
+    var j_raw = gp(await_p(call_0(gp(r_raw.share(), "json"), r_raw)), "val")
+
+    var h405 = gp(r405.share(), "headers")
+    var allow405 = call_1(gp(h405.share(), "get"), h405, JsVal.of_str("allow"))
+    var h_ok = gp(r_ok.share(), "headers")
+    var ok_cache = call_1(gp(h_ok.share(), "get"), h_ok, JsVal.of_str("cache-control"))
+    var reg_route = gp(gp(h, "holder"), "route")
+
+    var out = JsVal.of_object()
+    out.set_str("path", JsVal.of_str(FILE_UPLOAD_PATH))
+    out.set_str("route", JsVal.of_str(FILE_UPLOAD_ROUTE))
+    out.set_str("s405", gp(r405, "status"))
+    out.set_str("allow405", JsVal.of_str(str_or(allow405, "")))
+    out.set_str("s415", gp(r415, "status"))
+    out.set_str("s400", gp(r400, "status"))
+    out.set_str("okStatus", gp(r_ok, "status"))
+    out.set_str("okCache", JsVal.of_str(str_or(ok_cache, "")))
+    out.set_str("okOk", gp(j_ok.share(), "ok"))
+    out.set_str("okFileName", gp(gp(gp(j_ok.share(), "value"), "file"), "name"))
+    out.set_str("okFileBytes", gp(gp(gp(j_ok, "value"), "file"), "bytes"))
+    out.set_str("imgOk", gp(j_img.share(), "ok"))
+    out.set_str("imgMt", gp(gp(gp(j_img.share(), "value"), "image"), "mediaType"))
+    out.set_str("imgBytes", gp(gp(gp(j_img, "value"), "image"), "bytes"))
+    out.set_str("errOk", gp(j_err.share(), "ok"))
+    out.set_str("errCode", gp(gp(j_err.share(), "error"), "code"))
+    out.set_str("errReason", gp(gp(gp(j_err, "error"), "details"), "reason"))
+    out.set_str("rawCode", gp(gp(j_raw, "error"), "code"))
+    out.set_str("routeRegistered", JsVal.of_bool(str_or(gp(reg_route, "path"), "") == FILE_UPLOAD_PATH))
+    emit(id.clone(), 1, "http_route", out)
+    say("CASE_PASS|" + id)
+}
+
+fn case_2() void {
+    var id = "case_2_file_uploads_service_receipts_and_guards"
+    var h = mk_host_ctx("user")
+    var ctx = gp(h.share(), "ctx")
+    var agent = gp(h.share(), "agent")
+    var sess = gp(h.share(), "session")
+    var svc = gp(h.share(), "svc")
+    var cmd_res = gp(gp(h, "holder"), "cmdResolver")
+
+    var unreg = call_1(gp(svc.share(), "registerAgentResolver"), svc.share(), mk_cb("res_missing", JsVal.of_undefined()))
+    var dup_err = false
+    try { var _x = call_1(gp(svc.share(), "registerAgentResolver"), svc.share(), mk_cb("res_dummy", agent.share())) } catch _e { dup_err = true }
+    var _u = call_0(unreg, JsVal.of_undefined())
+
+    var ac = create_abort_controller()
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), new_error_with_stack("nope", "Error: nope"))
+    var r_enc_ab = JsVal.of_object()
+    r_enc_ab.set_str("data", JsVal.of_str("AA=="))
+    var aborted_err = false
+    try {
+        var b = await_p(call_3(gp(svc.share(), "upload"), svc.share(), agent.share(), r_enc_ab, gp(ac, "signal")))
+        if b.tag() == TAG_OBJECT && gp(b, "rejected").tag() == TAG_BOOL && gp(b, "rejected").as_bool() { aborted_err = true }
+    } catch _e2 { aborted_err = true }
+
+    var r_enc = JsVal.of_object()
+    r_enc.set_str("data", JsVal.of_str("AQID"))
+    r_enc.set_str("name", JsVal.of_str("doc.txt"))
+    var ac2 = create_abort_controller()
+    var f1 = gp(await_p(call_3(gp(svc.share(), "upload"), svc.share(), agent.share(), r_enc, gp(ac2, "signal"))), "val")
+
+    var ib = List<int>.new()
+    ib.push(1); ib.push(2)
+    var ic = JsVal.of_array()
+    ic.arr_push(mk_bytes(ib))
+    var ireq = JsVal.of_object()
+    ireq.set_str("sessionId", JsVal.of_str("s1"))
+    ireq.set_str("data", mk_stream(ic))
+    ireq.set_str("mediaType", JsVal.of_str("image/png"))
+    var img1 = gp(await_p(call_1(gp(svc.share(), "uploadImageStream"), svc.share(), ireq)), "val")
+
+    var f1_rid = gp(f1, "receiptId")
+    var img1_rid = gp(img1, "receiptId")
+    var cmd_file_found = !is_nullable(call_2(cmd_res.share(), JsVal.of_undefined(), agent.share(), f1_rid.share()))
+    var cmd_img_hidden = is_nullable(call_2(cmd_res, JsVal.of_undefined(), agent.share(), img1_rid.share()))
+
+    var bad_req = JsVal.of_object()
+    bad_req.set_str("sessionId", JsVal.of_str("s1"))
+    bad_req.set_str("data", mk_stream(JsVal.of_array()))
+    bad_req.set_str("mediaType", JsVal.of_str("image/bmp"))
+    var b_bad_mt = await_p(call_1(gp(svc.share(), "uploadImageStream"), svc.share(), bad_req))
+    var bad_img_code = str_or(gp(gp(gp(b_bad_mt, "val"), "details"), "reason"), "")
+
+    var big_b = List<int>.new()
+    big_b.push(1); big_b.push(2); big_b.push(3); big_b.push(4); big_b.push(5)
+    var big_c = JsVal.of_array()
+    big_c.arr_push(mk_bytes(big_b))
+    var big_req = JsVal.of_object()
+    big_req.set_str("sessionId", JsVal.of_str("s1"))
+    big_req.set_str("data", mk_stream(big_c))
+    big_req.set_str("mediaType", JsVal.of_str("image/png"))
+    var b_big = await_p(call_1(gp(svc.share(), "uploadImageStream"), svc.share(), big_req))
+    var too_large_code = str_or(gp(gp(gp(b_big, "val"), "details"), "reason"), "")
+
+    var rids = JsVal.of_array()
+    rids.arr_push(f1_rid.share())
+    var b_roll = call_3(gp(svc.share(), "bindPrompt"), svc.share(), agent.share(), rids.share(), JsVal.of_str("req-1"))
+    var _d1 = call_0(proxy_get(b_roll.share(), JsKey.sym(sym_dispose()), b_roll.share()), b_roll)
+    var _rt1 = call_2(gp(svc.share(), "retirePrompt"), svc.share(), agent.share(), JsVal.of_str("req-1"))
+    var kept_roll = !is_nullable(call_2(gp(svc.share(), "resolve"), svc.share(), agent.share(), f1_rid.share()))
+
+    var b_commit = call_3(gp(svc.share(), "bindPrompt"), svc.share(), agent.share(), rids, JsVal.of_str("req-2"))
+    var _cm = call_0(gp(b_commit.share(), "commit"), b_commit.share())
+    var _d2 = call_0(proxy_get(b_commit.share(), JsKey.sym(sym_dispose()), b_commit.share()), b_commit)
+    var ev_src = JsVal.of_object()
+    ev_src.set_str("kind", JsVal.of_str("user"))
+    ev_src.set_str("rpcId", JsVal.of_str("req-2"))
+    var ev_data = JsVal.of_object()
+    ev_data.set_str("source", ev_src)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("data", ev_data)
+    var _em1 = call_3(gp(ctx.share(), "emit"), ctx.share(), JsVal.of_str("session/event"), sess.share(), ev)
+    var gone_ev = is_nullable(call_2(gp(svc.share(), "resolve"), svc.share(), agent.share(), f1_rid))
+
+    var bind_miss_code = ""
+    try {
+        var urids = JsVal.of_array()
+        urids.arr_push(JsVal.of_str("unknown"))
+        var _bx = call_3(gp(svc.share(), "bindPrompt"), svc.share(), agent.share(), urids, JsVal.of_str("req-x"))
+    } catch m {
+        bind_miss_code = str_or(gp(gp(take_thrown_val(m), "details"), "reason"), "")
+    }
+
+    var _em2 = call_2(gp(ctx.share(), "emit"), ctx, JsVal.of_str("session/disposed"), sess)
+    var gone_disp = is_nullable(call_2(gp(svc.share(), "resolve"), svc, agent, img1_rid))
+
+    var h_sub = mk_host_ctx("subagent")
+    var sub_svc = gp(h_sub.share(), "svc")
+    var sub_agent = gp(h_sub, "agent")
+    var sr = JsVal.of_object()
+    sr.set_str("data", JsVal.of_str("AA=="))
+    var ac3 = create_abort_controller()
+    var b_sub = await_p(call_3(gp(sub_svc.share(), "upload"), sub_svc, sub_agent, sr, gp(ac3, "signal")))
+    var sub_err_code = str_or(gp(gp(gp(b_sub, "val"), "details"), "reason"), "")
+
+    var out = JsVal.of_object()
+    out.set_str("dupResolverErr", JsVal.of_bool(dup_err))
+    out.set_str("abortedErr", JsVal.of_bool(aborted_err))
+    out.set_str("cmdFileFound", JsVal.of_bool(cmd_file_found))
+    out.set_str("cmdImgHidden", JsVal.of_bool(cmd_img_hidden))
+    out.set_str("badImgTypeCode", JsVal.of_str(bad_img_code))
+    out.set_str("tooLargeCode", JsVal.of_str(too_large_code))
+    out.set_str("keptAfterRollback", JsVal.of_bool(kept_roll))
+    out.set_str("goneAfterEvent", JsVal.of_bool(gone_ev))
+    out.set_str("bindMissingCode", JsVal.of_str(bind_miss_code))
+    out.set_str("goneAfterDispose", JsVal.of_bool(gone_disp))
+    out.set_str("subErrCode", JsVal.of_str(sub_err_code))
+    emit(id.clone(), 1, "service_guards", out)
+    say("CASE_PASS|" + id)
+}
+
+fn case_3() void {
+    var id = "case_3_file_upload_worker_blob_and_stream"
+    var blob_msgs = JsVal.of_array()
+    var stream_msgs = JsVal.of_array()
+    var bad_msgs = JsVal.of_array()
+
+    var xhr_scope = JsVal.of_object()
+    xhr_scope.set_str("postMessage", mk_cb("push_msg", blob_msgs.share()))
+    file_upload_worker(xhr_scope.share(), mk_cb("make_xhr", JsVal.of_undefined()), JsVal.of_undefined())
+    var fblob = JsVal.of_object()
+    fblob.set_str("_isBlob", JsVal.of_bool(true))
+    var bh = JsVal.of_object()
+    bh.set_str("content-type", JsVal.of_str("application/octet-stream"))
+    var bd = JsVal.of_object()
+    bd.set_str("url", JsVal.of_str("http://h/u"))
+    bd.set_str("body", fblob)
+    bd.set_str("headers", bh)
+    var be = JsVal.of_object()
+    be.set_str("data", bd)
+    var _m1 = call_1(gp(xhr_scope.share(), "onmessage"), xhr_scope, be)
+
+    var st_scope = JsVal.of_object()
+    st_scope.set_str("postMessage", mk_cb("push_msg", stream_msgs.share()))
+    var fst = JsVal.of_object()
+    file_upload_worker(st_scope.share(), JsVal.of_undefined(), mk_cb("worker_fetch", fst.share()))
+    var sb1 = List<int>.new()
+    sb1.push(1); sb1.push(2)
+    var sb2 = List<int>.new()
+    sb2.push(3)
+    var sc = JsVal.of_array()
+    sc.arr_push(mk_bytes(sb1))
+    sc.arr_push(mk_bytes(sb2))
+    var sd = JsVal.of_object()
+    sd.set_str("url", JsVal.of_str("http://h/u"))
+    sd.set_str("body", mk_stream(sc))
+    sd.set_str("headers", JsVal.of_object())
+    var se = JsVal.of_object()
+    se.set_str("data", sd)
+    var _m2 = call_1(gp(st_scope.share(), "onmessage"), st_scope, se)
+    flush(20)
+
+    var bad_scope = JsVal.of_object()
+    bad_scope.set_str("postMessage", mk_cb("push_msg", bad_msgs.share()))
+    file_upload_worker(bad_scope.share(), JsVal.of_undefined(), JsVal.of_undefined())
+    var bad_d = JsVal.of_object()
+    bad_d.set_str("url", JsVal.of_str("http://h/u"))
+    bad_d.set_str("body", JsVal.of_str("not-a-body"))
+    bad_d.set_str("headers", JsVal.of_object())
+    var bad_e = JsVal.of_object()
+    bad_e.set_str("data", bad_d)
+    var _m3 = call_1(gp(bad_scope.share(), "onmessage"), bad_scope, bad_e)
+
+    var b_kinds = JsVal.of_array()
+    var bi = 0
+    while bi < blob_msgs.arr_len() {
+        b_kinds.arr_push(gp(blob_msgs.arr_get(bi), "kind"))
+        bi = bi + 1
+    }
+    var s_kinds = JsVal.of_array()
+    var s_loaded = JsVal.of_array()
+    var si = 0
+    while si < stream_msgs.arr_len() {
+        var sm = stream_msgs.arr_get(si)
+        var sk = gp(sm.share(), "kind")
+        s_kinds.arr_push(sk.share())
+        if str_or(sk, "") == "progress" {
+            s_loaded.arr_push(gp(sm, "loaded"))
+        }
+        si = si + 1
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("blobKinds", b_kinds)
+    out.set_str("blobTotal0", gp(blob_msgs.arr_get(0), "total"))
+    out.set_str("blobHasTotal1", JsVal.of_bool(has_key(blob_msgs.arr_get(1), "total")))
+    out.set_str("blobStatus", gp(blob_msgs.arr_get(2), "status"))
+    out.set_str("blobBody", gp(blob_msgs.arr_get(2), "body"))
+    out.set_str("streamKinds", s_kinds)
+    out.set_str("streamLoaded", s_loaded)
+    out.set_str("gotDuplex", gp(fst, "duplex"))
+    out.set_str("streamBody", gp(stream_msgs.arr_get(stream_msgs.arr_len() - 1), "body"))
+    out.set_str("badMsg", gp(bad_msgs.arr_get(0), "message"))
+    emit(id.clone(), 1, "worker", out)
+    say("CASE_PASS|" + id)
+}
+
+fn case_4() void {
+    var id = "case_4_file_upload_runtime_and_validators"
+    var fst = JsVal.of_object()
+    var hook = JsVal.of_object()
+    hook.set_str("fetch", mk_cb("rt_fetch", fst.share()))
+    var globs = JsVal.of_object()
+    globs.set_str("__DSH_FILE_UPLOAD__", hook)
+    set_file_upload_globals_provider(mk_cb("ret_st", globs))
+
+    var rst = JsVal.of_object()
+    var rem_fu = JsVal.of_object()
+    rem_fu.set_str("upload", mk_cb("remote_upload", rst.share()))
+    var rem = JsVal.of_object()
+    rem.set_str("fileUploads", rem_fu)
+    var ctx = Context.new().js_val
+    var _pr = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("remote"), rem)
+    var _ap = apply(ctx.share())
+    flush(8)
+    var rt = call_1(gp(ctx.share(), "get"), ctx, JsVal.of_str("fileUpload"))
+
+    var bs = List<int>.new()
+    bs.push(1); bs.push(2); bs.push(3)
+    var r_bytes = gp(await_p(call_3(gp(rt.share(), "upload"), rt.share(), JsVal.of_str("s1"), mk_bytes(bs), JsVal.of_str("b.bin"))), "val")
+
+    var fblob = JsVal.of_object()
+    fblob.set_str("_isBlob", JsVal.of_bool(true))
+    var r_blob = gp(await_p(call_3(gp(rt.share(), "upload"), rt.share(), JsVal.of_str("s1"), fblob.share(), JsVal.of_str("x.txt"))), "val")
+    var blob_path = gp(fst, "lastPath")
+    var r_img = gp(await_p(call_3(gp(rt.share(), "uploadImage"), rt.share(), JsVal.of_str("s1"), fblob.share(), JsVal.of_str("image/png"))), "val")
+
+    var http500_err = false
+    var b500 = await_p(call_3(gp(rt.share(), "upload"), rt.share(), JsVal.of_str("s1"), fblob.share(), JsVal.of_str("bad")))
+    if gp(b500, "rejected").tag() == TAG_BOOL && gp(b500, "rejected").as_bool() { http500_err = true }
+
+    var badshape_err = false
+    var bshp = await_p(call_3(gp(rt.share(), "upload"), rt, JsVal.of_str("s1"), fblob, JsVal.of_str("badshape")))
+    if gp(bshp, "rejected").tag() == TAG_BOOL && gp(bshp, "rejected").as_bool() { badshape_err = true }
+    set_file_upload_globals_provider(JsVal.of_undefined())
+
+    var out = JsVal.of_object()
+    out.set_str("clientInject", client_inject())
+    out.set_str("gotB64", gp(rst, "gotB64"))
+    out.set_str("bytesReceipt", gp(gp(r_bytes, "value"), "receiptId"))
+    out.set_str("blobPath", blob_path)
+    out.set_str("blobReceipt", gp(gp(r_blob, "value"), "receiptId"))
+    out.set_str("imgReceipt", gp(gp(r_img.share(), "value"), "receiptId"))
+    out.set_str("imgMt", gp(gp(gp(r_img, "value"), "image"), "mediaType"))
+    out.set_str("http500Err", JsVal.of_bool(http500_err))
+    out.set_str("badShapeErr", JsVal.of_bool(badshape_err))
+    emit(id.clone(), 1, "runtime", out)
+    say("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    say("ALL_SPEC_PASS|4")
+}

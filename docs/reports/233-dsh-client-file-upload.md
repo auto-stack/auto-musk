@@ -1,0 +1,22 @@
+# Delivery Report: PLAN-233 (`@deepseek-ai/dsh-client-file-upload`, 7/7 — CLOSES Stage A)
+
+- **Status**: Completed, Reviewed (`VERDICT: PASS`, `blocking_findings: 0`), Verified (`4/4 OK`, 8/8 mutations killed)
+- **Frozen Upstream**: `D:/github/deepseek-harness @ 9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
+- **Files Ported (7/7 closure — Stage A 100% closed)**:
+  - `packages/client/file-upload/src/types.at` ← `src/types.ts` (`669b4670cccba44d2497bbf28ff33c81829b558f`)
+  - `packages/client/file-upload/src/protocol.at` ← `src/protocol.ts` (`17edde2a70c773fd9cea044cc360e570c7852e42`)
+  - `packages/client/file-upload/src/http_route.at` ← `src/http-route.ts` (`b03c4b9562f385ac648f3cbfa41b344228c797e7`)
+  - `packages/client/file-upload/src/index.at` ← `src/index.ts` (`1dfefe642b305c0c5b830680a54361826878b203`)
+  - `packages/client/file-upload/src/client/contract.at` ← `src/client/contract.ts` (`758aaa6d81316bb1ef35c6c8028874b17081e250`)
+  - `packages/client/file-upload/src/client/runtime.at` ← `src/client/runtime.ts` (`46581c287302a2773a3b79fce337817d0f4b84bb`)
+  - `packages/client/file-upload/src/client/index.at` ← `src/client/index.ts` (`bf6696a42316e6a4dfedaa66fd58025f4d9b3c27`)
+- **Deferred**: None (`scc_deferred_sources = []`).
+- **Verification**:
+  - `check-source 233`: PASS (`manifests=397 vendor=9 symbols=12`)
+  - `compare 233`: PASS (`vitest=20/20 auto_cases=4 traces=4 bin_sha256=d1ad701ff907d07f`)
+  - Independent Review (Round 2): `VERDICT: PASS`, `blocking_findings: 0`
+  - Full `unittest` (`tests.test_dsh_233_client_file_upload`): `Ran 4 tests in 2573.198s — OK` (8/8 mutations strictly killed by `"TS vs Auto divergence"`)
+- **Key Fixes During Bring-Up**:
+  - Added `"034"` (`dsh-brand`) to `[leaves."233"].depends_on`.
+  - Fixed `!pair.arr_get(0).same_ref(...)` precedence in `index.at`, removed `List<int>.clone()` and added `[Symbol.asyncIterator]()` + `next` on `mk_stream` in `dsh_client_file_upload.spec.at`, and added `duplex: 'half'` to streaming `Request` calls in the TS probe.
+  - Resolved all 3 Round-1 review findings (`reader_err` `promise_reject`, `upload()` pre-aborted `promise_reject`, valid JSON body on HTTP 500 mock).
