@@ -4,12 +4,14 @@ import ProductTelemetry, { Config } from './rc/packages/host/product-telemetry-o
 function makeCtx() {
   const st: {
     opts: any
+    serviceKey: string
     emitted: any[]
     warnings: any[]
     shutdownCalls: number
     effects: Array<() => any>
   } = {
     opts: null,
+    serviceKey: '',
     emitted: [],
     warnings: [],
     shutdownCalls: 0,
@@ -17,7 +19,7 @@ function makeCtx() {
   }
   const ctx: any = {
     provide: () => {},
-    reflect: { provide: () => {} },
+    reflect: { provide: (name: string) => { st.serviceKey = name } },
     effect(fn: () => any) {
       const cleanup = fn()
       st.effects.push(cleanup)
@@ -75,7 +77,7 @@ async function case1() {
     case: 'case_1_reporter_config_and_emit',
     step: 1,
     op: 'reporter_config_and_emit',
-    serviceKey: 'productTelemetry',
+    serviceKey: st.serviceKey,
     injectCount: ProductTelemetry.inject.length,
     url: st.opts.exporter.url,
     xChannel: st.opts.exporter.headers['x-channel'],
