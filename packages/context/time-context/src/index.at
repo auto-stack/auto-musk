@@ -4,6 +4,7 @@
 
 use cordis.index.JsCallable
 use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.promise_then
 use cordis.index.proxy_apply
@@ -426,15 +427,37 @@ fn tc_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
         }
         out_msgs.arr_push(user_msg)
         var next_dec = JsVal.of_object()
-        next_dec.set_str("kind", tc_gp(decision.share(), "kind"))
+        var dkeys = decision.own_enumerable_string_keys()
+        var di = 0
+        while di < dkeys.len() {
+            var dk = dkeys.get(di).clone()
+            next_dec.set_str(dk.clone(), decision.get_str(dk))
+            di = di + 1
+        }
         next_dec.set_str("messages", out_msgs)
         return promise_resolve(next_dec)
     }
     if op == "pre_step_after_ready" {
         var handle = tc_arg(args, 0)
+        var root = st.get_str("root")
+        if root.get_str("unloaded").as_bool() {
+            return promise_reject(new_error_with_stack("time-context: plugin disposed", ""))
+        }
+        var root_ctx = root.get_str("ctx")
+        var fiber = tc_gp(root_ctx, "fiber")
+        var assert_fn = tc_gp(fiber.share(), "assertActive")
+        if assert_fn.tag() == TAG_FUNC {
+            var caught_act = ""
+            try {
+                var _a = tc_call_0(assert_fn, fiber)
+            } catch m {
+                caught_act = m
+                return promise_reject(take_thrown_val(caught_act))
+            }
+        }
         var next_fn = st.get_str("next")
         var step_st = JsVal.of_object()
-        step_st.set_str("root", st.get_str("root"))
+        step_st.set_str("root", root)
         step_st.set_str("handle", handle)
         step_st.set_str("agent", st.get_str("agent"))
         step_st.set_str("turn", st.get_str("turn"))
@@ -507,7 +530,7 @@ pub fn apply_plugin(ctx_js JsVal, config JsVal, now_fn JsVal) JsVal {
         var tz_v = tc_gp(config.share(), "timeZone")
         if tz_v.tag() != TAG_UNDEFINED { time_zone = tz_v }
         var r_v = tc_gp(config, "refreshIntervalMs")
-        if r_v.tag() != TAG_UNDEFINED { refresh_ms = r_v }
+        if !is_nullable(r_v.share()) { refresh_ms = r_v }
     }
     validate_refresh_interval(refresh_ms.share())
     var fallback_fmt = JsVal.of_undefined()
@@ -537,6 +560,7 @@ pub fn apply_plugin(ctx_js JsVal, config JsVal, now_fn JsVal) JsVal {
     var proj_ready = tc_call_1(tc_gp(sp_svc.share(), "register"), sp_svc, proj_spec)
 
     var root = JsVal.of_object()
+    root.set_str("ctx", ctx_js.share())
     root.set_str("unloaded", JsVal.of_bool(false))
     root.set_str("disposers", disposers.share())
     root.set_str("formatters", cache)
