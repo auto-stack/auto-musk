@@ -15136,7 +15136,7 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         ),
         tsconfig_pkg_name="@deepseek-ai/dsh-host-directory-picker-native",
         tsconfig_expected_path="./packages/host/directory-picker-native/src",
-        expected_vitest_count=54 if sys.platform == "win32" else 54,
+        expected_vitest_count=54,
         expected_vitest_pending=1,
         expected_vitest_total_count=55,
         vitest_extra_args=("--testTimeout=60000", "--no-file-parallelism", "--maxWorkers=1"),
