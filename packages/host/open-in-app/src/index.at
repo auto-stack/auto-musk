@@ -1,0 +1,544 @@
+// Pure Auto `@deepseek-ai/dsh-host-open-in-app` mirrored from
+// `packages/host/open-in-app/src/index.ts`
+// (blob 8e8da91ec4bc9fcc64aa9a7730036dc8ad7a0f1d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use catalog.open_in_app_catalog
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use icons.extract_app_icon
+use internals.get_catalog_internals
+use launch_environment.index.launch_environment_of
+use launch_environment.index.launched_through_ssh
+use resolver.launch_resolved
+use resolver.oia_is_absolute
+use resolver.probe_is_directory
+use resolver.resolve_launch
+use resolver.resolve_open_in_app_apps
+use schemastery.index.Schema
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use routes_shared.OPEN_IN_APP_APPS_PATH
+use routes_shared.OPEN_IN_APP_ICON_PREFIX_PATH
+use routes_shared.OPEN_IN_APP_OPEN_PATH
+
+pub const PLUGIN_NAME Str = "open-in-app"
+pub const MAX_BODY_BYTES int = 65536
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+pub fn inject_services() List<Str> {
+    var out = List<Str>.new()
+    out.push("webServer")
+    out.push("connection")
+    out.push("subprocess")
+    return out
+}
+
+fn bounded_ms() JsVal {
+    return schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).max(JsVal.of_int(600000)).required(true).raw
+}
+
+pub fn config_schema() Schema {
+    var fields = JsVal.of_object()
+    fields.set_str("probeTimeoutMs", bounded_ms())
+    fields.set_str("iconTimeoutMs", bounded_ms())
+    fields.set_str("launchWatchMs", bounded_ms())
+    return schema_object(fields)
+}
+
+fn oia_ctx_struct(ctx_js JsVal) Context {
+    var rid = 0
+    var refl = proxy_get(ctx_js.share(), JsKey.str("reflect"), ctx_js.share())
+    if refl.tag() != TAG_UNDEFINED && refl.tag() != TAG_NULL {
+        var r = proxy_get(refl, JsKey.str("rootId"), ctx_js.share())
+        if r.tag() == TAG_INT {
+            rid = r.as_int()
+        }
+    }
+    return Context {
+        js_val: ctx_js,
+        root_id: rid
+    }
+}
+
+fn oia_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn oia_trim_lc(s Str) Str {
+    var start = 0
+    var end_i = s.len()
+    var scanning_start = true
+    while start < end_i && scanning_start {
+        var cp = s.char_at(start).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            start = start + 1
+        } else {
+            scanning_start = false
+        }
+    }
+    var scanning_end = true
+    while end_i > start && scanning_end {
+        var cp2 = s.char_at(end_i - 1).to_codepoint()
+        if cp2 == 32 || cp2 == 9 || cp2 == 10 || cp2 == 13 {
+            end_i = end_i - 1
+        } else {
+            scanning_end = false
+        }
+    }
+    return s.slice(start, end_i).to(Str).to_lower()
+}
+
+fn send_json(res JsVal, status int, payload JsVal) void {
+    res.set_str("statusCode", JsVal.of_int(status))
+    var set_h = res.get_str("setHeader")
+    if set_h.tag() == TAG_FUNC {
+        var a1 = List<JsVal>.new()
+        a1.push(JsVal.of_str("content-type"))
+        a1.push(JsVal.of_str("application/json; charset=utf-8"))
+        var _r1 = proxy_apply(set_h.share(), res.share(), a1)
+        var a2 = List<JsVal>.new()
+        a2.push(JsVal.of_str("cache-control"))
+        a2.push(JsVal.of_str("no-store"))
+        var _r2 = proxy_apply(set_h, res.share(), a2)
+    }
+    var end_f = res.get_str("end")
+    if end_f.tag() == TAG_FUNC {
+        var ae = List<JsVal>.new()
+        ae.push(JsVal.of_str(js_json_stringify(payload)))
+        var _re = proxy_apply(end_f, res, ae)
+    }
+}
+
+fn send_error(res JsVal, status int, code Str, message Str) void {
+    var payload = JsVal.of_object()
+    payload.set_str("code", JsVal.of_str(code))
+    payload.set_str("message", JsVal.of_str(message))
+    send_json(res, status, payload)
+}
+
+fn send_method_not_allowed(res JsVal, allow Str) void {
+    res.set_str("statusCode", JsVal.of_int(405))
+    var set_h = res.get_str("setHeader")
+    if set_h.tag() == TAG_FUNC {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str("allow"))
+        a.push(JsVal.of_str(allow))
+        var _r = proxy_apply(set_h, res.share(), a)
+    }
+    var end_f = res.get_str("end")
+    if end_f.tag() == TAG_FUNC {
+        var _re = proxy_apply(end_f, res, List<JsVal>.new())
+    }
+}
+
+fn parse_open_body(text Str) JsVal {
+    var body = JsVal.of_null()
+    try {
+        body = js_json_parse(text)
+    } catch e_msg {
+        var _e = take_thrown_val(e_msg)
+        return JsVal.of_null()
+    }
+    if body.tag() != TAG_OBJECT {
+        return JsVal.of_null()
+    }
+    if !body.has_own(JsKey.str("app")) || !body.has_own(JsKey.str("path")) {
+        return JsVal.of_null()
+    }
+    var app_v = body.get_str("app")
+    var path_v = body.get_str("path")
+    if app_v.tag() != TAG_STR || path_v.tag() != TAG_STR {
+        return JsVal.of_null()
+    }
+    var out = JsVal.of_object()
+    out.set_str("app", app_v)
+    out.set_str("path", path_v)
+    return out
+}
+
+fn find_catalog_app(id Str) JsVal {
+    var catalog = open_in_app_catalog()
+    var i = 0
+    while i < catalog.arr_len() {
+        var app = catalog.arr_get(i)
+        if app.get_str("id").as_str() == id {
+            return app
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn content_type_essence(req JsVal) Str {
+    var headers = req.get_str("headers")
+    if headers.tag() != TAG_OBJECT || !headers.has_own(JsKey.str("content-type")) {
+        return "undefined"
+    }
+    var raw = headers.get_str("content-type")
+    if raw.tag() != TAG_STR {
+        return "undefined"
+    }
+    var s = raw.as_str()
+    var semi = -1
+    var i = 0
+    while i < s.len() && semi < 0 {
+        if s.char_at(i).to_codepoint() == 59 {
+            semi = i
+        }
+        i = i + 1
+    }
+    if semi >= 0 {
+        s = s.slice(0, semi).to(Str)
+    }
+    return oia_trim_lc(s)
+}
+
+fn extract_pathname(url_str Str) Str {
+    var s = url_str.clone()
+    var q = -1
+    var i = 0
+    while i < s.len() && q < 0 {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 63 || cp == 35 {
+            q = i
+        }
+        i = i + 1
+    }
+    if q >= 0 {
+        s = s.slice(0, q).to(Str)
+    }
+    return s
+}
+
+fn build_catalog_internals(st JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ssh", st.get_str("ssh"))
+    out.set_str("resolveExecutable", st.get_str("resolveFn"))
+    var seam = get_catalog_internals()
+    if seam.tag() == TAG_OBJECT {
+        var keys = seam.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            out.set_str(k.clone(), seam.get_str(k))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn get_availability(st JsVal) JsVal {
+    if st.has_own(JsKey.str("resolutions")) {
+        return st.get_str("resolutions")
+    }
+    var map = resolve_open_in_app_apps(st.get_str("probeTimeoutMs").as_int(), build_catalog_internals(st.share()))
+    st.set_str("resolutions", map.share())
+    return map
+}
+
+fn get_icon_of(st JsVal, app JsVal, resolved JsVal) JsVal {
+    var app_id = app.get_str("id").as_str()
+    var icons_cache = st.get_str("icons")
+    if icons_cache.has_own(JsKey.str(app_id.clone())) {
+        return icons_cache.get_str(app_id)
+    }
+    var icon = extract_app_icon(app, resolved, st.get_str("iconTimeoutMs").as_int(), build_catalog_internals(st))
+    icons_cache.set_str(app_id, icon.share())
+    return icon
+}
+
+fn refresh_resolution(st JsVal, app JsVal) JsVal {
+    var app_id = app.get_str("id").as_str()
+    var map = get_availability(st.share())
+    var fresh = resolve_launch(app, st.get_str("probeTimeoutMs").as_int(), build_catalog_internals(st.share()))
+    var icons_cache = st.get_str("icons")
+    if icons_cache.has_own(JsKey.str(app_id.clone())) {
+        var _d1 = icons_cache.delete_own(JsKey.str(app_id.clone()))
+    }
+    if fresh.tag() != TAG_OBJECT {
+        if map.has_own(JsKey.str(app_id.clone())) {
+            var _d2 = map.delete_own(JsKey.str(app_id))
+        }
+        return JsVal.of_undefined()
+    }
+    map.set_str(app_id, fresh.share())
+    return fresh
+}
+
+fn check_rejected(st JsVal, req JsVal, res JsVal) bool {
+    var conn = st.get_str("connection")
+    if conn.tag() != TAG_OBJECT {
+        return false
+    }
+    var rej_fn = conn.get_str("requestRejection")
+    if rej_fn.tag() != TAG_FUNC {
+        return false
+    }
+    var a = List<JsVal>.new()
+    a.push(req.move)
+    var rej = proxy_apply(rej_fn, conn, a)
+    if rej.tag() == TAG_INT {
+        res.set_str("statusCode", rej)
+        var end_f = res.get_str("end")
+        if end_f.tag() == TAG_FUNC {
+            var _re = proxy_apply(end_f, res, List<JsVal>.new())
+        }
+        return true
+    }
+    return false
+}
+
+fn oia_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "resolve_exec" {
+        var name = oia_arg(args, 0)
+        var sub = st.get_str("subprocess")
+        if sub.tag() != TAG_OBJECT {
+            return JsVal.of_null()
+        }
+        var rf = sub.get_str("resolveExecutable")
+        if rf.tag() != TAG_FUNC {
+            return JsVal.of_null()
+        }
+        var out = JsVal.of_null()
+        try {
+            var a = List<JsVal>.new()
+            a.push(name.move)
+            var res = proxy_apply(rf, sub, a)
+            if res.tag() == TAG_STR {
+                out = res
+            }
+        } catch e_msg {
+            var _e = take_thrown_val(e_msg)
+            out = JsVal.of_null()
+        }
+        return out
+    }
+    if op == "apps" {
+        var req = oia_arg(args, 0)
+        var res = oia_arg(args, 1)
+        if check_rejected(st.share(), req.share(), res.share()) {
+            return JsVal.of_undefined()
+        }
+        if req.get_str("method").as_str() != "GET" {
+            send_method_not_allowed(res, "GET")
+            return JsVal.of_undefined()
+        }
+        var map = get_availability(st)
+        var keys = map.own_enumerable_string_keys()
+        var arr = JsVal.of_array()
+        var i = 0
+        while i < keys.len() {
+            arr.arr_push(JsVal.of_str(keys.get(i).clone()))
+            i = i + 1
+        }
+        var payload = JsVal.of_object()
+        payload.set_str("apps", arr)
+        send_json(res, 200, payload)
+        return JsVal.of_undefined()
+    }
+    if op == "icon" {
+        var req = oia_arg(args, 0)
+        var res = oia_arg(args, 1)
+        if check_rejected(st.share(), req.share(), res.share()) {
+            return JsVal.of_undefined()
+        }
+        if req.get_str("method").as_str() != "GET" {
+            send_method_not_allowed(res, "GET")
+            return JsVal.of_undefined()
+        }
+        var pathname = extract_pathname(req.get_str("url").as_str())
+        var id = pathname.slice(OPEN_IN_APP_ICON_PREFIX_PATH.len(), pathname.len()).to(Str)
+        if id.len() > 0 && id.char_at(0).to_codepoint() == 47 {
+            id = id.slice(1, id.len()).to(Str)
+        }
+        var app = find_catalog_app(id.clone())
+        if app.tag() != TAG_OBJECT {
+            send_error(res, 404, "not-found", "no icon for " + id)
+            return JsVal.of_undefined()
+        }
+        var map = get_availability(st.share())
+        if !map.has_own(JsKey.str(app.get_str("id").as_str())) {
+            send_error(res, 404, "not-found", "no icon for " + id)
+            return JsVal.of_undefined()
+        }
+        var resolved = map.get_str(app.get_str("id").as_str())
+        var icon = get_icon_of(st, app, resolved)
+        if icon.tag() != TAG_OBJECT {
+            send_error(res, 404, "not-found", "no icon for " + id)
+            return JsVal.of_undefined()
+        }
+        res.set_str("statusCode", JsVal.of_int(200))
+        var set_h = res.get_str("setHeader")
+        if set_h.tag() == TAG_FUNC {
+            var a1 = List<JsVal>.new()
+            a1.push(JsVal.of_str("content-type"))
+            a1.push(icon.get_str("contentType"))
+            var _r1 = proxy_apply(set_h.share(), res.share(), a1)
+            var a2 = List<JsVal>.new()
+            a2.push(JsVal.of_str("cache-control"))
+            a2.push(JsVal.of_str("public, max-age=3600"))
+            var _r2 = proxy_apply(set_h, res.share(), a2)
+        }
+        var end_f = res.get_str("end")
+        if end_f.tag() == TAG_FUNC {
+            var ae = List<JsVal>.new()
+            ae.push(icon.get_str("bytes"))
+            var _re = proxy_apply(end_f, res, ae)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "open" {
+        var req = oia_arg(args, 0)
+        var res = oia_arg(args, 1)
+        if check_rejected(st.share(), req.share(), res.share()) {
+            return JsVal.of_undefined()
+        }
+        if req.get_str("method").as_str() != "POST" {
+            send_method_not_allowed(res, "POST")
+            return JsVal.of_undefined()
+        }
+        if content_type_essence(req.share()) != "application/json" {
+            send_error(res, 415, "unsupported-media-type", "content-type must be application/json")
+            return JsVal.of_undefined()
+        }
+        var body_v = req.get_str("body")
+        if body_v.tag() != TAG_STR {
+            send_error(res, 400, "bad-request", "request body unreadable")
+            return JsVal.of_undefined()
+        }
+        var body_text = body_v.as_str()
+        if body_text.len() > MAX_BODY_BYTES {
+            send_error(res, 413, "payload-too-large", "request body is too large")
+            return JsVal.of_undefined()
+        }
+        var parsed = parse_open_body(body_text)
+        if parsed.tag() != TAG_OBJECT {
+            send_error(res, 400, "bad-request", "request body must be JSON with string \"app\" and \"path\"")
+            return JsVal.of_undefined()
+        }
+        var app_id = parsed.get_str("app").as_str()
+        var target_path = parsed.get_str("path").as_str()
+        var app = find_catalog_app(app_id.clone())
+        var map = get_availability(st.share())
+        if app.tag() != TAG_OBJECT || !map.has_own(JsKey.str(app_id.clone())) {
+            send_error(res, 400, "bad-request", "unknown or unavailable app: " + app_id)
+            return JsVal.of_undefined()
+        }
+        var resolved = map.get_str(app_id.clone())
+        if target_path == "" || !oia_is_absolute(target_path.clone()) {
+            send_error(res, 400, "bad-request", "path must be an absolute directory path")
+            return JsVal.of_undefined()
+        }
+        var ci = build_catalog_internals(st.share())
+        if !probe_is_directory(target_path.clone(), ci.share()) {
+            send_error(res, 404, "not-found", "directory does not exist: " + target_path)
+            return JsVal.of_undefined()
+        }
+        var watch_ms = st.get_str("launchWatchMs").as_int()
+        var outcome = launch_resolved(resolved, target_path.clone(), watch_ms, ci.share())
+        if outcome == "missing" {
+            var fresh = refresh_resolution(st.share(), app)
+            if fresh.tag() == TAG_OBJECT {
+                outcome = launch_resolved(fresh, target_path, watch_ms, ci)
+            } else {
+                outcome = "failed"
+            }
+        }
+        if outcome == "launched" {
+            var ok_p = JsVal.of_object()
+            ok_p.set_str("ok", JsVal.of_bool(true))
+            send_json(res, 200, ok_p)
+        } else {
+            send_error(res, 502, "launch-failed", "failed to launch " + app_id)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type OiaCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return oia_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OiaCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Mount open-in-app routes on `ctx.webServer` behind `ctx.connection.requestRejection`.
+pub fn apply_plugin(ctx_js JsVal, config JsVal) JsVal {
+    var env = launch_environment_of(oia_ctx_struct(ctx_js.share()))
+    var ssh = launched_through_ssh(env)
+
+    var st = JsVal.of_object()
+    st.set_str("ssh", JsVal.of_bool(ssh))
+    st.set_str("connection", proxy_get(ctx_js.share(), JsKey.str("connection"), ctx_js.share()))
+    st.set_str("subprocess", proxy_get(ctx_js.share(), JsKey.str("subprocess"), ctx_js.share()))
+    st.set_str("probeTimeoutMs", config.get_str("probeTimeoutMs"))
+    st.set_str("iconTimeoutMs", config.get_str("iconTimeoutMs"))
+    st.set_str("launchWatchMs", config.get_str("launchWatchMs"))
+    st.set_str("icons", JsVal.of_object())
+    var resolve_fn = register_js_function("resolveExecutable", FN_REGULAR, false, JsVal.of_undefined(), OiaCb { op: "resolve_exec", st: st.share() })
+    st.set_str("resolveFn", resolve_fn)
+
+    var ws = proxy_get(ctx_js.share(), JsKey.str("webServer"), ctx_js.share())
+    var reg_fn = proxy_get(ws.share(), JsKey.str("register"), ws.share())
+
+    var r_apps = JsVal.of_object()
+    r_apps.set_str("kind", JsVal.of_str("exact"))
+    r_apps.set_str("path", JsVal.of_str(OPEN_IN_APP_APPS_PATH))
+    r_apps.set_str("handler", register_js_function("apps", FN_REGULAR, false, JsVal.of_undefined(), OiaCb { op: "apps", st: st.share() }))
+
+    var r_icon = JsVal.of_object()
+    r_icon.set_str("kind", JsVal.of_str("prefix"))
+    r_icon.set_str("path", JsVal.of_str(OPEN_IN_APP_ICON_PREFIX_PATH))
+    r_icon.set_str("handler", register_js_function("icon", FN_REGULAR, false, JsVal.of_undefined(), OiaCb { op: "icon", st: st.share() }))
+
+    var r_open = JsVal.of_object()
+    r_open.set_str("kind", JsVal.of_str("exact"))
+    r_open.set_str("path", JsVal.of_str(OPEN_IN_APP_OPEN_PATH))
+    r_open.set_str("handler", register_js_function("open", FN_REGULAR, false, JsVal.of_undefined(), OiaCb { op: "open", st: st.share() }))
+
+    var a1 = List<JsVal>.new()
+    a1.push(r_apps.move)
+    var d1 = proxy_apply(reg_fn.share(), ws.share(), a1)
+
+    var a2 = List<JsVal>.new()
+    a2.push(r_icon.move)
+    var d2 = proxy_apply(reg_fn.share(), ws.share(), a2)
+
+    var a3 = List<JsVal>.new()
+    a3.push(r_open.move)
+    var d3 = proxy_apply(reg_fn, ws, a3)
+
+    var out = JsVal.of_object()
+    var disposers = JsVal.of_array()
+    disposers.arr_push(d1)
+    disposers.arr_push(d2)
+    disposers.arr_push(d3)
+    out.set_str("disposers", disposers)
+    return out
+}

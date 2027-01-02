@@ -1,0 +1,515 @@
+// Differential Auto test for PLAN-280 (`@deepseek-ai/dsh-host-open-in-app`).
+
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use dsh_host_open_in_app.catalog.open_in_app_catalog
+use dsh_host_open_in_app.icons.extract_app_icon
+use dsh_host_open_in_app.index.PLUGIN_NAME
+use dsh_host_open_in_app.index.apply_plugin
+use dsh_host_open_in_app.index.config_schema
+use dsh_host_open_in_app.index.inject_services
+use dsh_host_open_in_app.internals.reset_catalog_internals
+use dsh_host_open_in_app.internals.set_catalog_internals
+use dsh_host_open_in_app.resolver.exec_command
+use dsh_host_open_in_app.resolver.expand_candidate
+use dsh_host_open_in_app.resolver.launch_resolved
+use dsh_host_open_in_app.resolver.parse_desktop_entry
+use dsh_host_open_in_app.resolver.parse_registry_dump
+use dsh_host_open_in_app.resolver.resolve_internals
+use dsh_host_open_in_app.resolver.resolve_open_in_app_apps
+use dsh_host_open_in_app.resolver.spec_for
+use dsh_host_open_in_app.routes_shared.OPEN_IN_APP_APPS_PATH
+use dsh_host_open_in_app.routes_shared.OPEN_IN_APP_ICON_PREFIX_PATH
+use dsh_host_open_in_app.routes_shared.OPEN_IN_APP_OPEN_PATH
+use launch_environment.index.dsh_launch_environment_key
+use launch_environment.index.create_launch_environment_snapshot
+use native_command.desktop_entry.nc_fs_mkdir
+use native_command.desktop_entry.nc_fs_reset
+use native_command.desktop_entry.nc_fs_write_text
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn t_trace(obj JsVal) { print("TRACE|" + js_json_stringify(obj)) }
+fn t_pass(name Str) { print("CASE_PASS|" + name) }
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn t_str_err(msg Str, code Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("message", JsVal.of_str(msg))
+    if code != "" {
+        e.set_str("code", JsVal.of_str(code))
+    }
+    return e
+}
+
+fn t_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "noop_resolve" {
+        var cnt = st.get_str("resolveCalls").as_int()
+        st.set_str("resolveCalls", JsVal.of_int(cnt + 1))
+        return JsVal.of_null()
+    }
+    if op == "noop_run" {
+        var cnt = st.get_str("runCalls").as_int()
+        st.set_str("runCalls", JsVal.of_int(cnt + 1))
+        var o = JsVal.of_object()
+        o.set_str("stdout", JsVal.of_str(""))
+        o.set_str("stderr", JsVal.of_str(""))
+        return o
+    }
+    if op == "win_run" {
+        var cnt = st.get_str("regCalls").as_int()
+        st.set_str("regCalls", JsVal.of_int(cnt + 1))
+        var cmd = t_arg(args, 0).as_str()
+        var cargs = t_arg(args, 1)
+        var out = ""
+        if cmd == "reg.exe" && cargs.arr_len() >= 2 {
+            var root = cargs.arr_get(1).as_str()
+            if root == "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths" {
+                out = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Code.exe\n    (Default)    REG_SZ    \"C:\\Apps\\VSCode\\Code.exe\"\n"
+            }
+        }
+        var o = JsVal.of_object()
+        o.set_str("stdout", JsVal.of_str(out))
+        o.set_str("stderr", JsVal.of_str(""))
+        return o
+    }
+    if op == "darwin_icon_run" {
+        var cmd = t_arg(args, 0).as_str()
+        var cargs = t_arg(args, 1)
+        if cmd == "plutil" {
+            var o = JsVal.of_object()
+            o.set_str("stdout", JsVal.of_str("{\"CFBundleIconFile\":\"AppIcon\"}"))
+            o.set_str("stderr", JsVal.of_str(""))
+            return o
+        }
+        if cmd == "sips" {
+            var cnt = st.get_str("sipsCalls").as_int()
+            st.set_str("sipsCalls", JsVal.of_int(cnt + 1))
+            var out_p = cargs.arr_get(cargs.arr_len() - 1).as_str()
+            nc_fs_write_text(out_p, "png-bytes")
+            var o = JsVal.of_object()
+            o.set_str("stdout", JsVal.of_str(""))
+            o.set_str("stderr", JsVal.of_str(""))
+            return o
+        }
+        var o = JsVal.of_object()
+        o.set_str("stdout", JsVal.of_str(""))
+        o.set_str("stderr", JsVal.of_str(""))
+        return o
+    }
+    if op == "launch_capture" {
+        var cnt = st.get_str("launchCalls").as_int()
+        st.set_str("launchCalls", JsVal.of_int(cnt + 1))
+        var mode = st.get_str("mode").as_str()
+        if mode == "enoent" {
+            throw_js_val(t_str_err("gone", "ENOENT"))
+            return JsVal.of_undefined()
+        }
+        if mode == "fail_first" && cnt == 0 {
+            throw_js_val(t_str_err("boom", ""))
+            return JsVal.of_undefined()
+        }
+        st.set_str("lastCmd", t_arg(args, 0))
+        st.set_str("lastArgs", t_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "conn_reject" {
+        return st.get_str("rejection")
+    }
+    if op == "ws_register" {
+        var rt_obj = t_arg(args, 0)
+        var route_map = st.get_str("routes")
+        route_map.set_str(rt_obj.get_str("path").as_str(), rt_obj.get_str("handler"))
+        return register_js_function("disp", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_disp", st: JsVal.of_undefined() })
+    }
+    if op == "res_set_header" {
+        var headers = st.get_str("headers")
+        headers.set_str(t_arg(args, 0).as_str().to_lower(), t_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "res_end" {
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            st.set_str("body", args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type Tcb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = Tcb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn make_res() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("statusCode", JsVal.of_int(200))
+    r.set_str("headers", JsVal.of_object())
+    r.set_str("body", JsVal.of_str(""))
+    r.set_str("setHeader", register_js_function("setHeader", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "res_set_header", st: r.share() }))
+    r.set_str("end", register_js_function("end", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "res_end", st: r.share() }))
+    return r
+}
+
+fn call_handler(handler JsVal, method Str, url Str, content_type Str, body JsVal) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("method", JsVal.of_str(method))
+    req.set_str("url", JsVal.of_str(url))
+    var hdrs = JsVal.of_object()
+    if content_type != "" {
+        hdrs.set_str("content-type", JsVal.of_str(content_type))
+    }
+    req.set_str("headers", hdrs)
+    req.set_str("body", body)
+    var res = make_res()
+    var a = List<JsVal>.new()
+    a.push(req.move)
+    a.push(res.share())
+    var _rv = proxy_apply(handler, JsVal.of_undefined(), a)
+    return res
+}
+
+fn str_contains(s Str, needle Str) bool {
+    if needle.len() == 0 { return true }
+    var lim = s.len() - needle.len()
+    var i = 0
+    while i <= lim {
+        if s.slice(i, i + needle.len()).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn main() {
+    nc_fs_reset()
+    reset_catalog_internals()
+
+    // case 1: catalog, parsers, expandCandidate, specFor, resolveInternals loud fail
+    var cat = open_in_app_catalog()
+    var dump = "ignored preamble\nHKLM\\SOFTWARE\\Test\\Code.exe\n    (默认)    REG_EXPAND_SZ    %LOCALAPPDATA%\\Code.exe\n    DisplayName    REG_SZ    VS Code\n"
+    var parsed_reg = parse_registry_dump(dump)
+    var reg_sub = parsed_reg.get_str("HKLM\\SOFTWARE\\Test\\Code.exe")
+    var desktop_txt = "# comment\n[Desktop Entry]\nExec=\"/opt/My App/bin\" %U\nTryExec=/usr/bin/my-app\nIcon=my-app\n[Desktop Action new]\nExec=other\n"
+    var parsed_de = parse_desktop_entry(desktop_txt)
+
+    var r_st = JsVal.of_object()
+    r_st.set_str("resolveCalls", JsVal.of_int(0))
+    var ri_in = JsVal.of_object()
+    ri_in.set_str("home", JsVal.of_str("/home/u"))
+    var ri_env = JsVal.of_object()
+    ri_env.set_str("BINROOT", JsVal.of_str("/opt/tools"))
+    ri_in.set_str("env", ri_env)
+    ri_in.set_str("resolveExecutable", register_js_function("re", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_resolve", st: r_st }))
+    var ri = resolve_internals(ri_in)
+
+    var loud_err = ""
+    try {
+        var _bad = resolve_internals(JsVal.of_object())
+    } catch e_msg {
+        var e = take_thrown_val(e_msg)
+        if e.tag() == TAG_OBJECT && e.has_own(JsKey.str("message")) {
+            loud_err = e.get_str("message").as_str()
+        }
+    }
+
+    var cursor_app = cat.arr_get(3)
+    var t1 = JsVal.of_object()
+    t1.set_str("case", JsVal.of_str("case_1_catalog_and_parsers"))
+    t1.set_str("step", JsVal.of_int(1))
+    t1.set_str("op", JsVal.of_str("catalog_and_parsers"))
+    t1.set_str("pluginName", JsVal.of_str(PLUGIN_NAME))
+    t1.set_str("catalogCount", JsVal.of_int(cat.arr_len()))
+    t1.set_str("firstId", cat.arr_get(0).get_str("id"))
+    t1.set_str("lastId", cat.arr_get(cat.arr_len() - 1).get_str("id"))
+    t1.set_str("appsPath", JsVal.of_str(OPEN_IN_APP_APPS_PATH))
+    t1.set_str("iconPrefixPath", JsVal.of_str(OPEN_IN_APP_ICON_PREFIX_PATH))
+    t1.set_str("openPath", JsVal.of_str(OPEN_IN_APP_OPEN_PATH))
+    t1.set_str("regDefault", reg_sub.get_str("(Default)"))
+    t1.set_str("regName", reg_sub.get_str("DisplayName"))
+    t1.set_str("deExec", parsed_de.get_str("exec"))
+    t1.set_str("deTryExec", parsed_de.get_str("tryExec"))
+    t1.set_str("deIcon", parsed_de.get_str("icon"))
+    t1.set_str("execQuoted", exec_command(JsVal.of_str("\"/opt/My App/bin\" %U")))
+    t1.set_str("execBare", exec_command(JsVal.of_str("code --reuse")))
+    t1.set_str("execBlankIsNull", JsVal.of_bool(exec_command(JsVal.of_str("")).tag() == 1))
+    t1.set_str("expVar", expand_candidate("${BINROOT}/sub", ri.share()))
+    t1.set_str("expMissingIsNull", JsVal.of_bool(expand_candidate("${NOPE}/sub", ri.share()).tag() == 1))
+    t1.set_str("expHome", expand_candidate("~/scripts", ri))
+    t1.set_str("hasDarwinSpec", JsVal.of_bool(spec_for(cursor_app.share(), "darwin").tag() == TAG_OBJECT))
+    t1.set_str("hasFreebsdSpec", JsVal.of_bool(spec_for(cursor_app, "freebsd").tag() == TAG_OBJECT))
+    t1.set_str("loudErrContainsRequired", JsVal.of_bool(str_contains(loud_err, "resolveExecutable is required")))
+    t_trace(t1)
+    t_pass("case_1_catalog_and_parsers")
+
+    // case 2: resolution (SSH empty, darwin menu order, win32 single-pass + version scan + github-desktop), icons, launch
+    var ssh_st = JsVal.of_object()
+    ssh_st.set_str("resolveCalls", JsVal.of_int(0))
+    ssh_st.set_str("runCalls", JsVal.of_int(0))
+    var ssh_in = JsVal.of_object()
+    ssh_in.set_str("platform", JsVal.of_str("darwin"))
+    ssh_in.set_str("ssh", JsVal.of_bool(true))
+    ssh_in.set_str("resolveExecutable", register_js_function("re", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_resolve", st: ssh_st.share() }))
+    ssh_in.set_str("run", register_js_function("rn", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_run", st: ssh_st.share() }))
+    var ssh_map = resolve_open_in_app_apps(5000, ssh_in)
+
+    // darwin
+    nc_fs_reset()
+    nc_fs_mkdir("/apps/Cursor.app/Contents/Resources")
+    nc_fs_write_text("/apps/Cursor.app/Contents/Resources/AppIcon.icns", "icns")
+    var d_st = JsVal.of_object()
+    d_st.set_str("resolveCalls", JsVal.of_int(0))
+    d_st.set_str("sipsCalls", JsVal.of_int(0))
+    var d_roots = JsVal.of_array()
+    d_roots.arr_push(JsVal.of_str("/apps"))
+    var d_in = JsVal.of_object()
+    d_in.set_str("platform", JsVal.of_str("darwin"))
+    d_in.set_str("applicationRoots", d_roots)
+    d_in.set_str("env", JsVal.of_object())
+    d_in.set_str("resolveExecutable", register_js_function("re", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_resolve", st: d_st.share() }))
+    d_in.set_str("run", register_js_function("rn", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "darwin_icon_run", st: d_st.share() }))
+    var d_map = resolve_open_in_app_apps(5000, d_in.share())
+    var d_keys = d_map.own_enumerable_string_keys()
+    var d_ids = JsVal.of_array()
+    var dki = 0
+    while dki < d_keys.len() {
+        d_ids.arr_push(JsVal.of_str(d_keys.get(dki).clone()))
+        dki = dki + 1
+    }
+    var icon_ok = extract_app_icon(cursor_app.share(), d_map.get_str("cursor"), 5000, d_in.share())
+    var icon_none = extract_app_icon(cursor_app, JsVal.of_object(), 5000, d_in)
+
+    // win32 registry single-pass + version scan + github-desktop
+    nc_fs_reset()
+    nc_fs_write_text("C:/Apps/VSCode/Code.exe", "mz")
+    nc_fs_write_text("C:/Program Files/JetBrains/IntelliJ IDEA 2024.1.9/bin/idea64.exe", "mz")
+    nc_fs_write_text("C:/Program Files/JetBrains/IntelliJ IDEA 2024.1.10/bin/idea64.exe", "mz")
+    nc_fs_write_text("C:/Local/GitHubDesktop/app-3.10.0/GitHubDesktop.exe", "mz")
+    nc_fs_write_text("C:/Local/GitHubDesktop/app-3.10.0/resources/app/cli.js", "js")
+    nc_fs_write_text("C:/Local/GitHubDesktop/app-3.11.0/GitHubDesktop.exe", "mz")
+    var w_st = JsVal.of_object()
+    w_st.set_str("resolveCalls", JsVal.of_int(0))
+    w_st.set_str("regCalls", JsVal.of_int(0))
+    var w_env = JsVal.of_object()
+    w_env.set_str("SystemRoot", JsVal.of_str("C:/Windows"))
+    w_env.set_str("ProgramFiles", JsVal.of_str("C:/Program Files"))
+    w_env.set_str("LOCALAPPDATA", JsVal.of_str("C:/Local"))
+    var w_in = JsVal.of_object()
+    w_in.set_str("platform", JsVal.of_str("win32"))
+    w_in.set_str("env", w_env)
+    w_in.set_str("resolveExecutable", register_js_function("re", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_resolve", st: w_st.share() }))
+    w_in.set_str("run", register_js_function("rn", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "win_run", st: w_st.share() }))
+    var w_map = resolve_open_in_app_apps(5000, w_in)
+    var w_keys = w_map.own_enumerable_string_keys()
+    var w_ids = JsVal.of_array()
+    var wki = 0
+    while wki < w_keys.len() {
+        w_ids.arr_push(JsVal.of_str(w_keys.get(wki).clone()))
+        wki = wki + 1
+    }
+    var ij_cmd = w_map.get_str("intellij").get_str("launch").get_str("command").as_str()
+    var gh_cmd = w_map.get_str("github").get_str("launch").get_str("command").as_str()
+
+    // launchResolved token substitution, fallback, ENOENT -> missing
+    var l_st = JsVal.of_object()
+    l_st.set_str("launchCalls", JsVal.of_int(0))
+    l_st.set_str("mode", JsVal.of_str("ok"))
+    l_st.set_str("resolveCalls", JsVal.of_int(0))
+    var l_in = JsVal.of_object()
+    l_in.set_str("resolveExecutable", register_js_function("re", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_resolve", st: l_st.share() }))
+    l_in.set_str("launch", register_js_function("ln", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "launch_capture", st: l_st.share() }))
+    var tok_args = JsVal.of_array()
+    tok_args.arr_push(JsVal.of_str("--cd={path}"))
+    var tok_l = JsVal.of_object()
+    tok_l.set_str("kind", JsVal.of_str("argv"))
+    tok_l.set_str("command", JsVal.of_str("git-bash"))
+    tok_l.set_str("args", tok_args)
+    var tok_res = JsVal.of_object()
+    tok_res.set_str("launch", tok_l)
+    var out_tok = launch_resolved(tok_res, "/ws", 100, l_in.share())
+    var tok_final_arg = l_st.get_str("lastArgs").arr_get(0)
+
+    l_st.set_str("launchCalls", JsVal.of_int(0))
+    l_st.set_str("mode", JsVal.of_str("fail_first"))
+    var fb_p = JsVal.of_object()
+    fb_p.set_str("kind", JsVal.of_str("argv"))
+    fb_p.set_str("command", JsVal.of_str("xed"))
+    fb_p.set_str("args", JsVal.of_array())
+    var fb_f = JsVal.of_object()
+    fb_f.set_str("kind", JsVal.of_str("argv"))
+    fb_f.set_str("command", JsVal.of_str("open"))
+    var fb_fa = JsVal.of_array()
+    fb_fa.arr_push(JsVal.of_str("-a"))
+    fb_fa.arr_push(JsVal.of_str("Xcode.app"))
+    fb_f.set_str("args", fb_fa)
+    var fb_res = JsVal.of_object()
+    fb_res.set_str("launch", fb_p)
+    fb_res.set_str("fallbackLaunch", fb_f)
+    var out_fb = launch_resolved(fb_res, "/ws", 100, l_in.share())
+    var fb_used_cmd = l_st.get_str("lastCmd")
+    var fb_used_args = l_st.get_str("lastArgs")
+
+    l_st.set_str("launchCalls", JsVal.of_int(0))
+    l_st.set_str("mode", JsVal.of_str("enoent"))
+    var out_miss = launch_resolved(tok_res, "/ws", 100, l_in)
+
+    var t2 = JsVal.of_object()
+    t2.set_str("case", JsVal.of_str("case_2_resolution_icons_and_launch"))
+    t2.set_str("step", JsVal.of_int(1))
+    t2.set_str("op", JsVal.of_str("resolution_icons_launch"))
+    t2.set_str("sshCount", JsVal.of_int(ssh_map.own_enumerable_string_keys().len()))
+    t2.set_str("sshRunCalls", ssh_st.get_str("runCalls"))
+    t2.set_str("sshResolveCalls", ssh_st.get_str("resolveCalls"))
+    t2.set_str("darwinApps", d_ids)
+    t2.set_str("iconContentType", icon_ok.get_str("contentType"))
+    t2.set_str("iconNoneIsNull", JsVal.of_bool(icon_none.tag() == 1))
+    t2.set_str("winApps", w_ids)
+    t2.set_str("winRegCalls", w_st.get_str("regCalls"))
+    t2.set_str("intellijHas2024110", JsVal.of_bool(str_contains(ij_cmd, "2024.1.10")))
+    t2.set_str("githubHas310", JsVal.of_bool(str_contains(gh_cmd, "app-3.10.0")))
+    t2.set_str("tokOutcome", JsVal.of_str(out_tok))
+    t2.set_str("tokFinalArg", tok_final_arg)
+    t2.set_str("fbOutcome", JsVal.of_str(out_fb))
+    t2.set_str("fbUsedCmd", fb_used_cmd)
+    t2.set_str("fbUsedArgs", fb_used_args)
+    t2.set_str("missOutcome", JsVal.of_str(out_miss))
+    t_trace(t2)
+    t_pass("case_2_resolution_icons_and_launch")
+
+    // case 3: apply route handlers, trust fence, caching, wire validation, ENOENT refresh
+    nc_fs_reset()
+    nc_fs_mkdir("/apps/Cursor.app/Contents/Resources")
+    nc_fs_write_text("/apps/Cursor.app/Contents/Resources/AppIcon.icns", "icns")
+    nc_fs_mkdir("/ws")
+    var c3_st = JsVal.of_object()
+    c3_st.set_str("sipsCalls", JsVal.of_int(0))
+    c3_st.set_str("launchCalls", JsVal.of_int(0))
+    c3_st.set_str("mode", JsVal.of_str("ok"))
+    c3_st.set_str("resolveCalls", JsVal.of_int(0))
+    var c3_roots = JsVal.of_array()
+    c3_roots.arr_push(JsVal.of_str("/apps"))
+    var seam = JsVal.of_object()
+    seam.set_str("platform", JsVal.of_str("darwin"))
+    seam.set_str("applicationRoots", c3_roots)
+    seam.set_str("env", JsVal.of_object())
+    seam.set_str("run", register_js_function("rn", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "darwin_icon_run", st: c3_st.share() }))
+    seam.set_str("launch", register_js_function("ln", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "launch_capture", st: c3_st.share() }))
+    set_catalog_internals(seam)
+
+    var conn_st = JsVal.of_object()
+    conn_st.set_str("rejection", JsVal.of_int(403))
+    var conn = JsVal.of_object()
+    conn.set_str("requestRejection", register_js_function("rr", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "conn_reject", st: conn_st.share() }))
+    var sub = JsVal.of_object()
+    sub.set_str("resolveExecutable", register_js_function("re", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "noop_resolve", st: c3_st.share() }))
+    var ws_st = JsVal.of_object()
+    ws_st.set_str("routes", JsVal.of_object())
+    var ws = JsVal.of_object()
+    ws.set_str("register", register_js_function("reg", FN_REGULAR, false, JsVal.of_undefined(), Tcb { op: "ws_register", st: ws_st.share() }))
+    var ctx = JsVal.of_object()
+    ctx.set_str("webServer", ws)
+    ctx.set_str("connection", conn)
+    ctx.set_str("subprocess", sub)
+    ctx.set_str(dsh_launch_environment_key(), create_launch_environment_snapshot(JsVal.of_array()))
+
+    var cfg_raw = JsVal.of_object()
+    cfg_raw.set_str("probeTimeoutMs", JsVal.of_int(5000))
+    cfg_raw.set_str("iconTimeoutMs", JsVal.of_int(5000))
+    cfg_raw.set_str("launchWatchMs", JsVal.of_int(1000))
+    var cfg = config_schema().call(cfg_raw)
+    var _applied = apply_plugin(ctx, cfg)
+    var route_map = ws_st.get_str("routes")
+    var h_apps = route_map.get_str(OPEN_IN_APP_APPS_PATH)
+    var h_icon = route_map.get_str(OPEN_IN_APP_ICON_PREFIX_PATH)
+    var h_open = route_map.get_str(OPEN_IN_APP_OPEN_PATH)
+
+    var r403 = call_handler(h_apps.share(), "GET", OPEN_IN_APP_APPS_PATH, "", JsVal.of_str(""))
+    conn_st.set_str("rejection", JsVal.of_undefined())
+    var r405_apps = call_handler(h_apps.share(), "POST", OPEN_IN_APP_APPS_PATH, "", JsVal.of_str(""))
+    var r405_open = call_handler(h_open.share(), "GET", OPEN_IN_APP_OPEN_PATH, "", JsVal.of_str(""))
+    var r_apps = call_handler(h_apps.share(), "GET", OPEN_IN_APP_APPS_PATH, "", JsVal.of_str(""))
+    var r_icon1 = call_handler(h_icon.share(), "GET", "/open-in-app/icon/cursor", "", JsVal.of_str(""))
+    var r_icon2 = call_handler(h_icon.share(), "GET", "/open-in-app/icon/cursor", "", JsVal.of_str(""))
+    var r_icon404 = call_handler(h_icon, "GET", "/open-in-app/icon/nonesuch", "", JsVal.of_str(""))
+    var r415 = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "text/plain", JsVal.of_str("{}"))
+    var big = ""
+    var bi = 0
+    while bi < 660 {
+        big = big + "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"
+        bi = bi + 1
+    }
+    var r413 = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "application/json", JsVal.of_str(big))
+    var r400_bad = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "application/json", JsVal.of_str("not-json"))
+    var r400_app = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "application/json", JsVal.of_str("{\"app\":\"nonesuch\",\"path\":\"/ws\"}"))
+    var r400_rel = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "application/json", JsVal.of_str("{\"app\":\"cursor\",\"path\":\"rel/dir\"}"))
+    var r404_dir = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "application/json", JsVal.of_str("{\"app\":\"cursor\",\"path\":\"/missing-dir\"}"))
+    var r200_open = call_handler(h_open.share(), "POST", OPEN_IN_APP_OPEN_PATH, "application/json; charset=utf-8", JsVal.of_str("{\"app\":\"cursor\",\"path\":\"/ws\"}"))
+
+    // Stale launcher ENOENT refresh drops cursor from catalog
+    c3_st.set_str("mode", JsVal.of_str("enoent"))
+    nc_fs_reset()
+    nc_fs_mkdir("/ws")
+    var r502_stale = call_handler(h_open, "POST", OPEN_IN_APP_OPEN_PATH, "application/json", JsVal.of_str("{\"app\":\"cursor\",\"path\":\"/ws\"}"))
+    var r_apps_after = call_handler(h_apps, "GET", OPEN_IN_APP_APPS_PATH, "", JsVal.of_str(""))
+    reset_catalog_internals()
+
+    var t3 = JsVal.of_object()
+    t3.set_str("case", JsVal.of_str("case_3_routes_and_trust_fence"))
+    t3.set_str("step", JsVal.of_int(1))
+    t3.set_str("op", JsVal.of_str("routes_and_trust_fence"))
+    var inj = inject_services()
+    var ja = JsVal.of_array()
+    var ii = 0
+    while ii < inj.len() {
+        ja.arr_push(JsVal.of_str(inj.get(ii).clone()))
+        ii = ii + 1
+    }
+    t3.set_str("inject", ja)
+    t3.set_str("s403", r403.get_str("statusCode"))
+    t3.set_str("s405Apps", r405_apps.get_str("statusCode"))
+    t3.set_str("allowApps", r405_apps.get_str("headers").get_str("allow"))
+    t3.set_str("s405Open", r405_open.get_str("statusCode"))
+    t3.set_str("allowOpen", r405_open.get_str("headers").get_str("allow"))
+    t3.set_str("appsStatus", r_apps.get_str("statusCode"))
+    t3.set_str("appsBody", js_json_parse(r_apps.get_str("body").as_str()))
+    t3.set_str("icon1Status", r_icon1.get_str("statusCode"))
+    t3.set_str("icon1Type", r_icon1.get_str("headers").get_str("content-type"))
+    t3.set_str("icon2Status", r_icon2.get_str("statusCode"))
+    t3.set_str("sipsCallsAfter2", c3_st.get_str("sipsCalls"))
+    t3.set_str("icon404Status", r_icon404.get_str("statusCode"))
+    t3.set_str("s415", r415.get_str("statusCode"))
+    t3.set_str("s413", r413.get_str("statusCode"))
+    t3.set_str("s400Bad", r400_bad.get_str("statusCode"))
+    t3.set_str("s400App", r400_app.get_str("statusCode"))
+    t3.set_str("s400Rel", r400_rel.get_str("statusCode"))
+    t3.set_str("s404Dir", r404_dir.get_str("statusCode"))
+    t3.set_str("s200Open", r200_open.get_str("statusCode"))
+    t3.set_str("s200Body", js_json_parse(r200_open.get_str("body").as_str()))
+    t3.set_str("s502Stale", r502_stale.get_str("statusCode"))
+    t3.set_str("appsAfterBody", js_json_parse(r_apps_after.get_str("body").as_str()))
+    t_trace(t3)
+    t_pass("case_3_routes_and_trust_fence")
+    print("ALL_SPEC_PASS|3")
+}
